@@ -132,12 +132,20 @@ export const DetailCard: React.FC<DetailCardProps> = ({
                         {nMeta.label} · {neighbor.project || '默认'}
                       </span>
                       <span className="text-[11px] px-2 py-0.5 rounded-full bg-slate-100 text-slate-600 group-hover:bg-indigo-100/80 group-hover:text-indigo-700 transition-colors">
-                        {edge.label}
+                        {edge.kind === 'supersedes'
+                          ? (edge.source === node.id ? '替代旧结论' : '已被此结论替代')
+                          : edge.label}
                       </span>
                     </div>
                     <div className="text-[13px] font-medium text-slate-800 group-hover:text-indigo-900 line-clamp-1">
                       {neighbor.title}
                     </div>
+                    {edge.semantic && (
+                      <div className="mt-1 text-[12px] leading-5 text-teal-700">
+                        {edge.semantic.status === 'inferred' ? '推断' : '已确认'} · 无向 · 概念相似度 {Math.round(edge.semantic.similarity * 100)}%
+                        <div>「{edge.semantic.evidence[edge.source === node.id ? 0 : 1]}」与「{edge.semantic.evidence[edge.source === node.id ? 1 : 0]}」均匹配“{edge.semantic.concept}”。仅表示主题相近。</div>
+                      </div>
+                    )}
                   </button>
                 );
               })}

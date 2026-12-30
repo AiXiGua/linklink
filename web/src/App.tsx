@@ -66,6 +66,9 @@ export default function App() {
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [detail, setDetail] = useState<MemoryDetailResponse | null>(null);
   const [kindFilter, setKindFilter] = useState<MemoryKind | null>(null);
+  const [semanticOnly, setSemanticOnly] = useState(false);
+  const graphRequest = useRef(0);
+  const chainRequest = useRef(0);
   const [projectFilter, setProjectFilter] = useState<string | null>(null);
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [updateInfo, setUpdateInfo] = useState<UpdateState | null>(null);
@@ -142,19 +145,33 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [fetchUpdateStatus]);
 
+  const scope = useCallback((qs: URLSearchParams) => {
+    if (demoMode) qs.set('demo', 'true');
+    if (projectFilter) qs.set('project', projectFilter);
+    if (semanticOnly) qs.set('semantic_only', 'true');
+    return qs;
+  }, [demoMode, projectFilter, semanticOnly]);
+
+  useEffect(() => {
+    chainRequest.current++;
+    setSelectedNodeId(null);
+    setDetail(null);
+    setQueryResult(null);
+  }, [scope]);
+
   const fetchGraph = useCallback(async () => {
+    const request = ++graphRequest.current;
     try {
-      const qs = new URLSearchParams();
-      if (demoMode) qs.set('demo', 'true');
+      const qs = scope(new URLSearchParams());
       const res = await fetch(`/api/graph?${qs.toString()}`);
       if (res.ok) {
         const data: GraphData = await res.json();
-        setGraph(data);
+        if (request === graphRequest.current) setGraph(data);
       }
     } catch {
       // ignore
     }
-  }, [demoMode]);
+  }, [scope]);
 
   useEffect(() => {
     fetchHealth();
@@ -192,6 +209,7 @@ export default function App() {
 
   // Debounced natural-language query expansion
   useEffect(() => {
+    const request = ++chainRequest.current;
     const trimmed = query.trim();
     if (!trimmed) {
       if (!selectedNodeId) {
@@ -200,21 +218,19 @@ export default function App() {
       return;
     }
     const timer = window.setTimeout(async () => {
-      const qs = new URLSearchParams({ q: trimmed });
-      if (demoMode) qs.set('demo', 'true');
-      if (projectFilter) qs.set('project', projectFilter);
+      const qs = scope(new URLSearchParams({ q: trimmed }));
       try {
         const res = await fetch(`/api/graph/query?${qs.toString()}`);
         if (res.ok) {
           const data: GraphQueryResult = await res.json();
-          setQueryResult(data);
+          if (request === chainRequest.current) setQueryResult(data);
         }
       } catch {
         // ignore
       }
     }, 160);
     return () => window.clearTimeout(timer);
-  }, [query, demoMode, projectFilter]);
+  }, [query, scope]);
 
   // Keyboard shortcut: Ctrl+K focuses search, Esc clears
   useEffect(() => {
@@ -254,6 +270,7 @@ export default function App() {
   // Select a node -> re-center chain on it & open floating detail card
   const handleSelectNode = useCallback(
     async (node: GraphNode | null) => {
+      const request = ++chainRequest.current;
       if (!node) {
         setSelectedNodeId(null);
         setDetail(null);
@@ -265,12 +282,11 @@ export default function App() {
       setSelectedNodeId(node.id);
 
       // Expand chain centered on clicked node
-      const qs = new URLSearchParams({ focus_id: node.id });
-      if (demoMode) qs.set('demo', 'true');
+      const qs = scope(new URLSearchParams({ focus_id: node.id }));
       fetch(`/api/graph/query?${qs.toString()}`)
         .then((r) => (r.ok ? r.json() : null))
         .then((data) => {
-          if (data) setQueryResult(data);
+          if (data && request === chainRequest.current) setQueryResult(data);
         })
         .catch(() => {});
 
@@ -279,11 +295,11 @@ export default function App() {
       fetch(`/api/memories/${encodeURIComponent(node.id)}${dqs}`)
         .then((r) => (r.ok ? r.json() : null))
         .then((data) => {
-          if (data) setDetail(data);
+          if (data && request === chainRequest.current) setDetail(data);
         })
         .catch(() => {});
     },
-    [demoMode, query]
+    [demoMode, query, scope]
   );
 
   const selectedNode = useMemo(
@@ -317,7 +333,7 @@ export default function App() {
     setCameraAction((prev) => ({ type, seq: (prev?.seq ?? 0) + 1 }));
   };
 
-  const isEmptyReal = !demoMode && graph.nodes.length === 0;
+  const isEmptyReal = !demoMode && !semanticOnly && !projectFilter && graph.nodes.length === 0;
   const { pref: themePref, mode: themeMode, palette, chainLayout } = useTheme();
   const themeTitle =
     themePref === 'light'
@@ -499,6 +515,18 @@ export default function App() {
       {/* Bottom-Left Floating Legend & Project Filters */}
       {!isEmptyReal && (
         <div className="fixed bottom-4 left-4 z-20 flex flex-col gap-2 max-w-[calc(100vw-8rem)]">
+          <div className="glass-pill rounded-2xl px-3 py-2 flex items-center gap-2 w-fit text-xs">
+            <button type="button" aria-pressed={semanticOnly}
+              className={`rounded-full px-2 py-1 cursor-pointer ${semanticOnly ? 'v3-chip-active' : 'v3-btn'}`}
+              title="本地中英技术概念匹配，最多三个互选近邻。推断不代表因果关系。"
+              onClick={() => setSemanticOnly(v => !v)}>
+              仅看语义关联
+            </button>
+            <span className="text-slate-500">
+              {graph.edges.filter(e => e.semantic).length} 条本地推断
+              {semanticOnly && !graph.edges.length && ' · 当前范围暂无匹配'}
+            </span>
+          </div>
           {/* Project filter pills */}
           {graph.projects.length > 0 && (
             <div className="glass-pill rounded-2xl px-2.5 py-1.5 flex items-center gap-1 flex-wrap">
@@ -510,7 +538,7 @@ export default function App() {
                     : 'v3-btn'
                 }`}
               >
-                全部项目 ({graph.nodes.length})
+                全部项目{!projectFilter && ` (${graph.nodes.length})`}
               </button>
               {graph.projects.map((p) => (
                 <button

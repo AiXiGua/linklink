@@ -403,7 +403,7 @@ function hashStr(s: string): number {
 
 function graphStructureKey(graph: GraphData): string {
   const nIds = graph.nodes.map((n) => n.id).sort().join(',');
-  const eIds = graph.edges.map((e) => e.id).sort().join(',');
+  const eIds = graph.edges.map((e) => JSON.stringify([e.id, e.source, e.target, e.label, e.weight])).sort().join(',');
   return (graph.demo ? '1' : '0') + '|' + nIds + '|' + eIds;
 }
 
@@ -1730,6 +1730,8 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
         const fadeOut = hasChain || (hoverId && !isHoverEdge);
         ctx.strokeStyle = fadeOut
           ? th.edgeFaded
+          : e.semantic
+          ? '#0d9488'
           : sameProj
           ? th.edge
           : th.edgeCross;

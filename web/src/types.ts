@@ -56,9 +56,17 @@ export interface GraphNode {
   degree: number;
 }
 
-export type EdgeKind = 'supersedes' | 'same_session' | 'shared_tag' | 'similarity';
+export type EdgeKind = 'supersedes' | 'same_session' | 'shared_tag' | 'similarity' | 'semantic';
 
 export interface GraphEdge {
+  semantic?: {
+    concept: string;
+    evidence: [string, string];
+    status: 'inferred' | 'confirmed';
+    direction: 'undirected';
+    similarity: number;
+    version: string;
+  };
   id: string;
   source: string;
   target: string;

@@ -36,6 +36,26 @@ pub fn is_stopword(term: &str) -> bool {
     stopwords().contains(term)
 }
 
+/// Broad technical/domain terms that appear across many memories and should not
+/// dominate relevance scoring or create strong graph links on their own.
+fn generic_terms() -> &'static HashSet<&'static str> {
+    static GENERIC: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    GENERIC.get_or_init(|| {
+        [
+            "windows", "linux", "macos", "rust", "ui", "api", "http", "json", "git",
+            "搜索", "查询", "检索", "构建", "编译", "配置", "性能", "测试", "工具",
+            "项目", "代码", "界面", "数据", "本地", "服务", "接口", "优化", "支持",
+            "默认", "自动", "使用", "实现", "方案", "设计", "规范", "流程",
+        ]
+        .into_iter()
+        .collect()
+    })
+}
+
+pub fn is_generic_term(term: &str) -> bool {
+    generic_terms().contains(term.to_lowercase().as_str())
+}
+
 /// Tokenizes mixed Chinese + English + code identifiers into lowercase search terms.
 pub fn tokenize(text: &str) -> Vec<String> {
     let mut tokens = Vec::new();
@@ -133,61 +153,91 @@ pub fn split_code_identifier(ident: &str) -> Vec<String> {
 #[derive(Debug, Clone)]
 struct IndexedDoc {
     term_weights: HashMap<String, f64>,
+    title_terms: HashSet<String>,
+    tag_terms: HashSet<String>,
     doc_len: f64,
+    title_lower: String,
+    tags_lower: String,
     lower_blob: String,
 }
 
 impl IndexedDoc {
     fn from_memory(m: &Memory) -> Self {
         let mut tw: HashMap<String, f64> = HashMap::new();
-        let mut len = 0.0;
-        let mut add = |text: &str, weight: f64| {
-            for t in tokenize(text) {
-                *tw.entry(t).or_insert(0.0) += weight;
-                len += weight;
-            }
-        };
-        add(&m.title, 3.0);
-        for tag in &m.tags {
-            add(tag, 2.2);
+        let mut title_terms: HashSet<String> = HashSet::new();
+        let mut tag_terms: HashSet<String> = HashSet::new();
+        let mut len: f64 = 0.0;
+        for t in tokenize(&m.title) {
+            *tw.entry(t.clone()).or_insert(0.0) += 3.2;
+            title_terms.insert(t);
+            len += 3.2;
         }
-        add(&m.project, 1.5);
-        add(&m.content, 1.0);
+        for tag in &m.tags {
+            for t in tokenize(tag) {
+                *tw.entry(t.clone()).or_insert(0.0) += 2.4;
+                tag_terms.insert(t);
+                len += 2.4;
+            }
+        }
+        for t in tokenize(&m.project) {
+            *tw.entry(t).or_insert(0.0) += 1.4;
+            len += 1.4;
+        }
+        for t in tokenize(&m.content) {
+            *tw.entry(t).or_insert(0.0) += 1.0;
+            len += 1.0;
+        }
+        let title_lower = m.title.to_lowercase();
+        let tags_lower = m.tags.join(" ").to_lowercase();
         let lower_blob = format!(
             "{} {} {} {}",
-            m.title.to_lowercase(),
-            m.tags.join(" ").to_lowercase(),
+            title_lower,
+            tags_lower,
             m.project.to_lowercase(),
             m.content.to_lowercase()
         );
         Self {
             term_weights: tw,
+            title_terms,
+            tag_terms,
             doc_len: len.max(1.0),
+            title_lower,
+            tags_lower,
             lower_blob,
         }
     }
 
     fn from_session(s: &Session) -> Self {
         let mut tw: HashMap<String, f64> = HashMap::new();
-        let mut len = 0.0;
-        let mut add = |text: &str, weight: f64| {
-            for t in tokenize(text) {
-                *tw.entry(t).or_insert(0.0) += weight;
-                len += weight;
-            }
-        };
-        add(&s.title, 2.5);
-        add(&s.project, 1.5);
-        add(&s.summary, 1.0);
+        let mut title_terms: HashSet<String> = HashSet::new();
+        let mut len: f64 = 0.0;
+        for t in tokenize(&s.title) {
+            *tw.entry(t.clone()).or_insert(0.0) += 2.5;
+            title_terms.insert(t);
+            len += 2.5;
+        }
+        for t in tokenize(&s.project) {
+            *tw.entry(t).or_insert(0.0) += 1.5;
+            len += 1.5;
+        }
+        for t in tokenize(&s.summary) {
+            *tw.entry(t).or_insert(0.0) += 1.0;
+            len += 1.0;
+        }
+        let title_lower = s.title.to_lowercase();
         let lower_blob = format!(
             "{} {} {}",
-            s.title.to_lowercase(),
+            title_lower,
             s.project.to_lowercase(),
             s.summary.to_lowercase()
         );
         Self {
             term_weights: tw,
+            title_terms,
+            tag_terms: HashSet::new(),
             doc_len: len.max(1.0),
+            title_lower,
+            tags_lower: String::new(),
             lower_blob,
         }
     }
@@ -316,6 +366,7 @@ impl SearchIndex {
         let n = self.memories.len().max(1) as f64;
         let k1 = 1.5;
         let b = 0.75;
+        let has_specific_term = q_terms.iter().any(|t| !is_generic_term(t));
 
         let mut results = Vec::new();
         for (mem, doc) in self.memories.values() {
@@ -335,28 +386,91 @@ impl SearchIndex {
 
             let mut score = 0.0;
             let mut matched_terms = 0usize;
+            let mut title_tag_hits = 0usize;
+            let mut specific_hits = 0usize;
+
             for term in &q_terms {
+                let df = *self.mem_df.get(term).unwrap_or(&0) as f64;
+                let idf = ((n - df + 0.5) / (df + 0.5) + 1.0).ln().max(0.15);
+
+                // Discount high-frequency / generic terms when specific query terms exist
+                let df_ratio = df / n;
+                let freq_discount = if n >= 8.0 && df_ratio > 0.14 {
+                    (0.14 / df_ratio).sqrt().clamp(0.28, 1.0)
+                } else {
+                    1.0
+                };
+                let generic_discount = if has_specific_term && is_generic_term(term) {
+                    0.55
+                } else {
+                    1.0
+                };
+                let term_mult = freq_discount * generic_discount;
+
+                let in_title = doc.title_terms.contains(term)
+                    || (term.chars().count() >= 2 && doc.title_lower.contains(term.as_str()));
+                let in_tags = doc.tag_terms.contains(term)
+                    || (term.chars().count() >= 2 && doc.tags_lower.contains(term.as_str()));
+
+                let mut matched = false;
                 if let Some(&tf) = doc.term_weights.get(term) {
-                    matched_terms += 1;
-                    let df = *self.mem_df.get(term).unwrap_or(&0) as f64;
-                    let idf = ((n - df + 0.5) / (df + 0.5) + 1.0).ln().max(0.2);
+                    matched = true;
                     let denom = tf + k1 * (1.0 - b + b * (doc.doc_len / self.mem_avg_len));
-                    score += idf * (tf * (k1 + 1.0)) / denom;
+                    let bm25 = idf * (tf * (k1 + 1.0)) / denom;
+                    let field_scale = if in_title || in_tags { 1.0 } else { 0.55 };
+                    score += bm25 * term_mult * field_scale;
                 } else if term.chars().count() >= 2 && doc.lower_blob.contains(term.as_str()) {
-                    // Partial substring match fallback for compound Chinese words or paths
+                    matched = true;
+                    score += 0.55 * term_mult;
+                }
+
+                if in_title {
+                    matched = true;
+                    title_tag_hits += 1;
+                    score += idf * term_mult * 2.6;
+                } else if in_tags {
+                    matched = true;
+                    title_tag_hits += 1;
+                    score += idf * term_mult * 1.65;
+                }
+
+                if matched {
                     matched_terms += 1;
-                    score += 0.65;
+                    if !is_generic_term(term) {
+                        specific_hits += 1;
+                    }
                 }
             }
-            if doc.lower_blob.contains(&q_lower) {
-                score += 2.5;
+
+            // Phrase match bonus: strongly favor title/tag phrase hits over incidental content quotes
+            if doc.title_lower.contains(&q_lower) {
+                score += 3.5;
+                title_tag_hits += 1;
+            } else if doc.tags_lower.contains(&q_lower) {
+                score += 1.8;
+                title_tag_hits += 1;
+            } else if doc.lower_blob.contains(&q_lower) {
+                score += 0.45;
             }
-            if matched_terms > 1 {
-                // Reward multi-term coverage on natural-language queries
-                let coverage = matched_terms as f64 / q_terms.len().max(1) as f64;
-                score *= 1.0 + 0.35 * coverage;
-            }
+
             if score > 0.0 {
+                let q_len = q_terms.len().max(1) as f64;
+                if matched_terms > 1 {
+                    let coverage = matched_terms as f64 / q_len;
+                    score *= 1.0 + 0.30 * coverage;
+                }
+                if title_tag_hits > 0 {
+                    let tt_cov = (title_tag_hits as f64 / q_len).min(1.0);
+                    score *= 1.0 + 0.45 * tt_cov;
+                } else {
+                    // Dampen content-only incidental matches (e.g. a doc quoting an example query)
+                    score *= 0.52;
+                }
+                if has_specific_term && specific_hits == 0 {
+                    // Only matched generic terms when the user asked about something specific
+                    score *= 0.45;
+                }
+
                 results.push(ScoredMemory {
                     memory: mem.clone(),
                     score,

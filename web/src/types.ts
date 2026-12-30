@@ -235,9 +235,9 @@ export const KIND_META: Record<
 };
 
 export const PROJECT_PALETTE = [
-  { fill: 'rgba(99, 102, 241, 0.055)', stroke: 'rgba(99, 102, 241, 0.16)', text: '#4338CA' },
-  { fill: 'rgba(13, 148, 136, 0.055)', stroke: 'rgba(13, 148, 136, 0.16)', text: '#0F766E' },
-  { fill: 'rgba(217, 119, 6, 0.055)', stroke: 'rgba(217, 119, 6, 0.16)', text: '#B45309' },
-  { fill: 'rgba(225, 29, 72, 0.05)', stroke: 'rgba(225, 29, 72, 0.15)', text: '#BE123C' },
-  { fill: 'rgba(124, 58, 237, 0.055)', stroke: 'rgba(124, 58, 237, 0.16)', text: '#6D28D9' },
+  { fill: 'rgba(99, 102, 241, 0.075)', stroke: 'rgba(99, 102, 241, 0.18)', text: '#4338CA' },
+  { fill: 'rgba(13, 148, 136, 0.075)', stroke: 'rgba(13, 148, 136, 0.18)', text: '#0F766E' },
+  { fill: 'rgba(217, 119, 6, 0.075)', stroke: 'rgba(217, 119, 6, 0.18)', text: '#B45309' },
+  { fill: 'rgba(225, 29, 72, 0.068)', stroke: 'rgba(225, 29, 72, 0.16)', text: '#BE123C' },
+  { fill: 'rgba(124, 58, 237, 0.075)', stroke: 'rgba(124, 58, 237, 0.18)', text: '#6D28D9' },
 ];

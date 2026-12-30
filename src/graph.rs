@@ -1,10 +1,15 @@
 use crate::model::{Memory, MemoryKind, MemoryStatus};
-use crate::search::{is_stopword, tokenize, SearchIndex};
+use crate::search::{is_generic_term, is_stopword, tokenize, SearchIndex};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet, VecDeque};
 
 const MAX_EDGES_PER_NODE: usize = 6;
-const SIMILARITY_THRESHOLD: f64 = 0.18;
+const SIMILARITY_THRESHOLD: f64 = 0.20;
+const MAX_SEEDS: usize = 3;
+const MAX_CHAIN_NODES: usize = 11;
+const SEED_SCORE_RATIO: f64 = 0.48;
+const MIN_EDGE_WEIGHT_HOP1: f64 = 0.44;
+const MIN_EDGE_WEIGHT_HOP2: f64 = 0.56;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct GraphNode {
@@ -78,7 +83,7 @@ pub struct GraphQueryResult {
 }
 
 /// Builds the full memory relationship graph without extra LLM calls.
-/// Edges come from: supersede history, same session, shared tags, and TF-IDF cosine similarity.
+/// Edges come from: supersede history, same session, specific shared tags, and TF-IDF cosine similarity.
 pub fn build_graph(
     memories: &[Memory],
     project_filter: Option<&str>,
@@ -112,6 +117,15 @@ pub fn build_graph(
     let n = filtered.len();
     let id_set: HashSet<&str> = filtered.iter().map(|m| m.id.as_str()).collect();
 
+    // Compute tag document frequency so generic / overly common tags are discounted
+    let mut tag_df: HashMap<String, usize> = HashMap::new();
+    for m in &filtered {
+        let unique_tags: HashSet<String> = m.tags.iter().map(|t| t.to_lowercase()).collect();
+        for t in unique_tags {
+            *tag_df.entry(t).or_insert(0) += 1;
+        }
+    }
+
     // Build TF-IDF vectors for content similarity
     let mut doc_tf: Vec<HashMap<String, f64>> = Vec::with_capacity(n);
     let mut df: HashMap<String, usize> = HashMap::new();
@@ -123,12 +137,13 @@ pub fn build_graph(
                 if t.chars().count() < 2 || is_stopword(&t) {
                     continue;
                 }
-                *tf.entry(t).or_insert(0.0) += w;
+                let term_w = if is_generic_term(&t) { w * 0.4 } else { w };
+                *tf.entry(t).or_insert(0.0) += term_w;
             }
         };
         add(&m.title, 2.2);
         for tag in &m.tags {
-            add(tag, 1.8);
+            add(tag, 1.6);
         }
         add(&m.content, 1.0);
         for term in tf.keys() {
@@ -153,6 +168,19 @@ pub fn build_graph(
         norms.push(sq_sum.sqrt().max(1e-9));
         tfidf_vecs.push(vec);
     }
+
+    let is_tag_generic = |tag_lower: &str| -> bool {
+        if is_generic_term(tag_lower) {
+            return true;
+        }
+        if n >= 10 {
+            let freq = *tag_df.get(tag_lower).unwrap_or(&1) as f64;
+            if freq / nf > 0.16 {
+                return true;
+            }
+        }
+        false
+    };
 
     // Collect candidate edges keyed by unordered pair (min_idx, max_idx)
     let mut candidates: Vec<(usize, usize, EdgeKind, f64, String)> = Vec::new();
@@ -179,56 +207,87 @@ pub fn build_graph(
                 && a.source_session_id == b.source_session_id
                 && !a.source_session_id.as_deref().unwrap_or("").is_empty();
 
-            // 3. Shared tags
-            let shared_tags: Vec<String> = b
+            // 3. Shared tags, sorted rarest (most specific) first
+            let mut shared_tags: Vec<String> = b
                 .tags
                 .iter()
                 .filter(|t| a_tags.contains(&t.to_lowercase()))
                 .cloned()
                 .collect();
+            shared_tags.sort_by_key(|t| {
+                let lower = t.to_lowercase();
+                let gen_rank = if is_tag_generic(&lower) { 1usize } else { 0usize };
+                let freq = *tag_df.get(&lower).unwrap_or(&usize::MAX);
+                (gen_rank, freq)
+            });
 
             // 4. TF-IDF cosine similarity + top shared term
             let (cos_sim, top_term) =
                 cosine_with_top_term(&tfidf_vecs[i], norms[i], &tfidf_vecs[j], norms[j]);
+            let same_proj = !a.project.is_empty() && a.project == b.project;
 
             if same_session {
-                let label = if !shared_tags.is_empty() {
-                    format!("同一会话 · {}", shared_tags[0])
+                let label = if let Some(best_tag) = shared_tags.first() {
+                    if !is_tag_generic(&best_tag.to_lowercase()) {
+                        format!("同一会话 · {}", best_tag)
+                    } else {
+                        "同一会话".to_string()
+                    }
                 } else {
                     "同一会话".to_string()
                 };
                 let weight = (0.86 + 0.08 * cos_sim).min(0.96);
                 candidates.push((i, j, EdgeKind::SameSession, weight, label));
             } else if !shared_tags.is_empty() {
-                let tag_preview = shared_tags
+                let specific_tags: Vec<&String> = shared_tags
                     .iter()
-                    .take(2)
-                    .cloned()
-                    .collect::<Vec<_>>()
-                    .join(" / ");
-                let same_proj_bonus = if !a.project.is_empty() && a.project == b.project {
-                    0.08
+                    .filter(|t| !is_tag_generic(&t.to_lowercase()))
+                    .collect();
+
+                // Don't let generic shared words (windows, 搜索, 构建, etc.) alone create strong links
+                if specific_tags.is_empty() {
+                    if !same_proj && cos_sim < 0.16 {
+                        continue;
+                    }
+                    if cos_sim < 0.10 {
+                        continue;
+                    }
+                    let tag_preview = shared_tags.first().cloned().unwrap_or_default();
+                    let weight = (0.26 + 0.35 * cos_sim + if same_proj { 0.05 } else { 0.0 }).min(0.40);
+                    candidates.push((
+                        i,
+                        j,
+                        EdgeKind::SharedTag,
+                        weight,
+                        format!("同属 {}", tag_preview),
+                    ));
                 } else {
-                    0.0
-                };
-                let weight = (0.56
-                    + (shared_tags.len().min(3) as f64) * 0.08
-                    + 0.14 * cos_sim
-                    + same_proj_bonus)
-                    .min(0.88);
-                candidates.push((
-                    i,
-                    j,
-                    EdgeKind::SharedTag,
-                    weight,
-                    format!("都提到 {}", tag_preview),
-                ));
+                    let tag_preview = specific_tags
+                        .iter()
+                        .take(2)
+                        .map(|s| s.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" / ");
+                    let same_proj_bonus = if same_proj { 0.08 } else { 0.0 };
+                    let weight = (0.56
+                        + (specific_tags.len().min(3) as f64) * 0.09
+                        + 0.16 * cos_sim
+                        + same_proj_bonus)
+                        .min(0.88);
+                    candidates.push((
+                        i,
+                        j,
+                        EdgeKind::SharedTag,
+                        weight,
+                        format!("都提到 {}", tag_preview),
+                    ));
+                }
             } else if cos_sim >= SIMILARITY_THRESHOLD {
                 let label = match top_term {
-                    Some(t) => format!("语义相近 · {}", t),
-                    None => "内容相近".to_string(),
+                    Some(t) if !is_generic_term(&t) => format!("语义相近 · {}", t),
+                    _ => "内容相近".to_string(),
                 };
-                let weight = (0.35 + cos_sim * 0.55).min(0.82);
+                let weight = (0.36 + cos_sim * 0.56).min(0.82);
                 candidates.push((i, j, EdgeKind::Similarity, weight, label));
             }
         }
@@ -310,8 +369,9 @@ fn cosine_with_top_term(
         if let Some(&wb) = large.get(term) {
             let prod = wa * wb;
             dot += prod;
-            if prod > best_contrib {
-                best_contrib = prod;
+            let term_rank = if is_generic_term(term) { prod * 0.35 } else { prod };
+            if term_rank > best_contrib {
+                best_contrib = term_rank;
                 best_term = Some(term.as_str());
             }
         }
@@ -323,7 +383,8 @@ fn cosine_with_top_term(
     (sim, best_term.map(|s| s.to_string()))
 }
 
-/// Expands a natural-language query or a clicked focus node across 1–2 hops of the graph.
+/// Expands a natural-language query or a clicked focus node into a focused, tree-like chain
+/// (capped at ~3 primary seeds and ~11 total nodes, with one best parent edge per non-seed node).
 pub fn expand_graph_query(
     graph: &GraphData,
     search: &SearchIndex,
@@ -340,17 +401,16 @@ pub fn expand_graph_query(
             seed_scores.push((fid.to_string(), 10.0));
         }
     } else if !query.trim().is_empty() {
-        let hits = search.search_memories(query, None, project, true, 6);
+        let hits = search.search_memories(query, None, project, true, 8);
         let top_score = hits.first().map(|h| h.score).unwrap_or(1.0).max(0.01);
         for hit in hits {
             if !node_ids.contains(hit.memory.id.as_str()) {
                 continue;
             }
-            // Keep strong matches relative to top match so chain stays focused
-            if seed_scores.is_empty() || hit.score >= top_score * 0.32 {
+            if seed_scores.is_empty() || hit.score >= top_score * SEED_SCORE_RATIO {
                 seed_scores.push((hit.memory.id, hit.score));
             }
-            if seed_scores.len() >= 5 {
+            if seed_scores.len() >= MAX_SEEDS {
                 break;
             }
         }
@@ -376,6 +436,7 @@ pub fn expand_graph_query(
     let mut visited_hop: HashMap<String, (u8, f64)> = HashMap::new();
     let mut queue: VecDeque<(String, u8, f64)> = VecDeque::new();
     let seeds: Vec<String> = seed_scores.iter().map(|(id, _)| id.clone()).collect();
+    let seed_set: HashSet<String> = seeds.iter().cloned().collect();
 
     for (id, score) in seed_scores {
         visited_hop.insert(id.clone(), (0, score));
@@ -385,38 +446,83 @@ pub fn expand_graph_query(
     let mut active_edges: Vec<QueryActiveEdge> = Vec::new();
     let mut seen_edges: HashSet<String> = HashSet::new();
 
+    // Optional: connect directly related seeds (at most one edge per seed pair) if strong
+    if seeds.len() > 1 {
+        for sid in &seeds {
+            if let Some(edges) = adj.get(sid.as_str()) {
+                for edge in edges {
+                    let other = if edge.source == *sid {
+                        &edge.target
+                    } else {
+                        &edge.source
+                    };
+                    if seed_set.contains(other)
+                        && edge.weight >= 0.56
+                        && seen_edges.insert(edge.id.clone())
+                    {
+                        active_edges.push(QueryActiveEdge {
+                            id: edge.id.clone(),
+                            from: sid.clone(),
+                            to: other.clone(),
+                            hop: 1,
+                            label: edge.label.clone(),
+                            kind: edge.kind,
+                            weight: edge.weight,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // Tree-like BFS: each non-seed node gets at most ONE best parent edge; total capped at MAX_CHAIN_NODES
     while let Some((curr, hop, curr_score)) = queue.pop_front() {
-        if hop >= max_hops {
+        if hop >= max_hops || visited_hop.len() >= MAX_CHAIN_NODES {
             continue;
         }
-        let mut neighbors = adj
+        let min_weight = if hop == 0 {
+            MIN_EDGE_WEIGHT_HOP1
+        } else {
+            MIN_EDGE_WEIGHT_HOP2
+        };
+
+        let mut neighbors: Vec<&GraphEdge> = adj
             .get(curr.as_str())
             .cloned()
-            .unwrap_or_default();
-        // Expand along highest-weight edges first; limit fan-out at hop 1 so 2nd hop stays clean
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|e| e.kind == EdgeKind::Supersedes || e.weight >= min_weight)
+            .collect();
+
         neighbors.sort_by(|a, b| {
             b.weight
                 .partial_cmp(&a.weight)
                 .unwrap_or(std::cmp::Ordering::Equal)
         });
-        let fan_limit = if hop == 0 { 5 } else { 2 };
+
+        let fan_limit = if hop == 0 {
+            if seeds.len() == 1 { 4 } else { 3 }
+        } else {
+            2
+        };
         let mut taken = 0usize;
 
         for edge in neighbors {
+            if visited_hop.len() >= MAX_CHAIN_NODES {
+                break;
+            }
             let next_id = if edge.source == curr {
                 &edge.target
             } else {
                 &edge.source
             };
-            let next_hop = hop + 1;
-            let next_score = curr_score * edge.weight * 0.65;
-
-            let already = visited_hop.get(next_id).map(|(h, _)| *h);
-            // Only traverse forward to unvisited or deeper nodes (or connect hop-0 seeds)
-            let is_seed_to_seed = hop == 0 && already == Some(0);
-            if already.is_some() && !is_seed_to_seed {
+            // Strictly tree-like: skip any already-visited node so every non-seed has 1 parent edge
+            if visited_hop.contains_key(next_id) {
                 continue;
             }
+
+            let next_hop = hop + 1;
+            let next_score = curr_score * edge.weight * 0.68;
 
             if seen_edges.insert(edge.id.clone()) {
                 active_edges.push(QueryActiveEdge {
@@ -430,13 +536,11 @@ pub fn expand_graph_query(
                 });
             }
 
-            if already.is_none() {
-                visited_hop.insert(next_id.clone(), (next_hop, next_score));
-                queue.push_back((next_id.clone(), next_hop, next_score));
-                taken += 1;
-                if taken >= fan_limit {
-                    break;
-                }
+            visited_hop.insert(next_id.clone(), (next_hop, next_score));
+            queue.push_back((next_id.clone(), next_hop, next_score));
+            taken += 1;
+            if taken >= fan_limit {
+                break;
             }
         }
     }
@@ -471,15 +575,24 @@ pub fn expand_graph_query(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::demo::demo_dataset;
     use crate::model::now_ms;
 
-    fn mk(id: &str, kind: MemoryKind, title: &str, content: &str, project: &str, tags: &[&str], sid: Option<&str>) -> Memory {
+    fn mk(
+        id: &str,
+        kind: MemoryKind,
+        title: &str,
+        content: &str,
+        project: &str,
+        tags: &[&str],
+        sid: Option<&str>,
+    ) -> Memory {
         Memory {
-            id: id.into(),
+            id: id.to_string(),
             kind,
-            title: title.into(),
-            content: content.into(),
-            project: project.into(),
+            title: title.to_string(),
+            content: content.to_string(),
+            project: project.to_string(),
             tags: tags.iter().map(|s| s.to_string()).collect(),
             status: MemoryStatus::Active,
             superseded_by: None,
@@ -534,5 +647,50 @@ mod tests {
         assert!(res.seeds.contains(&"mem_1".to_string()));
         assert!(res.nodes.iter().any(|n| n.id == "mem_2" && n.hop == 1));
         assert!(res.nodes.iter().any(|n| n.id == "mem_3" && n.hop == 2));
+    }
+
+    #[test]
+    fn demo_query_stays_focused_and_tree_like() {
+        let ds = demo_dataset();
+        let mems = &ds.memories;
+        let graph = build_graph(mems, None, true, true);
+        let idx = SearchIndex::rebuild(ds.memories.clone(), ds.sessions.clone());
+        let res = expand_graph_query(&graph, &idx, "构建卡住怎么解决", None, None, 2);
+
+        assert!(!res.seeds.is_empty() && res.seeds.len() <= MAX_SEEDS);
+        assert!(res.nodes.len() <= MAX_CHAIN_NODES);
+
+        let title_map: HashMap<&str, &str> = mems
+            .iter()
+            .map(|m| (m.id.as_str(), m.title.as_str()))
+            .collect();
+        let seed_titles: Vec<&str> = res
+            .seeds
+            .iter()
+            .filter_map(|id| title_map.get(id.as_str()).copied())
+            .collect();
+        assert!(
+            seed_titles.iter().any(|t| t.contains("Cargo 构建卡住")),
+            "expected Cargo build hang as primary seed, got: {:?}",
+            seed_titles
+        );
+        assert!(
+            !seed_titles.iter().any(|t| t.contains("停用词")),
+            "unrelated stopword memory should not be a primary seed: {:?}",
+            seed_titles
+        );
+
+        // Tree-like: each non-seed node has at most 1 incoming edge
+        let seed_set: HashSet<&str> = res.seeds.iter().map(|s| s.as_str()).collect();
+        let mut in_deg: HashMap<&str, usize> = HashMap::new();
+        for e in &res.edges {
+            if !seed_set.contains(e.to.as_str()) {
+                *in_deg.entry(e.to.as_str()).or_insert(0) += 1;
+            }
+        }
+        assert!(
+            in_deg.values().all(|&d| d <= 1),
+            "expected tree-like chain with at most 1 parent edge per non-seed node"
+        );
     }
 }

@@ -187,12 +187,13 @@ export default function App() {
         const payload = JSON.parse(ev.data);
         if (
           payload.type === 'memory_updated' ||
+          payload.type === 'vectors_updated' ||
           payload.type === 'session_updated' ||
           payload.type === 'settings_updated' ||
           payload.type === 'status_updated'
         ) {
           fetchHealth();
-          if (!demoMode && payload.type === 'memory_updated') {
+          if (!demoMode && ['memory_updated', 'vectors_updated'].includes(payload.type)) {
             fetchGraph();
           }
         }
@@ -335,6 +336,8 @@ export default function App() {
     setCameraAction((prev) => ({ type, seq: (prev?.seq ?? 0) + 1 }));
   };
 
+  const embedding = !demoMode ? health?.embedding : undefined;
+  const vectorMode = embedding && embedding.state !== 'disabled';
   const isEmptyReal = !demoMode && !semanticOnly && !projectFilter && graph.nodes.length === 0;
   const { pref: themePref, mode: themeMode, palette, chainLayout } = useTheme();
   const themeTitle =
@@ -520,12 +523,20 @@ export default function App() {
           <div className="glass-pill rounded-2xl px-3 py-2 flex items-center gap-2 w-fit text-xs">
             <button type="button" aria-pressed={semanticOnly}
               className={`rounded-full px-2 py-1 cursor-pointer ${semanticOnly ? 'v3-chip-active' : 'v3-btn'}`}
-              title="本地中英技术概念匹配，最多三个互选近邻。推断不代表因果关系。"
+              title="向量或本地中英技术概念匹配，最多三个互选近邻。推断不代表因果关系。"
               onClick={() => setSemanticOnly(v => !v)}>
               仅看语义关联
             </button>
             <span className="text-slate-500">
-              {graph.edges.filter(e => e.semantic).length} 条本地推断
+              {graph.edges.filter(e => e.semantic).length} 条{vectorMode ? '语义' : '本地'}推断
+              {vectorMode && (
+                <span className="ml-2" title="独立环境变量配置。仅对活动记忆的标题和正文生成向量。">
+                  · {{ ready: '向量就绪', degraded: '向量降级重试', indexing: '向量索引中', invalid: '向量配置无效', disabled: '已关闭' }[embedding.state]}
+                  （{embedding.indexed}）
+                  {embedding.queries && ' · 查询发送至模型'}
+                  {embedding.relations && ' · 关系判定开启'}
+                </span>
+              )}
               {semanticOnly && !graph.edges.length && ' · 当前范围暂无匹配'}
             </span>
           </div>

@@ -65,6 +65,7 @@ fn scoped_edges_and_revisions() {
     assert_eq!(both.edges.len(), 1);
     assert_eq!(both.edges[0].kind, EdgeKind::SharedTag);
     assert!(both.edges[0].semantic.is_some());
+    b.project = a.project.clone();
     b.supersedes = Some("a".into());
     a.status = MemoryStatus::Superseded;
     let e = &graph(&a, &b).edges[0];
@@ -182,7 +183,7 @@ fn bilingual_recall() {
         let rounds = 20;
         for _ in 0..rounds {
             for (q, expected) in cases {
-                let hits = idx.rank_memories(q, None, None, false, 3, semantic);
+                let hits = idx.rank_memories(q, None, None, false, 3, semantic, None);
                 if hits.iter().any(|h| h.memory.id == expected) {
                     correct += 1
                 }

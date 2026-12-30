@@ -115,6 +115,16 @@ pub fn build_graph(
     include_superseded: bool,
     demo: bool,
 ) -> GraphData {
+    build_indexed_graph(memories, project_filter, include_superseded, demo, &Default::default())
+}
+
+pub fn build_indexed_graph(
+    memories: &[Memory],
+    project_filter: Option<&str>,
+    include_superseded: bool,
+    demo: bool,
+    vectors: &crate::vectors::Snapshot,
+) -> GraphData {
     let proj_filter = project_filter
         .map(|p| p.trim().to_lowercase())
         .filter(|p| !p.is_empty());
@@ -140,7 +150,7 @@ pub fn build_graph(
         .collect();
 
     let n = filtered.len();
-    let id_set: HashSet<&str> = filtered.iter().map(|m| m.id.as_str()).collect();
+    let id_set: HashSet<_> = filtered.iter().map(|m| (&m.project, &m.id)).collect();
 
     // Compute tag document frequency so generic / overly common tags are discounted
     let mut tag_df: HashMap<String, usize> = HashMap::new();
@@ -211,6 +221,7 @@ pub fn build_graph(
     let mut candidates: Vec<(usize, usize, EdgeKind, f64, String)> = Vec::new();
 
     let concepts: Vec<_> = filtered.iter().map(|m| Concepts::memory(m)).collect();
+    let dense: Vec<_> = filtered.iter().map(|m| vectors.vector(m)).collect();
     // Retain O(nK) semantic candidates even if all documents cover one topic.
     let mut nearest = vec![Vec::<(usize, f64)>::new(); n];
     for i in 0..n {
@@ -221,16 +232,18 @@ pub fn build_graph(
             let b = filtered[j];
 
             // 1. Supersede relationship (highest priority)
-            let is_supersede = a.supersedes.as_deref() == Some(b.id.as_str())
+            let is_supersede = a.project == b.project && (a.supersedes.as_deref() == Some(b.id.as_str())
                 || b.supersedes.as_deref() == Some(a.id.as_str())
                 || a.superseded_by.as_deref() == Some(b.id.as_str())
-                || b.superseded_by.as_deref() == Some(a.id.as_str());
+                || b.superseded_by.as_deref() == Some(a.id.as_str()));
             if is_supersede {
                 candidates.push((i, j, EdgeKind::Supersedes, 1.0, "结论演进".to_string()));
                 continue;
             }
 
-            if let Some(score) = concepts[i].similarity(&concepts[j]) {
+            let similarity = dense[i].zip(dense[j]).and_then(|(x,y)| vectors.score(x,y))
+                .or_else(|| concepts[i].similarity(&concepts[j]));
+            if let Some(score) = similarity {
                 for (from, to) in [(i, j), (j, i)] {
                     let list = &mut nearest[from];
                     list.push((to, score));
@@ -385,7 +398,8 @@ pub fn build_graph(
             if i >= j || !nearest[j].iter().any(|&(k, _)| k == i) {
                 continue;
             }
-            let Some(hit) = concepts[i].compare(&concepts[j]) else { continue };
+            let Some(hit) = vectors.compare(filtered[i], filtered[j])
+                .or_else(|| concepts[i].compare(&concepts[j])) else { continue };
             let label = format!("语义推断 · {}", hit.concept);
             let weight = 0.8 * hit.similarity;
             if let Some(&idx) = pairs.get(&(i, j)) {
@@ -423,11 +437,11 @@ pub fn build_graph(
             tags: m.tags.clone(),
             status: m.status,
             source_session_id: m.source_session_id.clone(),
-            supersedes: m.supersedes.clone().filter(|id| id_set.contains(id.as_str())),
+            supersedes: m.supersedes.clone().filter(|id| id_set.contains(&(&m.project, id))),
             superseded_by: m
                 .superseded_by
                 .clone()
-                .filter(|id| id_set.contains(id.as_str())),
+                .filter(|id| id_set.contains(&(&m.project, id))),
             created_at: m.created_at,
             updated_at: m.updated_at,
             degree: deg[idx],
@@ -482,6 +496,18 @@ pub fn expand_graph_query(
     project: Option<&str>,
     max_hops: u8,
 ) -> GraphQueryResult {
+    expand_indexed_query(graph, search, query, focus_id, project, max_hops, None)
+}
+
+pub fn expand_indexed_query(
+    graph: &GraphData,
+    search: &SearchIndex,
+    query: &str,
+    focus_id: Option<&str>,
+    project: Option<&str>,
+    max_hops: u8,
+    vector: Option<&crate::vectors::Query>,
+) -> GraphQueryResult {
     let node_ids: HashSet<&str> = graph.nodes.iter().map(|n| n.id.as_str()).collect();
 
     let mut seed_scores: Vec<(String, f64)> = Vec::new();
@@ -490,7 +516,7 @@ pub fn expand_graph_query(
             seed_scores.push((fid.to_string(), 10.0));
         }
     } else if !query.trim().is_empty() {
-        let hits = search.search_memories(query, None, project, true, usize::MAX);
+        let hits = search.rank_memories(query, None, project, true, usize::MAX, true, vector);
         let hits: Vec<_> = hits.into_iter()
             .filter(|h| node_ids.contains(h.memory.id.as_str()))
             .take(8)

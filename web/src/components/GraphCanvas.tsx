@@ -403,7 +403,7 @@ function hashStr(s: string): number {
 
 function graphStructureKey(graph: GraphData): string {
   const nIds = graph.nodes.map((n) => n.id).sort().join(',');
-  const eIds = graph.edges.map((e) => JSON.stringify([e.id, e.source, e.target, e.label, e.weight])).sort().join(',');
+  const eIds = graph.edges.map((e) => JSON.stringify([e.id, e.source, e.target, e.label, e.weight, e.semantic?.relation?.kind])).sort().join(',');
   return (graph.demo ? '1' : '0') + '|' + nIds + '|' + eIds;
 }
 
@@ -1948,7 +1948,9 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
             y1,
             cpx,
             cpy,
-            text: e.semantic ? `推断 · ${e.semantic.concept}` : e.label,
+            text: e.semantic?.relation
+              ? `未核实 · ${{ depends_on: '依赖', solves: '解决', supports: '支持' }[e.semantic.relation.kind]}`
+              : e.semantic ? `推断 · ${e.semantic.concept}` : e.label,
             color: fromG.a,
             priority: isHoveredChainEdge || isHoverEdge ? 3 : hop === 1 ? 2 : 1,
             isHover: Boolean(isHoverEdge || isHoveredChainEdge),

@@ -341,7 +341,7 @@ impl SearchIndex {
         include_superseded: bool,
         limit: usize,
     ) -> Vec<ScoredMemory> {
-        self.rank_memories(query, kind, project, include_superseded, limit, true)
+        self.rank_memories(query, kind, project, include_superseded, limit, true, None)
     }
 
     // Extraction candidates may be sent to the existing LLM. Keep that boundary unchanged.
@@ -353,6 +353,7 @@ impl SearchIndex {
         include_superseded: bool,
         limit: usize,
         semantic: bool,
+        vector: Option<&crate::vectors::Query>,
     ) -> Vec<ScoredMemory> {
         let q_trim = query.trim();
         let proj_filter = project.map(|p| p.trim().to_lowercase()).filter(|p| !p.is_empty());
@@ -383,6 +384,10 @@ impl SearchIndex {
         let concepts = semantic.then(|| Concepts::parse(q_trim));
         let q_terms: HashSet<String> = tokenize_query(q_trim).into_iter().collect();
         let q_lower = q_trim.to_lowercase();
+        let ticket = q_lower.split_once('-').is_some_and(|(key, num)| {
+            !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphabetic())
+                && !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit())
+        });
         let n = self.memories.len().max(1) as f64;
         let k1 = 1.5;
         let b = 0.75;
@@ -491,7 +496,8 @@ impl SearchIndex {
                     score *= 0.45;
                 }
             }
-            let evidence = concepts.as_ref().and_then(|q| q.compare(&doc.concepts));
+            let evidence = vector.and_then(|q| q.compare(mem))
+                .or_else(|| concepts.as_ref().and_then(|q| q.compare(&doc.concepts)));
             if let Some(hit) = &evidence {
                 score += 5.0 * hit.similarity;
             }
@@ -504,11 +510,17 @@ impl SearchIndex {
             }
         }
 
+        // Keep exact issue IDs ahead of approximate neighbors, including longer ID prefixes.
+        let exact = |hit: &ScoredMemory| {
+            ticket && self.memories[&hit.memory.id].1.lower_blob
+                .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
+                .any(|word| word == q_lower)
+        };
         results.sort_by(|a, b| {
-            b.score
+            exact(b).cmp(&exact(a)).then_with(|| b.score
                 .partial_cmp(&a.score)
                 .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| b.memory.updated_at.cmp(&a.memory.updated_at))
+                .then_with(|| b.memory.updated_at.cmp(&a.memory.updated_at)))
         });
         results.truncate(limit);
         results
@@ -589,6 +601,11 @@ impl SearchIndex {
     }
 
     pub fn related_memories(&self, target: &Memory, limit: usize) -> Vec<Memory> {
+        self.related_with_vectors(target, limit, &Default::default())
+    }
+
+    pub fn related_with_vectors(&self, target: &Memory, limit: usize, vectors: &crate::vectors::Snapshot) -> Vec<Memory> {
+        let target_vector = vectors.vector(target);
         let concepts = Concepts::memory(target);
         let target_tags: HashSet<String> =
             target.tags.iter().map(|t| t.to_lowercase()).collect();
@@ -601,7 +618,9 @@ impl SearchIndex {
             let mut score = 0.0;
             if !target.project.is_empty() && m.project == target.project {
                 score += 1.0;
-                if let Some(score_match) = concepts.similarity(&doc.concepts) {
+                let sim = target_vector.and_then(|a| vectors.score(a, vectors.vector(m)?))
+                    .or_else(|| concepts.similarity(&doc.concepts));
+                if let Some(score_match) = sim {
                     score += 4.0 * score_match;
                 }
             }

@@ -117,6 +117,7 @@ export const DetailCard: React.FC<DetailCardProps> = ({
             <div className="space-y-2">
               {connectedEdges.map(({ edge, neighbor }) => {
                 const nMeta = KIND_META[neighbor.kind];
+                const relation = edge.semantic?.relation;
                 return (
                   <button
                     key={edge.id}
@@ -142,8 +143,20 @@ export const DetailCard: React.FC<DetailCardProps> = ({
                     </div>
                     {edge.semantic && (
                       <div className="mt-1 text-[12px] leading-5 text-teal-700">
-                        {edge.semantic.status === 'inferred' ? '推断' : '已确认'} · 无向 · 概念相似度 {Math.round(edge.semantic.similarity * 100)}%
-                        <div>「{edge.semantic.evidence[edge.source === node.id ? 0 : 1]}」与「{edge.semantic.evidence[edge.source === node.id ? 1 : 0]}」均匹配“{edge.semantic.concept}”。仅表示主题相近。</div>
+                        {edge.semantic.status === 'inferred' ? '推断' : '已确认'} · 无向 · {edge.semantic.version === 'embedding-v1' ? '向量余弦相似度' : '概念相似度'} {Math.round(edge.semantic.similarity * 100)}%
+                        {edge.semantic.version === 'embedding-v1'
+                          ? <div>标题和正文的向量接近，仅表示主题相似。</div>
+                          : <div>「{edge.semantic.evidence[edge.source === node.id ? 0 : 1]}」与「{edge.semantic.evidence[edge.source === node.id ? 1 : 0]}」均匹配“{edge.semantic.concept}”。仅表示主题相近。</div>}
+                        {relation && (
+                          <div className="mt-2 border-t pt-1 text-amber-700">
+                            未核实 · 模型自评 {Math.round(relation.confidence * 100)}%
+                            <div>{relation.source === node.id ? '当前记忆' : '关联记忆'}
+                              {{ depends_on: '依赖', supports: '支持', solves: '解决' }[relation.kind]}
+                              {relation.target === node.id ? '当前记忆' : '关联记忆'}</div>
+                            <div>起点「{relation.source_quote}」</div>
+                            <div>终点「{relation.target_quote}」</div>
+                          </div>
+                        )}
                       </div>
                     )}
                   </button>

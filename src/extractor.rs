@@ -211,7 +211,8 @@ pub async fn process_job(
         } else {
             Some(session.project.as_str())
         };
-        idx.rank_memories(&query_seed, None, proj, false, 6, false)
+        idx.rank_memories(&query_seed, None, proj, false, 6, false, None)
+            .into_iter().filter(|h| h.memory.project == session.project).collect::<Vec<_>>()
     };
 
     let related_text = if related.is_empty() {
@@ -332,11 +333,15 @@ pub async fn process_job(
             .take(6)
             .collect();
 
+        // A model response cannot select an arbitrary record or supersede a later session.
+        let target = op.target_id.as_deref().filter(|id| {
+            related.iter().any(|h| h.memory.id == *id)
+        });
         match op.action.trim().to_lowercase().as_str() {
             "merge" => {
-                if let Some(target_id) = op.target_id.as_deref().filter(|s| !s.is_empty()) {
+                if let Some(target_id) = target {
                     if let Some(mut existing) = state.store.get_memory(target_id)? {
-                        if existing.status == MemoryStatus::Active {
+                        if can_revise(state, &session, &existing) {
                             existing.history.push(MemoryRevision {
                                 timestamp: now,
                                 action: "merge".into(),
@@ -366,9 +371,9 @@ pub async fn process_job(
             }
             "supersede" => {
                 let mut old_id_used = None;
-                if let Some(target_id) = op.target_id.as_deref().filter(|s| !s.is_empty()) {
+                if let Some(target_id) = target {
                     if let Some(mut old) = state.store.get_memory(target_id)? {
-                        if old.status == MemoryStatus::Active {
+                        if can_revise(state, &session, &old) {
                             let new_mem = create_memory(
                                 state,
                                 kind,
@@ -400,6 +405,16 @@ pub async fn process_job(
     }
 
     Ok(())
+}
+
+fn can_revise(state: &AppState, session: &crate::model::Session, old: &Memory) -> bool {
+    if old.status != MemoryStatus::Active || old.project != session.project {
+        return false;
+    }
+    let previous = old.source_session_id.as_ref()
+        .and_then(|sid| state.store.get_session(sid).ok().flatten())
+        .map(|s| s.updated_at).unwrap_or(old.updated_at);
+    previous <= session.updated_at
 }
 
 fn create_memory(

@@ -616,13 +616,16 @@ async fn list_memories(
             limit,
         )
     } else {
+        let vector = state.vectors.query(&params.q).await;
         let idx = state.search.read().unwrap();
-        idx.search_memories(
+        idx.rank_memories(
             &params.q,
             kind,
             params.project.as_deref(),
             params.include_superseded,
             limit,
+            true,
+            vector.as_ref(),
         )
     };
     let items: Vec<MemoryItemResponse> = hits
@@ -704,13 +707,13 @@ struct DemoFlagQuery {
 }
 
 // Only annotate IDs already included by the existing detail endpoint.
-fn related_evidence(mem: &Memory, related: &[Memory]) -> serde_json::Value {
+fn related_evidence(mem: &Memory, related: &[Memory], vectors: &crate::vectors::Snapshot) -> serde_json::Value {
     use crate::semantic::Concepts;
     let source = Concepts::memory(mem);
     let hits: Vec<_> = related.iter()
         .filter(|m| !mem.project.is_empty() && mem.project == m.project)
         .filter_map(|m| {
-            let hit = source.compare(&Concepts::memory(m))?;
+            let hit = vectors.compare(mem,m).or_else(|| source.compare(&Concepts::memory(m)))?;
             Some(serde_json::json!({"source": mem.id, "target": m.id, "semantic": hit}))
         })
         .collect();
@@ -735,7 +738,7 @@ async fn get_memory(
         return Ok(Json(serde_json::json!({
             "memory": mem,
             "related": related,
-            "semantic_related": related_evidence(&mem, &related),
+            "semantic_related": related_evidence(&mem, &related, &Default::default()),
             "source_session": source_session,
             "source_messages": [],
             "demo": true,
@@ -750,7 +753,8 @@ async fn get_memory(
         return Err((StatusCode::NOT_FOUND, "未找到该记忆".to_string()));
     };
 
-    let related = state.search.read().unwrap().related_memories(&mem, 6);
+    let vectors = state.vectors.snapshot();
+    let related = state.search.read().unwrap().related_with_vectors(&mem, 6, &vectors);
     let source_session = match &mem.source_session_id {
         Some(sid) => state.store.get_session(sid).ok().flatten(),
         None => None,
@@ -763,7 +767,7 @@ async fn get_memory(
     Ok(Json(serde_json::json!({
         "memory": mem,
         "related": related,
-        "semantic_related": related_evidence(&mem, &related),
+        "semantic_related": related_evidence(&mem, &related, &vectors),
         "source_session": source_session,
         "source_messages": source_messages,
         "demo": false,
@@ -921,11 +925,12 @@ async fn get_graph(
         return Json(g.filter_semantic(params.semantic_only));
     }
     let mems = state.store.list_memories().unwrap_or_default();
-    let g = build_graph(
+    let g = crate::graph::build_indexed_graph(
         &mems,
         params.project.as_deref(),
         params.include_superseded,
         false,
+        &state.vectors.snapshot(),
     );
     Json(g.filter_semantic(params.semantic_only))
 }
@@ -964,16 +969,21 @@ async fn query_graph(
         );
         return Json(res);
     }
+    let query = if params.focus_id.is_none() {
+        state.vectors.query(&params.q).await
+    } else { None };
     let mems = state.store.list_memories().unwrap_or_default();
-    let g = build_graph(&mems, params.project.as_deref(), true, false).filter_semantic(params.semantic_only);
+    let g = crate::graph::build_indexed_graph(&mems, params.project.as_deref(), true, false,
+        &state.vectors.snapshot()).filter_semantic(params.semantic_only);
     let idx = state.search.read().unwrap();
-    let res = expand_graph_query(
+    let res = crate::graph::expand_indexed_query(
         &g,
         &idx,
         &params.q,
         params.focus_id.as_deref(),
         params.project.as_deref(),
         max_hops,
+        query.as_ref(),
     );
     Json(res)
 }

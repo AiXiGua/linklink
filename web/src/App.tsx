@@ -1,7 +1,11 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowRight,
   ArrowUpCircle,
+  ChevronDown,
+  ChevronUp,
   Database,
+  GitFork,
   LayoutGrid,
   LocateFixed,
   Monitor,
@@ -21,7 +25,7 @@ import { ImportModal } from './components/ImportModal';
 import { ListView } from './components/ListView';
 import { SettingsModal, SettingsSection } from './components/SettingsModal';
 import { QueueProgressPill, useQueueSync } from './components/QueueProgress';
-import { cycleThemePref, getCanvasTheme, PaletteId, useTheme } from './theme';
+import { ChainLayoutMode, cycleThemePref, getCanvasTheme, PaletteId, setChainLayout, setThemePref, ThemePref, useTheme } from './theme';
 import {
   GraphData,
   GraphEdge,
@@ -67,6 +71,8 @@ export default function App() {
   const [updateInfo, setUpdateInfo] = useState<UpdateState | null>(null);
   const [importOpen, setImportOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [controlsExpanded, setControlsExpanded] = useState(false);
+  const controlsRef = useRef<HTMLDivElement | null>(null);
   const [settingsSection, setSettingsSection] = useState<SettingsSection>('model');
   const openSettings = (next: SettingsSection = 'model') => {
     setSettingsSection(next);
@@ -219,6 +225,7 @@ export default function App() {
       } else if (e.key === 'Escape') {
         if (importOpen) setImportOpen(false);
         else if (settingsOpen) setSettingsOpen(false);
+        else if (controlsExpanded) setControlsExpanded(false);
         else if (selectedNodeId) {
           setSelectedNodeId(null);
           setDetail(null);
@@ -231,7 +238,18 @@ export default function App() {
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [importOpen, settingsOpen, selectedNodeId, query]);
+  }, [importOpen, settingsOpen, controlsExpanded, selectedNodeId, query]);
+
+  useEffect(() => {
+    if (!controlsExpanded) return;
+    const onDown = (e: MouseEvent) => {
+      if (controlsRef.current && !controlsRef.current.contains(e.target as Node)) {
+        setControlsExpanded(false);
+      }
+    };
+    window.addEventListener('mousedown', onDown);
+    return () => window.removeEventListener('mousedown', onDown);
+  }, [controlsExpanded]);
 
   // Select a node -> re-center chain on it & open floating detail card
   const handleSelectNode = useCallback(
@@ -300,7 +318,7 @@ export default function App() {
   };
 
   const isEmptyReal = !demoMode && graph.nodes.length === 0;
-  const { pref: themePref, mode: themeMode, palette } = useTheme();
+  const { pref: themePref, mode: themeMode, palette, chainLayout } = useTheme();
   const themeTitle =
     themePref === 'light'
       ? '当前：浅色主题，点击切换为深色'
@@ -320,6 +338,8 @@ export default function App() {
           projectFilter={projectFilter}
           onSelectNode={handleSelectNode}
           cameraAction={cameraAction}
+          chainLayout={chainLayout}
+          paused={settingsOpen || importOpen}
         />
       ) : (
         <ListView
@@ -456,21 +476,6 @@ export default function App() {
           </button>
 
           <button
-            onClick={cycleThemePref}
-            className="p-1.5 rounded-xl v3-btn cursor-pointer"
-            title={themeTitle}
-            aria-label={themeTitle}
-          >
-            {themePref === 'system' ? (
-              <Monitor className="w-4 h-4" />
-            ) : themeMode === 'dark' ? (
-              <Sun className="w-4 h-4" />
-            ) : (
-              <Moon className="w-4 h-4" />
-            )}
-          </button>
-
-          <button
             onClick={() => openSettings('model')}
             aria-label="设置"
             className="relative p-1.5 rounded-xl v3-btn cursor-pointer"
@@ -484,7 +489,9 @@ export default function App() {
         </div>
         </div>
         <div className="app-progress pointer-events-auto empty:hidden">
-          <QueueProgressPill onClick={() => openSettings('import')} demoMode={demoMode} />
+          {!settingsOpen && !importOpen && (
+            <QueueProgressPill onClick={() => openSettings('import')} demoMode={demoMode} />
+          )}
         </div>
         </div>
       </header>
@@ -547,35 +554,146 @@ export default function App() {
         </div>
       )}
 
-      {/* Bottom-Right Zoom & Fit Controls */}
-      {viewMode === 'graph' && !isEmptyReal && (
+      {/* Bottom-Right Zoom, Theme & Layout Controls */}
+      {!isEmptyReal && (
         <div
-          className={`fixed bottom-4 z-20 glass-pill rounded-2xl p-1 flex items-center gap-0.5 transition-all ${
+          ref={controlsRef}
+          className={`fixed bottom-4 z-20 flex flex-col items-end gap-2 transition-[right] duration-200 ${
             selectedNode ? 'right-[418px]' : 'right-4'
           }`}
         >
-          <button
-            onClick={() => triggerCamera('zoom_in')}
-            className="p-2 rounded-xl v3-btn cursor-pointer"
-            title="放大"
-          >
-            <ZoomIn className="w-4 h-4" />
-          </button>
-          <button
-            onClick={() => triggerCamera('zoom_out')}
-            className="p-2 rounded-xl v3-btn cursor-pointer"
-            title="缩小"
-          >
-            <ZoomOut className="w-4 h-4" />
-          </button>
-          <button
-            onClick={() => triggerCamera('fit')}
-            className="p-2 rounded-xl v3-btn cursor-pointer"
-            title="重置视图"
-            aria-label="重置视图"
-          >
-            <LocateFixed className="w-4 h-4" aria-hidden="true" />
-          </button>
+          {controlsExpanded && (
+            <div
+              className="glass-panel rounded-2xl p-3 w-64 space-y-3 animate-modal-in"
+              role="region"
+              aria-label="视图与外观快捷选项"
+            >
+              <div>
+                <div className="text-[11px] font-semibold v3-muted mb-1.5 px-0.5">显示模式</div>
+                <div className="grid grid-cols-3 gap-1 p-0.5 rounded-xl bg-slate-100 border border-slate-200/70">
+                  {(
+                    [
+                      { id: 'light' as ThemePref, label: '浅色', icon: Sun },
+                      { id: 'dark' as ThemePref, label: '深色', icon: Moon },
+                      { id: 'system' as ThemePref, label: '系统', icon: Monitor },
+                    ]
+                  ).map(({ id, label, icon: Icon }) => {
+                    const active = themePref === id;
+                    return (
+                      <button
+                        key={id}
+                        type="button"
+                        onClick={() => setThemePref(id)}
+                        aria-pressed={active}
+                        className={`px-2 py-1.5 rounded-lg text-[11px] font-medium inline-flex items-center justify-center gap-1 transition-colors cursor-pointer ${
+                          active ? 'v3-btn-active' : 'v3-btn'
+                        }`}
+                      >
+                        <Icon className="w-3.5 h-3.5" aria-hidden="true" />
+                        {label}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {viewMode === 'graph' && (
+                <div>
+                  <div className="text-[11px] font-semibold v3-muted mb-1.5 px-0.5">查询链连线方向</div>
+                  <div className="grid grid-cols-2 gap-1 p-0.5 rounded-xl bg-slate-100 border border-slate-200/70">
+                    {(
+                      [
+                        { id: 'radial' as ChainLayoutMode, label: '上下左右连接', icon: GitFork },
+                        { id: 'horizontal' as ChainLayoutMode, label: '向右连接', icon: ArrowRight },
+                      ]
+                    ).map(({ id, label, icon: Icon }) => {
+                      const active = chainLayout === id;
+                      return (
+                        <button
+                          key={id}
+                          type="button"
+                          onClick={() => setChainLayout(id)}
+                          aria-pressed={active}
+                          className={`px-2 py-1.5 rounded-lg text-[11px] font-medium inline-flex items-center justify-center gap-1 transition-colors cursor-pointer ${
+                            active ? 'v3-btn-active' : 'v3-btn'
+                          }`}
+                        >
+                          <Icon className="w-3.5 h-3.5 shrink-0" aria-hidden="true" />
+                          <span>{label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
+          <div className="glass-pill rounded-2xl p-1 flex items-center gap-0.5">
+            {viewMode === 'graph' && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => triggerCamera('zoom_in')}
+                  className="p-2 rounded-xl v3-btn cursor-pointer"
+                  title="放大"
+                  aria-label="放大"
+                >
+                  <ZoomIn className="w-4 h-4" aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => triggerCamera('zoom_out')}
+                  className="p-2 rounded-xl v3-btn cursor-pointer"
+                  title="缩小"
+                  aria-label="缩小"
+                >
+                  <ZoomOut className="w-4 h-4" aria-hidden="true" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => triggerCamera('fit')}
+                  className="p-2 rounded-xl v3-btn cursor-pointer"
+                  title="重置视图"
+                  aria-label="重置视图"
+                >
+                  <LocateFixed className="w-4 h-4" aria-hidden="true" />
+                </button>
+                <div className="w-px h-4 v3-divider mx-0.5" />
+              </>
+            )}
+            <button
+              type="button"
+              onClick={cycleThemePref}
+              className="p-2 rounded-xl v3-btn cursor-pointer"
+              title={themeTitle}
+              aria-label={themeTitle}
+            >
+              {themePref === 'system' ? (
+                <Monitor className="w-4 h-4" aria-hidden="true" />
+              ) : themeMode === 'dark' ? (
+                <Sun className="w-4 h-4" aria-hidden="true" />
+              ) : (
+                <Moon className="w-4 h-4" aria-hidden="true" />
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => setControlsExpanded((v) => !v)}
+              className={`p-2 rounded-xl cursor-pointer transition-colors ${
+                controlsExpanded ? 'v3-btn-active' : 'v3-btn'
+              }`}
+              title={controlsExpanded ? '收起视图选项' : '展开明暗与连线方向选项'}
+              aria-label={controlsExpanded ? '收起视图选项' : '展开明暗与连线方向选项'}
+              aria-expanded={controlsExpanded}
+            >
+              {controlsExpanded ? (
+                <ChevronDown className="w-4 h-4" aria-hidden="true" />
+              ) : (
+                <ChevronUp className="w-4 h-4" aria-hidden="true" />
+              )}
+            </button>
+          </div>
         </div>
       )}
 

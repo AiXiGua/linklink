@@ -8,6 +8,7 @@ import {
 } from '../types';
 import {
   CanvasTheme,
+  ChainLayoutMode,
   getCanvasTheme,
   PaletteId,
   rgba as hexA,
@@ -58,6 +59,8 @@ interface GraphCanvasProps {
   projectFilter: string | null;
   onSelectNode: (node: GraphNode | null) => void;
   cameraAction: { type: 'fit' | 'zoom_in' | 'zoom_out'; seq: number } | null;
+  chainLayout?: ChainLayoutMode;
+  paused?: boolean;
 }
 
 const FONT_FAMILY =
@@ -72,34 +75,65 @@ function getMeasureCtx(): CanvasRenderingContext2D | null {
   return measureCtxCache;
 }
 
+const textWidthCache = new Map<string, number>();
+const ellipsizeCache = new Map<string, { text: string; width: number; truncated: boolean }>();
+
+function clearTextCaches() {
+  textWidthCache.clear();
+  ellipsizeCache.clear();
+}
+
+function measureTextCached(
+  ctx: CanvasRenderingContext2D | null,
+  text: string,
+  font: string
+): number {
+  const key = font + '\0' + text;
+  const cached = textWidthCache.get(key);
+  if (cached !== undefined) return cached;
+  const m = ctx || getMeasureCtx();
+  if (!m) return text.length * 11;
+  m.font = font;
+  const w = m.measureText(text).width;
+  if (textWidthCache.size > 5000) textWidthCache.clear();
+  textWidthCache.set(key, w);
+  return w;
+}
+
 function ellipsizeToWidth(
   ctx: CanvasRenderingContext2D | null,
   text: string,
   font: string,
   maxWidth: number
 ): { text: string; width: number; truncated: boolean } {
-  const m = ctx || getMeasureCtx();
-  if (!m) {
-    return { text, width: text.length * 11, truncated: false };
-  }
-  m.font = font;
-  const fullW = m.measureText(text).width;
+  const maxWKey = Math.round(maxWidth);
+  const key = font + '\0' + maxWKey + '\0' + text;
+  const cached = ellipsizeCache.get(key);
+  if (cached) return cached;
+
+  const fullW = measureTextCached(ctx, text, font);
   if (fullW <= maxWidth) {
-    return { text, width: fullW, truncated: false };
+    const res = { text, width: fullW, truncated: false };
+    if (ellipsizeCache.size > 5000) ellipsizeCache.clear();
+    ellipsizeCache.set(key, res);
+    return res;
   }
   const ellipsis = '…';
-  const ellW = m.measureText(ellipsis).width;
+  const ellW = measureTextCached(ctx, ellipsis, font);
   const budget = Math.max(12, maxWidth - ellW);
   let lo = 0;
   let hi = text.length;
   while (lo < hi) {
     const mid = Math.ceil((lo + hi) / 2);
-    const w = m.measureText(text.slice(0, mid)).width;
+    const w = measureTextCached(ctx, text.slice(0, mid), font);
     if (w <= budget) lo = mid;
     else hi = mid - 1;
   }
   const cut = text.slice(0, Math.max(1, lo)).trimEnd() + ellipsis;
-  return { text: cut, width: m.measureText(cut).width, truncated: true };
+  const res = { text: cut, width: measureTextCached(ctx, cut, font), truncated: true };
+  if (ellipsizeCache.size > 5000) ellipsizeCache.clear();
+  ellipsizeCache.set(key, res);
+  return res;
 }
 
 function computePillMetrics(
@@ -371,7 +405,7 @@ function graphStructureKey(graph: GraphData): string {
   return (graph.demo ? '1' : '0') + '|' + nIds + '|' + eIds;
 }
 
-export const GraphCanvas: React.FC<GraphCanvasProps> = ({
+const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
   graph,
   queryResult,
   selectedId,
@@ -379,6 +413,8 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
   projectFilter,
   onSelectNode,
   cameraAction,
+  chainLayout = 'radial',
+  paused = false,
 }) => {
   const { mode: themeMode, palette } = useTheme();
   const themeRef = useRef<ThemeMode>(themeMode);
@@ -430,16 +466,69 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
   const selectedRef = useRef<string | null>(null);
   const kindFilterRef = useRef<MemoryKind | null>(null);
   const projectFilterRef = useRef<string | null>(null);
+  const chainLayoutRef = useRef<ChainLayoutMode>(chainLayout);
+  const pausedRef = useRef<boolean>(paused);
   const chainStartTimeRef = useRef<number>(0);
+  const scheduleRenderRef = useRef<() => void>(() => {});
+  const canvasSizeRef = useRef<{ w: number; h: number }>({ w: 0, h: 0 });
+  const fontGenRef = useRef<number>(0);
+  const clusterStatsRef = useRef<Array<{
+    projName: string;
+    cx: number;
+    cy: number;
+    minY: number;
+    maxR: number;
+    count: number;
+    idx: number;
+  }>>([]);
+  const queryDerivedRef = useRef<{
+    hopMap: Map<string, number>;
+    seedOrder: Map<string, number>;
+    activeEdgeMap: Map<string, {
+      hop: number;
+      from: string;
+      to: string;
+      label: string;
+      kind: GraphEdge['kind'];
+      weight: number;
+    }>;
+  }>({
+    hopMap: new Map(),
+    seedOrder: new Map(),
+    activeEdgeMap: new Map(),
+  });
+  const overviewLabelCacheRef = useRef<{
+    key: string;
+    items: Array<{
+      node: SimNode;
+      box: Box;
+      pw: number;
+      ph: number;
+      text: string;
+      font: string;
+      isForced: boolean;
+    }>;
+  }>({ key: '', items: [] });
 
   useEffect(() => {
     selectedRef.current = selectedId;
+    scheduleRenderRef.current();
   }, [selectedId]);
 
   useEffect(() => {
     kindFilterRef.current = kindFilter;
     projectFilterRef.current = projectFilter;
+    scheduleRenderRef.current();
   }, [kindFilter, projectFilter]);
+
+  useEffect(() => {
+    pausedRef.current = paused;
+    if (!paused) scheduleRenderRef.current();
+  }, [paused]);
+
+  useEffect(() => {
+    scheduleRenderRef.current();
+  }, [themeMode, palette]);
 
   const computeFitBounds = (
     minX: number,
@@ -548,90 +637,172 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
       }
     }
 
-    const colMap = new Map<number, SimNode[]>();
-    for (const n of activeNodes) {
-      const hop = hopMap.get(n.id) ?? 2;
-      const list = colMap.get(hop);
-      if (list) list.push(n);
-      else colMap.set(hop, [n]);
-    }
-    const cols = Array.from(colMap.keys()).sort((a, b) => a - b);
-
-    const colGap = 158;
-    const rowGap = 26;
-    const colMaxLeftExtent = new Map<number, number>();
-    const colMaxRightExtent = new Map<number, number>();
-    for (const c of cols) {
-      let maxL = 0;
-      let maxR = 0;
-      for (const n of colMap.get(c)!) {
-        maxL = Math.max(maxL, n.pillW / 2 + n.glyphReserve);
-        maxR = Math.max(maxR, n.pillW / 2);
-      }
-      colMaxLeftExtent.set(c, maxL);
-      colMaxRightExtent.set(c, maxR);
-    }
-
-    const colX = new Map<number, number>();
-    let cursorX = 0;
-    cols.forEach((c, idx) => {
-      const leftExt = colMaxLeftExtent.get(c)!;
-      const rightExt = colMaxRightExtent.get(c)!;
-      if (idx === 0) {
-        colX.set(c, leftExt);
-        cursorX = leftExt + rightExt;
-      } else {
-        const cx = cursorX + colGap + leftExt;
-        colX.set(c, cx);
-        cursorX = cx + rightExt;
-      }
-    });
-
     const pos = new Map<string, { x: number; y: number }>();
     const seedOrder = new Map<string, number>();
     qr.seeds.forEach((id, i) => seedOrder.set(id, i));
+    const layoutMode = chainLayoutRef.current;
 
-    for (const c of cols) {
-      const list = colMap.get(c)!;
-      if (c === cols[0]) {
-        list.sort(
-          (a, b) =>
-            (seedOrder.get(a.id) ?? 999) - (seedOrder.get(b.id) ?? 999) ||
-            a.homeY - b.homeY
-        );
-      } else {
-        list.sort((a, b) => {
-          const avgParentY = (id: string, fallback: number) => {
-            const ps = parentsAll.get(id);
-            if (!ps || ps.length === 0) {
-              const p = parentMap.get(id);
-              return p && pos.has(p) ? pos.get(p)!.y : fallback;
-            }
-            let sum = 0;
-            let cnt = 0;
-            for (const pid of ps) {
-              const pp = pos.get(pid);
-              if (pp) {
-                sum += pp.y;
-                cnt++;
-              }
-            }
-            return cnt > 0 ? sum / cnt : fallback;
-          };
-          const ya = avgParentY(a.id, a.homeY);
-          const yb = avgParentY(b.id, b.homeY);
-          return ya - yb || a.id.localeCompare(b.id);
+    if (layoutMode === 'radial') {
+      // Radial all-directions layout ("上下左右连接"): seeds centered, hop-1 distributed around 360°, hop-2 fanning outward
+      const hop0: SimNode[] = [];
+      const hop1: SimNode[] = [];
+      const hop2: SimNode[] = [];
+      for (const n of activeNodes) {
+        const h = hopMap.get(n.id) ?? 2;
+        if (h === 0) hop0.push(n);
+        else if (h === 1) hop1.push(n);
+        else hop2.push(n);
+      }
+      hop0.sort(
+        (a, b) =>
+          (seedOrder.get(a.id) ?? 999) - (seedOrder.get(b.id) ?? 999) ||
+          a.homeY - b.homeY
+      );
+      const seedGap = 24;
+      const seedTotalH =
+        hop0.reduce((acc, n) => acc + n.pillH, 0) +
+        Math.max(0, hop0.length - 1) * seedGap;
+      let sy = -seedTotalH / 2;
+      for (const n of hop0) {
+        pos.set(n.id, { x: 0, y: sy + n.pillH / 2 });
+        sy += n.pillH + seedGap;
+      }
+
+      // Order hop1 by parent seed index then home angle for minimal edge crossing
+      const angleMap = new Map<string, number>();
+      hop1.sort((a, b) => {
+        const pa = parentMap.get(a.id);
+        const pb = parentMap.get(b.id);
+        const sa = pa ? (seedOrder.get(pa) ?? 0) : 0;
+        const sb = pb ? (seedOrder.get(pb) ?? 0) : 0;
+        if (sa !== sb) return sa - sb;
+        return Math.atan2(a.homeY, a.homeX) - Math.atan2(b.homeY, b.homeX);
+      });
+
+      const maxSeedHalfW = hop0.reduce(
+        (m, n) => Math.max(m, n.pillW / 2 + n.glyphReserve * 0.5),
+        120
+      );
+      const maxH1HalfW = hop1.reduce(
+        (m, n) => Math.max(m, n.pillW / 2 + n.glyphReserve * 0.5),
+        110
+      );
+      const n1 = hop1.length;
+      const rx1 = Math.max(270, maxSeedHalfW + maxH1HalfW + 84);
+      const ry1 = Math.max(175, seedTotalH * 0.5 + 110 + n1 * 10);
+
+      // Start at -Math.PI/2 + offset so nodes populate top, right, bottom, left evenly
+      const startAng = n1 === 1 ? 0 : n1 === 2 ? -Math.PI / 2 : -Math.PI / 2 + Math.PI / Math.max(n1, 4);
+      for (let i = 0; i < n1; i++) {
+        const n = hop1[i];
+        const ang = startAng + (i / n1) * Math.PI * 2;
+        angleMap.set(n.id, ang);
+        pos.set(n.id, {
+          x: Math.cos(ang) * rx1,
+          y: Math.sin(ang) * ry1,
         });
       }
 
-      const totalH =
-        list.reduce((acc, n) => acc + n.pillH, 0) +
-        Math.max(0, list.length - 1) * rowGap;
-      let y = -totalH / 2;
-      const cx = colX.get(c)!;
-      for (const n of list) {
-        pos.set(n.id, { x: cx, y: y + n.pillH / 2 });
-        y += n.pillH + rowGap;
+      // Group hop2 by parent and fan outward along parent's angle
+      const h2ByParent = new Map<string, SimNode[]>();
+      for (const n of hop2) {
+        const pid = parentMap.get(n.id) || (hop1[0]?.id ?? hop0[0]?.id ?? '');
+        const list = h2ByParent.get(pid);
+        if (list) list.push(n);
+        else h2ByParent.set(pid, [n]);
+      }
+      const rx2 = rx1 + 250;
+      const ry2 = ry1 + 135;
+      h2ByParent.forEach((children, pid) => {
+        const baseAng = angleMap.get(pid) ?? 0;
+        const spread = Math.min(0.42, 0.24 * children.length);
+        children.forEach((child, idx) => {
+          const offset =
+            children.length === 1
+              ? 0
+              : ((idx / (children.length - 1)) - 0.5) * spread * 2;
+          const ang = baseAng + offset;
+          pos.set(child.id, {
+            x: Math.cos(ang) * rx2,
+            y: Math.sin(ang) * ry2,
+          });
+        });
+      });
+    } else {
+      // Left-to-right layered DAG layout ("向右连接")
+      const colMap = new Map<number, SimNode[]>();
+      for (const n of activeNodes) {
+        const hop = hopMap.get(n.id) ?? 2;
+        const list = colMap.get(hop);
+        if (list) list.push(n);
+        else colMap.set(hop, [n]);
+      }
+      const cols = Array.from(colMap.keys()).sort((a, b) => a - b);
+
+      const colGap = 158;
+      const rowGap = 26;
+      const colX = new Map<number, number>();
+      let cursorX = 0;
+      cols.forEach((c, idx) => {
+        const list = colMap.get(c)!;
+        let leftExt = 0;
+        let rightExt = 0;
+        for (const n of list) {
+          leftExt = Math.max(leftExt, n.pillW / 2 + n.glyphReserve);
+          rightExt = Math.max(rightExt, n.pillW / 2);
+        }
+        if (idx === 0) {
+          colX.set(c, leftExt);
+          cursorX = leftExt + rightExt;
+        } else {
+          const cx = cursorX + colGap + leftExt;
+          colX.set(c, cx);
+          cursorX = cx + rightExt;
+        }
+      });
+
+      for (const c of cols) {
+        const list = colMap.get(c)!;
+        if (c === cols[0]) {
+          list.sort(
+            (a, b) =>
+              (seedOrder.get(a.id) ?? 999) - (seedOrder.get(b.id) ?? 999) ||
+              a.homeY - b.homeY
+          );
+        } else {
+          list.sort((a, b) => {
+            const avgParentY = (id: string, fallback: number) => {
+              const ps = parentsAll.get(id);
+              if (!ps || ps.length === 0) {
+                const p = parentMap.get(id);
+                return p && pos.has(p) ? pos.get(p)!.y : fallback;
+              }
+              let sum = 0;
+              let cnt = 0;
+              for (const pid of ps) {
+                const pp = pos.get(pid);
+                if (pp) {
+                  sum += pp.y;
+                  cnt++;
+                }
+              }
+              return cnt > 0 ? sum / cnt : fallback;
+            };
+            const ya = avgParentY(a.id, a.homeY);
+            const yb = avgParentY(b.id, b.homeY);
+            return ya - yb || a.id.localeCompare(b.id);
+          });
+        }
+
+        const totalH =
+          list.reduce((acc, n) => acc + n.pillH, 0) +
+          Math.max(0, list.length - 1) * rowGap;
+        let y = -totalH / 2;
+        const cx = colX.get(c)!;
+        for (const n of list) {
+          pos.set(n.id, { x: cx, y: y + n.pillH / 2 });
+          y += n.pillH + rowGap;
+        }
       }
     }
 
@@ -654,9 +825,10 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
       p.y -= offsetY;
     }
 
-    const padX = 28;
-    const padY = 20;
-    for (let iter = 0; iter < 24; iter++) {
+    const padX = 30;
+    const padY = 22;
+    const maxIters = layoutMode === 'radial' ? 48 : 24;
+    for (let iter = 0; iter < maxIters; iter++) {
       let moved = false;
       for (let i = 0; i < activeNodes.length; i++) {
         const a = activeNodes[i];
@@ -726,9 +898,13 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
     if (typeof document !== 'undefined' && document.fonts && document.fonts.ready) {
       document.fonts.ready.then(() => {
         if (cancelled) return;
+        clearTextCaches();
+        fontGenRef.current += 1;
+        overviewLabelCacheRef.current.key = '';
         if (queryRef.current && queryRef.current.nodes.length > 0) {
           applyQueryLayout(queryRef.current);
         }
+        scheduleRenderRef.current();
       });
     }
     return () => {
@@ -739,8 +915,45 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
   useEffect(() => {
     queryRef.current = queryResult;
     chainStartTimeRef.current = performance.now();
+    const hopMap = new Map<string, number>();
+    const seedOrder = new Map<string, number>();
+    const activeEdgeMap = new Map<
+      string,
+      {
+        hop: number;
+        from: string;
+        to: string;
+        label: string;
+        kind: GraphEdge['kind'];
+        weight: number;
+      }
+    >();
+    if (queryResult) {
+      queryResult.seeds.forEach((id, idx) => seedOrder.set(id, idx));
+      for (const qn of queryResult.nodes) hopMap.set(qn.id, qn.hop);
+      for (const ae of queryResult.edges) {
+        activeEdgeMap.set(ae.id, {
+          hop: ae.hop,
+          from: ae.from,
+          to: ae.to,
+          label: ae.label,
+          kind: ae.kind,
+          weight: ae.weight,
+        });
+      }
+    }
+    queryDerivedRef.current = { hopMap, seedOrder, activeEdgeMap };
     applyQueryLayout(queryResult);
+    scheduleRenderRef.current();
   }, [queryResult]);
+
+  useEffect(() => {
+    chainLayoutRef.current = chainLayout;
+    if (queryRef.current && queryRef.current.nodes.length > 0) {
+      applyQueryLayout(queryRef.current);
+      scheduleRenderRef.current();
+    }
+  }, [chainLayout]);
 
   useEffect(() => {
     if (!cameraAction) return;
@@ -755,6 +968,7 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
     } else if (cameraAction.type === 'zoom_out') {
       camRef.current.tz = Math.max(camRef.current.tz / 1.28, 0.32);
     }
+    scheduleRenderRef.current();
   }, [cameraAction]);
 
   // Build or incrementally update force layout WITHOUT jumping settled nodes
@@ -777,6 +991,8 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
           sn.radius = Math.min(6.0 + Math.sqrt(inc.degree + 1) * 1.65, 11.0);
         }
       }
+      overviewLabelCacheRef.current.key = '';
+      scheduleRenderRef.current();
       return;
     }
 
@@ -1017,6 +1233,36 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
     simNodesRef.current = nodes;
     simEdgesRef.current = edges;
     nodeMapRef.current = nodeMap;
+    overviewLabelCacheRef.current.key = '';
+
+    // Precompute cluster wash geometry once per graph change
+    const stats: typeof clusterStatsRef.current = [];
+    byProj.forEach((group, projName) => {
+      if (group.length < 2) return;
+      let sumX = 0, sumY = 0, minY = Infinity;
+      for (const n of group) {
+        sumX += n.homeX;
+        sumY += n.homeY;
+        if (n.homeY < minY) minY = n.homeY;
+      }
+      const cx = sumX / group.length;
+      const cy = sumY / group.length;
+      let maxR = 110;
+      for (const n of group) {
+        const d = Math.hypot(n.homeX - cx, n.homeY - cy) + 75;
+        if (d > maxR) maxR = d;
+      }
+      stats.push({
+        projName,
+        cx,
+        cy,
+        minY,
+        maxR,
+        count: group.length,
+        idx: Math.max(projects.indexOf(projName), 0),
+      });
+    });
+    clusterStatsRef.current = stats;
 
     if (!isIncremental && nodes.length > 0) {
       if (queryRef.current && queryRef.current.nodes.length > 0) {
@@ -1028,6 +1274,7 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
       camRef.current.y = camRef.current.ty;
       camRef.current.zoom = camRef.current.tz;
     }
+    scheduleRenderRef.current();
   }, [graph]);
 
   useEffect(() => {
@@ -1197,6 +1444,32 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
       }
     };
 
+    const scheduleRender = () => {
+      if (rafId !== 0) return;
+      rafId = requestAnimationFrame(render);
+    };
+    scheduleRenderRef.current = scheduleRender;
+
+    const wrapPointerDown = (e: PointerEvent) => {
+      onPointerDown(e);
+      scheduleRender();
+    };
+    const wrapPointerMove = (e: PointerEvent) => {
+      const prevHover = hoverIdRef.current;
+      onPointerMove(e);
+      if (
+        isPanningRef.current ||
+        dragNodeRef.current !== null ||
+        hoverIdRef.current !== prevHover
+      ) {
+        scheduleRender();
+      }
+    };
+    const wrapPointerUp = (e: PointerEvent) => {
+      onPointerUp(e);
+      scheduleRender();
+    };
+
     const onWheel = (e: WheelEvent) => {
       e.preventDefault();
       const rect = canvas.getBoundingClientRect();
@@ -1213,39 +1486,77 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
       const afterY = (sy - rect.height / 2) / nextZoom + cam.ty;
       cam.tx += before.x - afterX;
       cam.ty += before.y - afterY;
+      scheduleRender();
     };
 
-    canvas.addEventListener('pointerdown', onPointerDown);
-    canvas.addEventListener('pointermove', onPointerMove);
-    canvas.addEventListener('pointerup', onPointerUp);
+    const updateSize = () => {
+      const r = canvas.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0) {
+        canvasSizeRef.current = { w: r.width, h: r.height };
+      }
+    };
+    updateSize();
+    const ro =
+      typeof ResizeObserver !== 'undefined'
+        ? new ResizeObserver(() => {
+            updateSize();
+            scheduleRender();
+          })
+        : null;
+    ro?.observe(canvas);
+
+    canvas.addEventListener('pointerdown', wrapPointerDown);
+    canvas.addEventListener('pointermove', wrapPointerMove);
+    canvas.addEventListener('pointerup', wrapPointerUp);
     canvas.addEventListener('wheel', onWheel, { passive: false });
 
     const render = (now: number) => {
-      const rect = canvas.getBoundingClientRect();
+      rafId = 0;
+      let W = canvasSizeRef.current.w;
+      let H = canvasSizeRef.current.h;
+      if (W < 1 || H < 1) {
+        updateSize();
+        W = canvasSizeRef.current.w;
+        H = canvasSizeRef.current.h;
+        if (W < 1 || H < 1) return;
+      }
       const rawDpr = window.devicePixelRatio || 1;
       const dpr = Math.min(rawDpr, 2);
 
       if (Math.abs(rawDpr - lastDprRef.current) > 0.01) {
         lastDprRef.current = rawDpr;
+        clearTextCaches();
+        fontGenRef.current += 1;
+        overviewLabelCacheRef.current.key = '';
         if (queryRef.current && queryRef.current.nodes.length > 0) {
           applyQueryLayout(queryRef.current);
         }
       }
 
-      const targetW = Math.max(1, Math.floor(rect.width * dpr));
-      const targetH = Math.max(1, Math.floor(rect.height * dpr));
+      const targetW = Math.max(1, Math.floor(W * dpr));
+      const targetH = Math.max(1, Math.floor(H * dpr));
       if (canvas.width !== targetW || canvas.height !== targetH) {
         canvas.width = targetW;
         canvas.height = targetH;
       }
 
       const cam = camRef.current;
+      let animating = false;
       if (Math.abs(cam.tx - cam.x) < 0.05) cam.x = cam.tx;
-      else cam.x += (cam.tx - cam.x) * 0.14;
+      else {
+        cam.x += (cam.tx - cam.x) * 0.16;
+        animating = true;
+      }
       if (Math.abs(cam.ty - cam.y) < 0.05) cam.y = cam.ty;
-      else cam.y += (cam.ty - cam.y) * 0.14;
+      else {
+        cam.y += (cam.ty - cam.y) * 0.16;
+        animating = true;
+      }
       if (Math.abs(cam.tz - cam.zoom) < 0.0005) cam.zoom = cam.tz;
-      else cam.zoom += (cam.tz - cam.zoom) * 0.14;
+      else {
+        cam.zoom += (cam.tz - cam.zoom) * 0.16;
+        animating = true;
+      }
 
       const nodes = simNodesRef.current;
       const edges = simEdgesRef.current;
@@ -1258,15 +1569,14 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
           n.x = n.tx;
           n.y = n.ty;
         } else {
-          n.x += dx * 0.15;
-          n.y += dy * 0.15;
+          n.x += dx * 0.18;
+          n.y += dy * 0.18;
+          animating = true;
         }
       }
 
       ctx.save();
       ctx.scale(dpr, dpr);
-      const W = rect.width;
-      const H = rect.height;
 
       const th = getCanvasTheme(themeRef.current, paletteRef.current);
       const sizeSuffix = ':' + targetW + 'x' + targetH;
@@ -1306,34 +1616,12 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
       const kFilter = kindFilterRef.current;
       const pFilter = projectFilterRef.current;
 
-      const hopMap = new Map<string, number>();
-      const seedOrder = new Map<string, number>();
-      const activeEdgeMap = new Map<
-        string,
-        {
-          hop: number;
-          from: string;
-          to: string;
-          label: string;
-          kind: GraphEdge['kind'];
-          weight: number;
-        }
-      >();
-
-      if (qr) {
-        qr.seeds.forEach((id, idx) => seedOrder.set(id, idx));
-        for (const qn of qr.nodes) hopMap.set(qn.id, qn.hop);
-        for (const ae of qr.edges) {
-          activeEdgeMap.set(ae.id, {
-            hop: ae.hop,
-            from: ae.from,
-            to: ae.to,
-            label: ae.label,
-            kind: ae.kind,
-            weight: ae.weight,
-          });
-        }
-      }
+      const { hopMap, seedOrder, activeEdgeMap } = queryDerivedRef.current;
+      const viewPad = 140 / cam.zoom;
+      const viewMinX = cam.x - W / (2 * cam.zoom) - viewPad;
+      const viewMaxX = cam.x + W / (2 * cam.zoom) + viewPad;
+      const viewMinY = cam.y - H / (2 * cam.zoom) - viewPad;
+      const viewMaxY = cam.y + H / (2 * cam.zoom) + viewPad;
 
       const hoverNeighbors = new Set<string>();
       if (hoverId && !hasChain) {
@@ -1344,34 +1632,18 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
         }
       }
 
-      // 2. Cluster washes & bold cluster titles (overview only)
-      const projGroups = new Map<string, SimNode[]>();
-      for (const n of nodes) {
-        const p = n.project || '默认项目';
-        const list = projGroups.get(p);
-        if (list) list.push(n);
-        else projGroups.set(p, [n]);
-      }
-
+      // 2. Cluster washes & bold cluster titles (precomputed geometry, cached text metrics)
       const placedOverviewBoxes: Box[] = [];
-      projGroups.forEach((group, projName) => {
-        if (group.length < 2) return;
-        let sumX = 0,
-          sumY = 0,
-          minY = Infinity;
-        for (const n of group) {
-          sumX += n.homeX;
-          sumY += n.homeY;
-          if (n.homeY < minY) minY = n.homeY;
+      for (const cs of clusterStatsRef.current) {
+        const { projName, cx, cy, minY, maxR, count, idx } = cs;
+        if (
+          cx + maxR * 1.2 < viewMinX ||
+          cx - maxR * 1.2 > viewMaxX ||
+          cy + maxR * 1.2 < viewMinY ||
+          cy - maxR * 1.2 > viewMaxY
+        ) {
+          continue;
         }
-        const cx = sumX / group.length;
-        const cy = sumY / group.length;
-        let maxR = 110;
-        for (const n of group) {
-          const d = Math.hypot(n.homeX - cx, n.homeY - cy) + 75;
-          if (d > maxR) maxR = d;
-        }
-        const idx = Math.max(projectsRef.current.indexOf(projName), 0);
         const dimmed = hasChain || (pFilter && pFilter !== projName);
 
         ctx.save();
@@ -1382,46 +1654,33 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
               idx % 5
             ]
           ];
-        const wash = ctx.createRadialGradient(
-          cx,
-          cy,
-          maxR * 0.08,
-          cx,
-          cy,
-          maxR * 1.15
-        );
-        wash.addColorStop(0, hexA(tint.a, th.dark ? 0.06 : 0.05));
-        wash.addColorStop(1, hexA(tint.b, 0));
-        ctx.fillStyle = wash;
+        ctx.fillStyle = hexA(tint.a, th.dark ? 0.04 : 0.032);
         ctx.beginPath();
-        ctx.arc(cx, cy, maxR * 1.15, 0, Math.PI * 2);
+        ctx.arc(cx, cy, maxR * 0.92, 0, Math.PI * 2);
         ctx.fill();
 
         if (!hasChain) {
-          const fontSize = Math.max(14, Math.min(18, 16 / Math.sqrt(cam.zoom)));
-          ctx.font = '700 ' + fontSize + 'px ' + FONT_FAMILY;
+          const fontSize = Math.round(Math.max(14, Math.min(18, 16 / Math.sqrt(cam.zoom))) * 2) / 2;
+          const headerFont = '700 ' + fontSize + 'px ' + FONT_FAMILY;
+          const countFont = '600 ' + (fontSize * 0.68).toFixed(1) + 'px ' + FONT_FAMILY;
           const headerText = projName;
-          const countText = String(group.length);
-          const tw = ctx.measureText(headerText).width;
-          ctx.font = '600 ' + fontSize * 0.68 + 'px ' + FONT_FAMILY;
-          const cw = ctx.measureText(countText).width;
+          const countText = String(count);
+          const tw = measureTextCached(ctx, headerText, headerFont);
+          const cw = measureTextCached(ctx, countText, countFont);
           const pw = tw + cw + 7;
           const hx = cx - pw / 2;
           const baseY = minY - 40;
 
           ctx.textAlign = 'left';
           ctx.textBaseline = 'alphabetic';
-          ctx.font = '700 ' + fontSize + 'px ' + FONT_FAMILY;
+          ctx.font = headerFont;
           ctx.fillStyle = th.clusterText;
           ctx.fillText(headerText, hx, baseY);
-          ctx.font = '600 ' + fontSize * 0.68 + 'px ' + FONT_FAMILY;
+          ctx.font = countFont;
           ctx.fillStyle = th.clusterCount;
           ctx.fillText(countText, hx + tw + 7, baseY);
 
-          const ug = ctx.createLinearGradient(hx, 0, hx + Math.max(tw, 36), 0);
-          ug.addColorStop(0, tint.a);
-          ug.addColorStop(1, tint.b);
-          ctx.fillStyle = ug;
+          ctx.fillStyle = tint.a;
           drawRoundedRect(ctx, hx, baseY + 5, Math.max(tw * 0.56, 30), 2.5, 1.25);
           ctx.fill();
 
@@ -1433,9 +1692,9 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
           });
         }
         ctx.restore();
-      });
+      }
 
-      // 3. Background Edges (hairline, refined)
+      // 3. Background Edges (hairline, frustum-culled)
       for (const e of edges) {
         const ae = activeEdgeMap.get(e.id);
         const isHoverEdge =
@@ -1444,6 +1703,14 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
 
         const s = e.sourceNode;
         const t = e.targetNode;
+        if (
+          (s.x < viewMinX && t.x < viewMinX) ||
+          (s.x > viewMaxX && t.x > viewMaxX) ||
+          (s.y < viewMinY && t.y < viewMinY) ||
+          (s.y > viewMaxY && t.y > viewMaxY)
+        ) {
+          continue;
+        }
         const mx = (s.x + t.x) / 2;
         const my = (s.y + t.y) / 2;
         const dx = t.x - s.x;
@@ -1469,10 +1736,18 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
         ctx.setLineDash([]);
       }
 
-      // 4. Non-chain Overview Nodes (drawn below active chain)
+      // 4. Non-chain Overview Nodes (drawn below active chain, frustum-culled)
       for (const n of nodes) {
         const hop = hopMap.get(n.id);
         if (hasChain && hop !== undefined) continue;
+        if (
+          n.x < viewMinX ||
+          n.x > viewMaxX ||
+          n.y < viewMinY ||
+          n.y > viewMaxY
+        ) {
+          continue;
+        }
 
         const isSelected = selected === n.id;
         const isHovered = hoverId === n.id;
@@ -1559,11 +1834,19 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
         let y0 = fromNode.y;
         let x1 = toNode.x;
         let y1 = toNode.y;
-        const sameCol = Boolean(ae && Math.abs(toNode.x - fromNode.x) <= 20);
+        const isHorizontal = chainLayoutRef.current === 'horizontal';
+        const sameCol = Boolean(ae && isHorizontal && Math.abs(toNode.x - fromNode.x) <= 20);
         if (ae) {
           if (sameCol) {
             x0 = fromNode.x - fromNode.pillW / 2 - fromNode.glyphRadius - 12;
             x1 = toNode.x - toNode.pillW / 2 - toNode.glyphRadius - 12;
+          } else if (!isHorizontal && Math.abs(toNode.x - fromNode.x) < 90) {
+            // Vertical connection in radial layout: attach cleanly to top/bottom of pills
+            const goingDown = toNode.y > fromNode.y;
+            x0 = fromNode.x;
+            y0 = fromNode.y + (goingDown ? fromNode.pillH / 2 : -fromNode.pillH / 2);
+            x1 = toNode.x;
+            y1 = toNode.y + (goingDown ? -toNode.pillH / 2 : toNode.pillH / 2);
           } else if (toNode.x > fromNode.x + 20) {
             x0 = fromNode.x + fromNode.pillW / 2;
             x1 = toNode.x - toNode.pillW / 2 - toNode.glyphRadius - 10;
@@ -1726,13 +2009,9 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
           }
 
           if (th.dark) {
-            ctx.save();
-            ctx.shadowColor = hexA(kg.b, 0.72);
-            ctx.shadowBlur = 12;
-            traceShape(ctx, n.kind, nx, 0, nr);
-            ctx.fillStyle = kg.a;
+            traceShape(ctx, n.kind, nx, 0, nr + 3.5);
+            ctx.fillStyle = hexA(kg.b, 0.22);
             ctx.fill();
-            ctx.restore();
           }
 
           traceShape(ctx, n.kind, nx, 0, nr);
@@ -1942,7 +2221,7 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
         const n = hoveredTruncatedNode;
         const tipFont = '500 12px ' + FONT_FAMILY;
         ctx.font = tipFont;
-        const tw = ctx.measureText(n.title).width;
+        const tw = measureTextCached(ctx, n.title, ctx.font);
         const pw = Math.ceil(tw + 22);
         const ph = 28;
         const tx = n.x - pw / 2;
@@ -1964,102 +2243,137 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
         ctx.restore();
       }
 
-      // 9. Overview Key Labels
+      // 9. Overview Key Labels (cached layout; recomputed only when structure/hover/filter/zoomBucket changes)
       if (!hasChain) {
-        const labelCandidates: Array<{ node: SimNode; priority: number }> = [];
-        for (const n of nodes) {
-          const isHovered = hoverId === n.id;
-          const isSelected = selected === n.id;
-          const isNeighbor = hoverId ? hoverNeighbors.has(n.id) : false;
-          const isKey = overviewKeyIdsRef.current.has(n.id);
-          const filterMismatch =
-            (kFilter && n.kind !== kFilter) || (pFilter && n.project !== pFilter);
-          if (filterMismatch && !isHovered && !isSelected) continue;
+        const fontSize = Math.round(Math.max(10.5, Math.min(11.8, 11 / Math.sqrt(cam.zoom))) * 2) / 2;
+        const maxPerProj = cam.zoom > 1.25 ? 8 : cam.zoom > 0.95 ? 4 : 3;
+        const cacheKey =
+          dragNodeRef.current
+            ? ''
+            : structureKeyRef.current +
+              '|' +
+              (hoverId || '') +
+              '|' +
+              (selected || '') +
+              '|' +
+              (kFilter || '') +
+              '|' +
+              (pFilter || '') +
+              '|' +
+              fontSize +
+              '|' +
+              maxPerProj +
+              '|' +
+              fontGenRef.current;
 
-          if (isHovered || isSelected) {
-            labelCandidates.push({ node: n, priority: 100 });
-          } else if (isNeighbor) {
-            labelCandidates.push({ node: n, priority: 50 + n.degree });
-          } else if (isKey) {
-            labelCandidates.push({ node: n, priority: 20 + n.degree });
-          } else {
-            labelCandidates.push({ node: n, priority: 5 + n.degree });
+        let cachedItems = overviewLabelCacheRef.current.items;
+        if (!cacheKey || overviewLabelCacheRef.current.key !== cacheKey) {
+          const labelCandidates: Array<{ node: SimNode; priority: number }> = [];
+          for (const n of nodes) {
+            const isHovered = hoverId === n.id;
+            const isSelected = selected === n.id;
+            const isNeighbor = hoverId ? hoverNeighbors.has(n.id) : false;
+            const isKey = overviewKeyIdsRef.current.has(n.id);
+            const filterMismatch =
+              (kFilter && n.kind !== kFilter) || (pFilter && n.project !== pFilter);
+            if (filterMismatch && !isHovered && !isSelected) continue;
+
+            if (isHovered || isSelected) {
+              labelCandidates.push({ node: n, priority: 100 });
+            } else if (isNeighbor) {
+              labelCandidates.push({ node: n, priority: 50 + n.degree });
+            } else if (isKey) {
+              labelCandidates.push({ node: n, priority: 20 + n.degree });
+            } else if (maxPerProj > 4) {
+              labelCandidates.push({ node: n, priority: 5 + n.degree });
+            }
+          }
+
+          labelCandidates.sort((a, b) => b.priority - a.priority);
+
+          const nodeObstacleBoxes: Box[] = nodes.map((n) => ({
+            x1: n.x - n.radius - 2,
+            y1: n.y - n.radius - 2,
+            x2: n.x + n.radius + 2,
+            y2: n.y + n.radius + 2,
+          }));
+
+          const placedCountPerProj = new Map<number, number>();
+          const built: typeof cachedItems = [];
+
+          for (const item of labelCandidates) {
+            const n = item.node;
+            const isForced = item.priority >= 50;
+            const pCnt = placedCountPerProj.get(n.projIndex) || 0;
+            if (!isForced && pCnt >= maxPerProj) continue;
+
+            const font = (isForced ? 600 : 500) + ' ' + fontSize + 'px ' + FONT_FAMILY;
+            const ell = ellipsizeToWidth(ctx, n.title, font, isForced ? 220 : 152);
+            const pw = Math.ceil(ell.width + 16);
+            const ph = Math.ceil(fontSize + 8);
+
+            const offsets = [
+              { x: n.x - pw / 2, y: n.y + n.radius + 6 },
+              { x: n.x - pw / 2, y: n.y - n.radius - ph - 6 },
+              { x: n.x + n.radius + 8, y: n.y - ph / 2 },
+              { x: n.x - n.radius - pw - 8, y: n.y - ph / 2 },
+            ];
+
+            let chosen: Box | null = null;
+            for (const pos of offsets) {
+              const box: Box = {
+                x1: pos.x,
+                y1: pos.y,
+                x2: pos.x + pw,
+                y2: pos.y + ph,
+              };
+              if (placedOverviewBoxes.some((b) => boxesOverlap(box, b, 5))) {
+                continue;
+              }
+              if (
+                !isForced &&
+                nodeObstacleBoxes.some(
+                  (b, idx) => nodes[idx].id !== n.id && boxesOverlap(box, b, 2)
+                )
+              ) {
+                continue;
+              }
+              chosen = box;
+              break;
+            }
+
+            if (!chosen && isForced) {
+              const pos = offsets[0];
+              chosen = {
+                x1: pos.x,
+                y1: pos.y,
+                x2: pos.x + pw,
+                y2: pos.y + ph,
+              };
+            }
+            if (!chosen) continue;
+
+            placedOverviewBoxes.push(chosen);
+            placedCountPerProj.set(n.projIndex, pCnt + 1);
+            built.push({ node: n, box: chosen, pw, ph, text: ell.text, font, isForced });
+          }
+
+          cachedItems = built;
+          if (cacheKey) {
+            overviewLabelCacheRef.current = { key: cacheKey, items: built };
           }
         }
 
-        labelCandidates.sort((a, b) => b.priority - a.priority);
-
-        const nodeObstacleBoxes: Box[] = nodes.map((n) => ({
-          x1: n.x - n.radius - 2,
-          y1: n.y - n.radius - 2,
-          x2: n.x + n.radius + 2,
-          y2: n.y + n.radius + 2,
-        }));
-
-        const fontSize = Math.max(10.5, Math.min(11.8, 11 / Math.sqrt(cam.zoom)));
-        const placedCountPerProj = new Map<number, number>();
-        const maxPerProj = cam.zoom > 1.25 ? 8 : cam.zoom > 0.95 ? 4 : 3;
-
-        for (const item of labelCandidates) {
-          const n = item.node;
-          const isForced = item.priority >= 50;
-          const pCnt = placedCountPerProj.get(n.projIndex) || 0;
-          if (!isForced && pCnt >= maxPerProj) continue;
-
-          const font = (isForced ? 600 : 500) + ' ' + fontSize + 'px ' + FONT_FAMILY;
-          const ell = ellipsizeToWidth(
-            ctx,
-            n.title,
-            font,
-            isForced ? 220 : 152
-          );
-          const pw = Math.ceil(ell.width + 16);
-          const ph = Math.ceil(fontSize + 8);
-
-          const offsets = [
-            { x: n.x - pw / 2, y: n.y + n.radius + 6 },
-            { x: n.x - pw / 2, y: n.y - n.radius - ph - 6 },
-            { x: n.x + n.radius + 8, y: n.y - ph / 2 },
-            { x: n.x - n.radius - pw - 8, y: n.y - ph / 2 },
-          ];
-
-          let chosen: Box | null = null;
-          for (const pos of offsets) {
-            const box: Box = {
-              x1: pos.x,
-              y1: pos.y,
-              x2: pos.x + pw,
-              y2: pos.y + ph,
-            };
-            if (placedOverviewBoxes.some((b) => boxesOverlap(box, b, 5))) {
-              continue;
-            }
-            if (
-              !isForced &&
-              nodeObstacleBoxes.some(
-                (b, idx) => nodes[idx].id !== n.id && boxesOverlap(box, b, 2)
-              )
-            ) {
-              continue;
-            }
-            chosen = box;
-            break;
+        for (const it of cachedItems) {
+          const { node: n, box: chosen, pw, ph, text, font, isForced } = it;
+          if (
+            chosen.x2 < viewMinX ||
+            chosen.x1 > viewMaxX ||
+            chosen.y2 < viewMinY ||
+            chosen.y1 > viewMaxY
+          ) {
+            continue;
           }
-
-          if (!chosen && isForced) {
-            const pos = offsets[0];
-            chosen = {
-              x1: pos.x,
-              y1: pos.y,
-              x2: pos.x + pw,
-              y2: pos.y + ph,
-            };
-          }
-          if (!chosen) continue;
-
-          placedOverviewBoxes.push(chosen);
-          placedCountPerProj.set(n.projIndex, pCnt + 1);
-
           ctx.save();
           drawRoundedRect(ctx, chosen.x1, chosen.y1, pw, ph, ph / 2);
           ctx.fillStyle = isForced ? th.chainLabelBg : th.labelBg;
@@ -2085,26 +2399,29 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
           ctx.fillStyle = isForced ? th.chainText : th.labelText;
           ctx.textAlign = 'center';
           ctx.textBaseline = 'middle';
-          ctx.fillText(
-            ell.text,
-            chosen.x1 + pw / 2,
-            chosen.y1 + ph / 2 + 0.5
-          );
+          ctx.fillText(text, chosen.x1 + pw / 2, chosen.y1 + ph / 2 + 0.5);
           ctx.restore();
         }
       }
 
       ctx.restore();
-      rafId = requestAnimationFrame(render);
+
+      // Demand-driven rAF: stop completely when settled (0% idle CPU)
+      const needsChainPulse = hasChain && !reduceMotion && !pausedRef.current;
+      const needsBackdropFade = prevBackdropRef.current !== null;
+      if (animating || needsBackdropFade || needsChainPulse) {
+        rafId = requestAnimationFrame(render);
+      }
     };
 
-    rafId = requestAnimationFrame(render);
+    scheduleRender();
 
     return () => {
-      cancelAnimationFrame(rafId);
-      canvas.removeEventListener('pointerdown', onPointerDown);
-      canvas.removeEventListener('pointermove', onPointerMove);
-      canvas.removeEventListener('pointerup', onPointerUp);
+      if (rafId) cancelAnimationFrame(rafId);
+      ro?.disconnect();
+      canvas.removeEventListener('pointerdown', wrapPointerDown);
+      canvas.removeEventListener('pointermove', wrapPointerMove);
+      canvas.removeEventListener('pointerup', wrapPointerUp);
       canvas.removeEventListener('wheel', onWheel);
     };
   }, []);
@@ -2117,3 +2434,5 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
     />
   );
 };
+
+export const GraphCanvas = React.memo(GraphCanvasInner);

@@ -525,7 +525,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({ open, onClose, onImpor
             </div>
           )}
 
-          {((runState && runState.status !== 'idle') || (extraction?.remaining ?? 0) > 0) && (
+          {!embedded && ((runState && runState.status !== 'idle') || (extraction?.remaining ?? 0) > 0) && (
             <div ref={extractionRef}>
               <QueueProgressCard />
               <p className="mt-2 px-1 text-[11px] text-slate-500">

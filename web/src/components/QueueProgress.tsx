@@ -32,8 +32,25 @@ export async function refreshQueueProgress(): Promise<void> {
   try {
     const res = await fetch('/api/queue/progress', { cache: 'no-store' });
     if (res.ok) {
-      snapshot = (await res.json()) as QueueProgress;
-      listeners.forEach((l) => l());
+      const next = (await res.json()) as QueueProgress;
+      const same =
+        snapshot !== null &&
+        snapshot.status === next.status &&
+        snapshot.total === next.total &&
+        snapshot.done === next.done &&
+        snapshot.failed === next.failed &&
+        snapshot.processed === next.processed &&
+        snapshot.remaining === next.remaining &&
+        snapshot.in_flight === next.in_flight &&
+        snapshot.retrying === next.retrying &&
+        snapshot.current_session_id === next.current_session_id &&
+        snapshot.current_title === next.current_title &&
+        snapshot.last_error === next.last_error &&
+        snapshot.eta_seconds === next.eta_seconds;
+      if (!same) {
+        snapshot = next;
+        listeners.forEach((l) => l());
+      }
     }
   } catch {
     // Keep the last known progress during a transient disconnect.

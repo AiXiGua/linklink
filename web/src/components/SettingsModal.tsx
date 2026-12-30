@@ -451,7 +451,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </div>
           <div className="settings-sidebar-footer">
             <span>连连看</span>
-            <span className="font-mono">v{updateState?.current_version || health?.version || '0.4.0'}</span>
+            <span className="font-mono">v{updateState?.current_version || health?.version || '0.4.1'}</span>
             <p>所有配置仅保存在本机</p>
           </div>
         </aside>
@@ -664,7 +664,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     </button>
                   ))}
                 </div>
-                <p className="settings-hint">“跟随系统”会随操作系统的浅色或深色设置自动切换。右上角按钮可快速切换显示模式。</p>
+                <p className="settings-hint">“跟随系统”会随操作系统的浅色或深色设置自动切换。右下角按钮可快速切换显示模式。</p>
               </div>
             </section>
 

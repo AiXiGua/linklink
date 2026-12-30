@@ -4,9 +4,11 @@ import type { MemoryKind } from './types';
 export type ThemePref = 'light' | 'dark' | 'system';
 export type ThemeMode = 'light' | 'dark';
 export type PaletteId = 'a' | 'b' | 'c';
+export type ChainLayoutMode = 'radial' | 'horizontal';
 
 const THEME_KEY = 'linklink_theme';
 const PALETTE_KEY = 'linklink_palette';
+const LAYOUT_KEY = 'linklink_chain_layout';
 
 export interface KindGradient {
   a: string;
@@ -302,8 +304,22 @@ function readPalette(): PaletteId {
   return 'a';
 }
 
+function readChainLayout(): ChainLayoutMode {
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const q = params.get('layout');
+    if (q === 'radial' || q === 'horizontal') return q;
+    const v = localStorage.getItem(LAYOUT_KEY);
+    if (v === 'radial' || v === 'horizontal') return v;
+  } catch {
+    /* ignore */
+  }
+  return 'radial';
+}
+
 let pref: ThemePref = readPref();
 let palette: PaletteId = readPalette();
+let chainLayout: ChainLayoutMode = readChainLayout();
 const listeners = new Set<() => void>();
 
 function systemDark(): boolean {
@@ -329,6 +345,10 @@ export function getThemeMode(): ThemeMode {
 
 export function getPaletteId(): PaletteId {
   return palette;
+}
+
+export function getChainLayout(): ChainLayoutMode {
+  return chainLayout;
 }
 
 export function getCanvasTheme(mode: ThemeMode = getThemeMode(), pal: PaletteId = palette): CanvasTheme {
@@ -420,6 +440,18 @@ export function setPaletteId(next: PaletteId) {
   saveAppearance(true);
 }
 
+export function setChainLayout(next: ChainLayoutMode) {
+  if (chainLayout === next) return;
+  chainLayout = next;
+  clearQueryOverride('layout');
+  try {
+    localStorage.setItem(LAYOUT_KEY, next);
+  } catch {
+    /* ignore */
+  }
+  emit();
+}
+
 export function cycleThemePref() {
   const order: ThemePref[] = ['light', 'dark', 'system'];
   const idx = order.indexOf(pref);
@@ -486,17 +518,17 @@ function subscribe(cb: () => void) {
   };
 }
 
-export function useTheme(): { pref: ThemePref; mode: ThemeMode; palette: PaletteId } {
+export function useTheme(): { pref: ThemePref; mode: ThemeMode; palette: PaletteId; chainLayout: ChainLayoutMode } {
   const p = useSyncExternalStore(subscribe, getThemePref, () => 'light' as ThemePref);
   const m = useSyncExternalStore(subscribe, getThemeMode, () => 'light' as ThemeMode);
   const pal = useSyncExternalStore(subscribe, getPaletteId, () => 'a' as PaletteId);
-  return { pref: p, mode: m, palette: pal };
+  const layout = useSyncExternalStore(subscribe, getChainLayout, () => 'radial' as ChainLayoutMode);
+  return { pref: p, mode: m, palette: pal, chainLayout: layout };
 }
 
 export function rgba(hex: string, alpha: number): string {
   const clean = hex.replace('#', '');
   const r = parseInt(clean.slice(0, 2), 16);
   const g = parseInt(clean.slice(2, 4), 16);
-  const b = parseInt(clean.slice(4, 6), 16);
-  return 'rgba(' + r + ', ' + g + ', ' + b + ', ' + alpha + ')';
+  const b = parseInt(clean.slice(4, 6), 16);  return 'rgba(' + r + ', ' + g + ', ' + b + ', ' + alpha + ')';
 }

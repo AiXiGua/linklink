@@ -7,6 +7,10 @@ const SESSIONS: TableDefinition<&str, &[u8]> = TableDefinition::new("sessions");
 const MESSAGES: TableDefinition<&str, &[u8]> = TableDefinition::new("messages");
 const MEMORIES: TableDefinition<&str, &[u8]> = TableDefinition::new("memories");
 const PENDING_JOBS: TableDefinition<&str, &[u8]> = TableDefinition::new("pending_jobs");
+#[path = "queue.rs"]
+mod queue;
+pub use queue::JobResult;
+
 const IMPORTED_INDEX: TableDefinition<&str, &[u8]> = TableDefinition::new("imported_index");
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -21,6 +25,7 @@ pub struct ImportedEntry {
 
 pub struct Store {
     db: Database,
+    queue_runtime: std::sync::Mutex<queue::QueueRuntime>,
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize)]
@@ -44,9 +49,24 @@ impl Store {
             let _ = tx.open_table(MEMORIES).map_err(|e| e.to_string())?;
             let _ = tx.open_table(PENDING_JOBS).map_err(|e| e.to_string())?;
             let _ = tx.open_table(IMPORTED_INDEX).map_err(|e| e.to_string())?;
+            queue::migrate_progress(&tx)?;
         }
         tx.commit().map_err(|e| e.to_string())?;
-        Ok(Self { db })
+        let mut runtime = queue::QueueRuntime::default();
+        {
+            let tx = db.begin_read().map_err(|e| e.to_string())?;
+            let table = tx.open_table(PENDING_JOBS).map_err(|e| e.to_string())?;
+            for item in table.iter().map_err(|e| e.to_string())? {
+                let (_, v) = item.map_err(|e| e.to_string())?;
+                if let Ok(j) = serde_json::from_slice::<PendingJob>(v.value()) {
+                    runtime.sequence = runtime.sequence.max(j.revision);
+                }
+            }
+        }
+        Ok(Self {
+            db,
+            queue_runtime: std::sync::Mutex::new(runtime),
+        })
     }
 
     pub fn import_key(source: &str, external_id: &str) -> String {
@@ -209,27 +229,6 @@ impl Store {
         }
         out.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
         Ok(out)
-    }
-
-    pub fn upsert_pending_job(&self, job: &PendingJob) -> Result<(), String> {
-        let bytes = serde_json::to_vec(job).map_err(|e| e.to_string())?;
-        let tx = self.db.begin_write().map_err(|e| e.to_string())?;
-        {
-            let mut table = tx.open_table(PENDING_JOBS).map_err(|e| e.to_string())?;
-            table
-                .insert(job.session_id.as_str(), bytes.as_slice())
-                .map_err(|e| e.to_string())?;
-        }
-        tx.commit().map_err(|e| e.to_string())
-    }
-
-    pub fn delete_pending_job(&self, session_id: &str) -> Result<(), String> {
-        let tx = self.db.begin_write().map_err(|e| e.to_string())?;
-        {
-            let mut table = tx.open_table(PENDING_JOBS).map_err(|e| e.to_string())?;
-            let _ = table.remove(session_id).map_err(|e| e.to_string())?;
-        }
-        tx.commit().map_err(|e| e.to_string())
     }
 
     pub fn list_due_jobs(&self, now_ms: i64) -> Result<Vec<PendingJob>, String> {

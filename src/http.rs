@@ -44,6 +44,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/import/scan", get(import_scan))
         .route("/import/start", post(import_start))
         .route("/import/status", get(import_status))
+        .route("/queue/progress", get(queue_progress))
         .route("/import/cancel", post(import_cancel))
         .route("/import/pick-path", post(import_pick_path))
         .route("/events", get(sse_events));
@@ -178,11 +179,12 @@ async fn update_llm_settings(
         if let Ok(jobs) = state.store.list_all_pending_jobs() {
             for job in jobs {
                 if job.next_run_at > now + 5000 {
-                    let _ = state.store.upsert_pending_job(&PendingJob {
+                    let updated = PendingJob {
                         next_run_at: now,
                         last_error: None,
-                        ..job
-                    });
+                        ..job.clone()
+                    };
+                    let _ = state.store.reschedule_pending_job(&job, &updated);
                 }
             }
         }
@@ -204,7 +206,7 @@ async fn update_llm_settings(
     })))
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct TestLlmRequest {
     #[serde(default)]
     base_url: Option<String>,
@@ -212,24 +214,76 @@ struct TestLlmRequest {
     model: Option<String>,
     #[serde(default)]
     api_key: Option<String>,
+    #[serde(default)]
+    max_tokens: Option<u32>,
+}
+
+fn resolve_test_llm(
+    saved: &crate::config::LlmConfig,
+    req: TestLlmRequest,
+) -> Result<crate::config::LlmConfig, String> {
+    let mut llm = saved.clone();
+    if let Some(url) = req.base_url {
+        llm.base_url = url.trim().to_string();
+    }
+    if let Some(model) = req.model {
+        llm.model = model.trim().to_string();
+    }
+    if llm.base_url.trim().is_empty() || llm.model.trim().is_empty() {
+        return Err("base_url 和 model 不能为空".to_string());
+    }
+    let same_endpoint = llm.base_url.trim().trim_end_matches('/')
+        == saved.base_url.trim().trim_end_matches('/');
+    llm.api_key = match req.api_key.as_deref().map(str::trim) {
+        Some(key) if !key.is_empty() => key.to_string(),
+        _ if same_endpoint => saved.api_key.clone(),
+        _ => String::new(),
+    };
+    if let Some(mt) = req.max_tokens {
+        if !(256..=131072).contains(&mt) {
+            return Err("Max Tokens 需为 256 到 131072 之间的整数".to_string());
+        }
+        llm.max_tokens = mt;
+    }
+    Ok(llm)
 }
 
 async fn test_llm_settings(
     State(state): State<AppState>,
-    Json(req): Json<TestLlmRequest>,
-) -> impl IntoResponse {
-    let mut llm_cfg = state.config.read().unwrap().llm.clone();
-    if let Some(u) = req.base_url.filter(|s| !s.trim().is_empty()) {
-        llm_cfg.base_url = u.trim().to_string();
-    }
-    if let Some(m) = req.model.filter(|s| !s.trim().is_empty()) {
-        llm_cfg.model = m.trim().to_string();
-    }
-    if let Some(k) = req.api_key.filter(|s| !s.trim().is_empty()) {
-        llm_cfg.api_key = k.trim().to_string();
-    }
-    llm_cfg.max_tokens = llm_cfg.max_tokens.min(256).max(64);
+    headers: axum::http::HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let saved = state.config.read().unwrap().llm.clone();
+    let llm_cfg = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        saved
+    } else {
+        let is_json = headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(|v| {
+                let mime = v.split(';').next().unwrap_or("").trim();
+                mime.eq_ignore_ascii_case("application/json")
+                    || (mime.starts_with("application/") && mime.ends_with("+json"))
+            })
+            .unwrap_or(false);
+        if !is_json {
+            return (StatusCode::UNSUPPORTED_MEDIA_TYPE, "需要 application/json 请求").into_response();
+        }
+        let req: TestLlmRequest = match serde_json::from_slice(&body) {
+            Ok(req) => req,
+            Err(e) => {
+                return (StatusCode::BAD_REQUEST, format!("测试配置格式错误: {e}")).into_response();
+            }
+        };
+        match resolve_test_llm(&saved, req) {
+            Ok(cfg) => cfg,
+            Err(e) => return (StatusCode::BAD_REQUEST, e).into_response(),
+        }
+    };
 
+    let model = llm_cfg.model.clone();
+    let max_tokens = llm_cfg.max_tokens;
+    let key = llm_cfg.api_key.trim().to_string();
     let start = std::time::Instant::now();
     let client = LlmClient::new(llm_cfg);
     let messages = vec![
@@ -242,17 +296,48 @@ async fn test_llm_settings(
             content: "ping".to_string(),
         },
     ];
-    match client.chat_stream(messages).await {
+    match client.test_chat(messages).await {
         Ok(reply) => Json(serde_json::json!({
             "ok": true,
+            "model": model,
+            "max_tokens": max_tokens,
             "latency_ms": start.elapsed().as_millis() as u64,
-            "message": format!("连接成功（响应: {}）", reply.trim().chars().take(40).collect::<String>()),
-        })),
-        Err(err) => Json(serde_json::json!({
-            "ok": false,
-            "latency_ms": start.elapsed().as_millis() as u64,
-            "message": err,
-        })),
+            "message": format!("连接成功（模型: {}，响应: {}）", model, reply.trim().chars().take(40).collect::<String>()),
+        })).into_response(),
+        Err(err) => {
+            let safe_err = if key.len() >= 4 && key != "not-needed" {
+                err.replace(&key, "****")
+            } else {
+                err
+            };
+            Json(serde_json::json!({
+                "ok": false,
+                "model": model,
+                "max_tokens": max_tokens,
+                "latency_ms": start.elapsed().as_millis() as u64,
+                "message": format!("模型 {}：{}", model, safe_err),
+            })).into_response()
+        }
+    }
+}
+
+async fn queue_progress(State(state): State<AppState>) -> Response {
+    let configured = state.config.read().unwrap().is_llm_configured();
+    match state.store.queue_progress(configured) {
+        Ok(progress) => {
+            let mut value = serde_json::to_value(&progress).unwrap_or_default();
+            let title = progress
+                .current_session_id
+                .as_deref()
+                .and_then(|id| state.store.get_session(id).ok().flatten())
+                .map(|s| s.title);
+            value["current_title"] = serde_json::json!(title);
+            let mut resp = Json(value).into_response();
+            resp.headers_mut()
+                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+            resp
+        }
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
     }
 }
 
@@ -466,7 +551,7 @@ fn schedule_extraction(
         attempts: 0,
         next_run_at: now + (delay_secs as i64) * 1000,
         last_error: None,
-        created_at: now,
+        created_at: now, revision: 0,
     };
     state
         .store
@@ -1021,6 +1106,7 @@ async fn static_handler(req: Request) -> Response {
         if let Ok(hv) = HeaderValue::from_str(mime.as_ref()) {
             resp.headers_mut().insert(header::CONTENT_TYPE, hv);
         }
+        resp.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
         return resp;
     }
 
@@ -1034,4 +1120,329 @@ async fn static_handler(req: Request) -> Response {
     }
 
     (StatusCode::NOT_FOUND, "Not Found").into_response()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::Config;
+    use crate::import::ImportManager;
+    use crate::search::SearchIndex;
+    use crate::store::Store;
+    use axum::body::{to_bytes, Body};
+    use std::sync::{Arc, Mutex, RwLock};
+    use tokio::sync::{broadcast, Notify};
+    use tower::ServiceExt;
+
+    fn test_state(dir: &std::path::Path, base_url: &str) -> AppState {
+        let mut config = Config::default();
+        config.llm.base_url = base_url.to_string();
+        config.llm.model = "saved-model".into();
+        config.llm.api_key = "saved-test-key".into();
+        config.llm.max_tokens = 4096;
+        config.save(dir).unwrap();
+        let (events, _) = broadcast::channel(64);
+        AppState {
+            config: Arc::new(RwLock::new(config)),
+            data_dir: dir.to_path_buf(),
+            store: Arc::new(Store::open(&dir.join("data.redb")).unwrap()),
+            search: Arc::new(RwLock::new(SearchIndex::rebuild(vec![], vec![]))),
+            events,
+            worker_notify: Arc::new(Notify::new()),
+            import_manager: Arc::new(ImportManager::new()),
+        }
+    }
+
+    type Captured = Arc<Mutex<Vec<(serde_json::Value, Option<String>)>>>;
+
+    async fn mock_llm() -> (String, Captured, tokio::task::JoinHandle<()>) {
+        let captured: Captured = Arc::new(Mutex::new(Vec::new()));
+        let sink = captured.clone();
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(
+                move |headers: axum::http::HeaderMap, Json(body): Json<serde_json::Value>| {
+                    let sink = sink.clone();
+                    async move {
+                        let auth = headers
+                            .get(header::AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_string);
+                        let fail = body["model"] == "missing-model";
+                        sink.lock().unwrap().push((body, auth));
+                        if fail {
+                            (StatusCode::NOT_FOUND, "model not found").into_response()
+                        } else {
+                            (
+                                [(header::CONTENT_TYPE, "text/event-stream")],
+                                "data: {\"choices\":[{\"delta\":{\"content\":\"OK\"}}]}\n\ndata: [DONE]\n\n",
+                            )
+                                .into_response()
+                        }
+                    }
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (format!("http://{}/v1", addr), captured, handle)
+    }
+
+    async fn call(
+        state: &AppState,
+        method: &str,
+        path: &str,
+        body: Option<serde_json::Value>,
+    ) -> (StatusCode, String) {
+        let mut req = axum::http::Request::builder().method(method).uri(path);
+        let body = match body {
+            Some(value) => {
+                req = req.header(header::CONTENT_TYPE, "application/json");
+                Body::from(value.to_string())
+            }
+            None => Body::empty(),
+        };
+        let response = build_router(state.clone())
+            .oneshot(req.body(body).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        (status, String::from_utf8(bytes.to_vec()).unwrap())
+    }
+
+    #[tokio::test]
+    async fn connection_test_uses_unsaved_form_without_persisting() {
+        let (saved_url, saved_calls, h1) = mock_llm().await;
+        let (other_url, other_calls, h2) = mock_llm().await;
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path(), &saved_url);
+        let before = std::fs::read_to_string(dir.path().join("config.toml")).unwrap();
+
+        let (status, body) = call(
+            &state,
+            "POST",
+            "/api/settings/llm/test",
+            Some(serde_json::json!({
+                "base_url": saved_url,
+                "model": " form-model ",
+                "api_key": "",
+                "max_tokens": 1024
+            })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let result: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(result["ok"], true);
+        assert_eq!(result["model"], "form-model");
+        assert!(result["message"].as_str().unwrap().contains("form-model"));
+        {
+            let calls = saved_calls.lock().unwrap();
+            assert_eq!(calls[0].0["model"], "form-model");
+            assert_eq!(calls[0].0["max_tokens"], 1024);
+            assert_eq!(calls[0].1.as_deref(), Some("Bearer saved-test-key"));
+        }
+
+        for key in ["", "new-test-key"] {
+            let (status, body) = call(
+                &state,
+                "POST",
+                "/api/settings/llm/test",
+                Some(serde_json::json!({
+                    "base_url": other_url,
+                    "model": "other-model",
+                    "api_key": key,
+                    "max_tokens": 2048
+                })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(serde_json::from_str::<serde_json::Value>(&body).unwrap()["ok"], true);
+        }
+        {
+            let calls = other_calls.lock().unwrap();
+            assert_eq!(calls[0].0["model"], "other-model");
+            assert_eq!(calls[0].0["max_tokens"], 2048);
+            assert_eq!(calls[0].1, None);
+            assert_eq!(calls[1].1.as_deref(), Some("Bearer new-test-key"));
+        }
+
+        let (_, body) = call(&state, "POST", "/api/settings/llm/test", None).await;
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&body).unwrap()["model"],
+            "saved-model"
+        );
+        assert_eq!(saved_calls.lock().unwrap()[1].0["model"], "saved-model");
+
+        let (_, body) = call(
+            &state,
+            "POST",
+            "/api/settings/llm/test",
+            Some(serde_json::json!({"model": "missing-model"})),
+        )
+        .await;
+        let result: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(result["ok"], false);
+        assert!(result["message"].as_str().unwrap().contains("missing-model"));
+
+        let (status, _) = call(
+            &state,
+            "POST",
+            "/api/settings/llm/test",
+            Some(serde_json::json!({"model": " "})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        assert_eq!(state.config.read().unwrap().llm.model, "saved-model");
+        assert_eq!(state.config.read().unwrap().llm.base_url, saved_url);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("config.toml")).unwrap(),
+            before
+        );
+        h1.abort();
+        h2.abort();
+    }
+
+    fn job(id: &str) -> PendingJob {
+        PendingJob {
+            session_id: id.into(),
+            scheduled_at: 0,
+            attempts: 0,
+            next_run_at: 0,
+            last_error: None,
+            created_at: 0,
+            revision: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn queue_progress_tracks_retries_failures_and_persistence() {
+        use crate::store::JobResult;
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path(), "http://127.0.0.1:1/v1");
+        let store = state.store.clone();
+        assert_eq!(store.queue_progress(true).unwrap().status, "idle");
+
+        for id in ["a", "b", "c"] {
+            store.upsert_pending_job(&job(id)).unwrap();
+        }
+        store.upsert_pending_job(&job("a")).unwrap();
+        assert_eq!(store.queue_progress(true).unwrap().total, 3);
+        assert_eq!(store.queue_progress(false).unwrap().status, "unconfigured");
+
+        let a = store.begin_pending_job("a").unwrap().unwrap();
+        let (_, body) = call(&state, "GET", "/api/queue/progress", None).await;
+        let p: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(p["in_flight"], 1);
+        assert_eq!(p["remaining"], 3);
+        store.finish_pending_job(&a, JobResult::Success).unwrap();
+
+        let b = store.begin_pending_job("b").unwrap().unwrap();
+        let retry = PendingJob {
+            attempts: 1,
+            next_run_at: now_ms() + 60_000,
+            last_error: Some("temporary error".into()),
+            ..b.clone()
+        };
+        store
+            .finish_pending_job(
+                &b,
+                JobResult::Retry {
+                    job: &retry,
+                    error: "temporary error",
+                },
+            )
+            .unwrap();
+        let p = store.queue_progress(true).unwrap();
+        assert_eq!((p.total, p.done, p.remaining, p.retrying), (3, 1, 2, 1));
+
+        let b = store.begin_pending_job("b").unwrap().unwrap();
+        store
+            .finish_pending_job(&b, JobResult::Failed { error: "gave up" })
+            .unwrap();
+
+        // New content arriving during extraction must remain queued.
+        let c = store.begin_pending_job("c").unwrap().unwrap();
+        store.upsert_pending_job(&job("c")).unwrap();
+        store.finish_pending_job(&c, JobResult::Success).unwrap();
+        let p = store.queue_progress(true).unwrap();
+        assert_eq!((p.total, p.done, p.failed, p.remaining), (3, 1, 1, 1));
+
+        let c = store.begin_pending_job("c").unwrap().unwrap();
+        store.finish_pending_job(&c, JobResult::Success).unwrap();
+        let p = store.queue_progress(true).unwrap();
+        assert_eq!((p.done, p.failed, p.remaining, p.in_flight), (2, 1, 0, 0));
+        assert_eq!(p.status, "failed");
+
+        drop(store);
+        drop(state);
+        let reopened = Store::open(&dir.path().join("data.redb")).unwrap();
+        let p = reopened.queue_progress(true).unwrap();
+        assert_eq!((p.total, p.done, p.failed), (3, 2, 1));
+
+        reopened.upsert_pending_job(&job("d")).unwrap();
+        let p = reopened.queue_progress(true).unwrap();
+        assert_eq!((p.total, p.done, p.failed), (1, 0, 0));
+        let d = reopened.begin_pending_job("d").unwrap().unwrap();
+        reopened.finish_pending_job(&d, JobResult::Success).unwrap();
+        assert_eq!(reopened.queue_progress(true).unwrap().status, "completed");
+    }
+
+    #[test]
+    fn queue_progress_migrates_existing_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.redb");
+        {
+            let store = Store::open(&path).unwrap();
+            for id in ["done", "pending"] {
+                store
+                    .upsert_session(&Session {
+                        id: id.into(),
+                        source: "json".into(),
+                        external_id: None,
+                        project: String::new(),
+                        cwd: String::new(),
+                        title: id.into(),
+                        summary: String::new(),
+                        status: "ended".into(),
+                        started_at: 0,
+                        updated_at: 0,
+                        ended_at: None,
+                        message_count: 0,
+                    })
+                    .unwrap();
+            }
+            store.upsert_pending_job(&job("pending")).unwrap();
+        }
+        {
+            let db = redb::Database::create(&path).unwrap();
+            let tx = db.begin_write().unwrap();
+            let table: redb::TableDefinition<&str, &[u8]> =
+                redb::TableDefinition::new("queue_progress");
+            tx.delete_table(table).unwrap();
+            {
+                let jobs: redb::TableDefinition<&str, &[u8]> =
+                    redb::TableDefinition::new("pending_jobs");
+                let mut t = tx.open_table(jobs).unwrap();
+                let legacy = serde_json::json!({
+                    "session_id": "pending",
+                    "scheduled_at": 0,
+                    "attempts": 0,
+                    "next_run_at": 0,
+                    "last_error": null,
+                    "created_at": 0
+                });
+                t.insert("pending", serde_json::to_vec(&legacy).unwrap().as_slice())
+                    .unwrap();
+            }
+            tx.commit().unwrap();
+        }
+        let store = Store::open(&path).unwrap();
+        let p = store.queue_progress(true).unwrap();
+        assert_eq!((p.total, p.done, p.remaining), (2, 1, 1));
+    }
 }

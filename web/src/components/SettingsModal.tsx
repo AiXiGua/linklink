@@ -1,4 +1,5 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
+import { QueueProgressCard, useQueueProgress, refreshQueueProgress } from './QueueProgress';
 import {
   CheckCircle2,
   KeyRound,
@@ -34,21 +35,31 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [maxTokens, setMaxTokens] = useState('8192');
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
+  const formRevision = useRef(0);
+  const isOpen = useRef(open);
+  isOpen.current = open;
+  const progress = useQueueProgress();
   const [feedback, setFeedback] = useState<{ ok: boolean; msg: string } | null>(null);
 
   useEffect(() => {
+    let cancelled = false;
+    formRevision.current += 1;
     if (!open) return;
     setFeedback(null);
     setApiKey('');
     fetch('/api/settings')
       .then((r) => r.json())
       .then((data: SettingsResponse) => {
+        if (cancelled) return;
         setSettings(data);
         setBaseUrl(data.llm.base_url);
         setModel(data.llm.model);
         setMaxTokens(String(data.llm.max_tokens || 8192));
       })
       .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
   }, [open]);
 
   if (!open) return null;
@@ -74,6 +85,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       setApiKey('');
       setFeedback({ ok: true, msg: '已保存到本地 config.toml 并立即生效，无需重启' });
       onSaved();
+      void refreshQueueProgress();
       const refreshed = await fetch('/api/settings').then((r) => r.json());
       setSettings(refreshed);
     } catch (e: unknown) {
@@ -83,7 +95,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     }
   };
 
+  const urlChanged =
+    !!settings &&
+    baseUrl.trim().replace(/\/+$/, '') !== settings.llm.base_url.trim().replace(/\/+$/, '');
+
   const handleTest = async () => {
+    const tokens = Number(maxTokens);
+    if (!maxTokens.trim() || !Number.isInteger(tokens) || tokens < 256 || tokens > 131072) {
+      setFeedback({ ok: false, msg: 'Max Tokens 需为 256 到 131072 之间的整数' });
+      return;
+    }
+    const revision = formRevision.current;
     setTesting(true);
     setFeedback(null);
     try {
@@ -93,17 +115,29 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         body: JSON.stringify({
           base_url: baseUrl.trim(),
           model: model.trim(),
-          api_key: apiKey.trim() || undefined,
+          api_key: apiKey.trim(),
+          max_tokens: tokens,
         }),
       });
-      const data = await res.json();
+      const body = await res.text();
+      let data: { ok?: boolean; message?: string; latency_ms?: number; model?: string };
+      try {
+        data = JSON.parse(body);
+      } catch {
+        throw new Error(body || '测试失败');
+      }
+      if (!res.ok) throw new Error(data.message || body || '测试失败');
+      if (revision !== formRevision.current || !isOpen.current) return;
+      const testedModel = data.model || model.trim();
+      const message = data.message || '';
       setFeedback({
         ok: Boolean(data.ok),
         msg: data.ok
-          ? `${data.message}（耗时 ${data.latency_ms}ms）`
-          : `连接失败：${data.message}`,
+          ? message + '（耗时 ' + data.latency_ms + 'ms）'
+          : '连接失败：' + (data.model ? message : '模型 ' + testedModel + '：' + message),
       });
     } catch (e: unknown) {
+      if (revision !== formRevision.current || !isOpen.current) return;
       setFeedback({ ok: false, msg: e instanceof Error ? e.message : '测试失败' });
     } finally {
       setTesting(false);
@@ -135,7 +169,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         </div>
 
         {/* Body */}
-        <div className="p-6 space-y-5 max-h-[70vh] overflow-y-auto">
+        <div className="p-6 space-y-5 max-h-[calc(100vh-125px)] overflow-y-auto">
           {/* LLM Settings */}
           <div className="space-y-3">
             <div className="flex items-center justify-between">
@@ -163,7 +197,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <input
                 type="text"
                 value={baseUrl}
-                onChange={(e) => setBaseUrl(e.target.value)}
+                onChange={(e) => { setBaseUrl(e.target.value); formRevision.current += 1; setFeedback(null); }}
                 placeholder="https://api.openai.com/v1"
                 className="w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-mono text-slate-800 focus:outline-none focus:border-indigo-400 focus:ring-2 focus:ring-indigo-100"
               />
@@ -177,7 +211,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <input
                   type="text"
                   value={model}
-                  onChange={(e) => setModel(e.target.value)}
+                  onChange={(e) => { setModel(e.target.value); formRevision.current += 1; setFeedback(null); }}
                   placeholder="gpt-4o-mini"
                   className="w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-mono text-slate-800 focus:outline-none focus:border-indigo-400 focus:ring-2 focus:ring-indigo-100"
                 />
@@ -189,7 +223,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <input
                   type="number"
                   value={maxTokens}
-                  onChange={(e) => setMaxTokens(e.target.value)}
+                  onChange={(e) => { setMaxTokens(e.target.value); formRevision.current += 1; setFeedback(null); }}
                   className="w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-mono text-slate-800 focus:outline-none focus:border-indigo-400 focus:ring-2 focus:ring-indigo-100"
                 />
               </div>
@@ -207,10 +241,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <input
                 type="password"
                 value={apiKey}
-                onChange={(e) => setApiKey(e.target.value)}
+                onChange={(e) => { setApiKey(e.target.value); formRevision.current += 1; setFeedback(null); }}
                 placeholder={
                   settings?.llm.api_key_set
-                    ? '留空保持原有密钥不变；输入新值则覆盖'
+                    ? (urlChanged ? '地址已更改；测试新地址不会使用原有密钥' : '留空保持原有密钥不变；输入新值则覆盖')
                     : '输入 API Key（本地模型可填 not-needed）'
                 }
                 className="w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-mono text-slate-800 focus:outline-none focus:border-indigo-400 focus:ring-2 focus:ring-indigo-100"
@@ -230,7 +264,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 ) : (
                   <XCircle className="w-4 h-4 shrink-0 mt-0.5" />
                 )}
-                <span>{feedback.msg}</span>
+                <span className="break-all min-w-0">{feedback.msg}</span>
               </div>
             )}
 
@@ -301,12 +335,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 {settings?.data_dir || '~/.linklink'}
               </span>
             </div>
-            <div className="flex justify-between">
-              <span>真实库统计</span>
-              <span className="text-slate-700">
-                {health?.counts.memories_active ?? 0} 条记忆 · {health?.counts.sessions ?? 0} 个会话 · 队列 {health?.counts.pending_jobs ?? 0}
+            <div className="flex justify-between gap-4">
+              <span className="shrink-0">真实库统计</span>
+              <span className="text-slate-700 text-right">
+                {health?.counts.memories_active ?? 0} 条记忆 · {health?.counts.sessions ?? 0} 个会话 · 队列 {progress?.remaining ?? health?.counts.pending_jobs ?? 0}
               </span>
             </div>
+            <QueueProgressCard embedded />
           </div>
         </div>
       </div>

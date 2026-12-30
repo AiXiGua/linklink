@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   Database,
   LayoutGrid,
@@ -16,6 +16,7 @@ import { GraphCanvas } from './components/GraphCanvas';
 import { ImportModal } from './components/ImportModal';
 import { ListView } from './components/ListView';
 import { SettingsModal } from './components/SettingsModal';
+import { QueueProgressPill, useQueueSync } from './components/QueueProgress';
 import {
   GraphData,
   GraphEdge,
@@ -65,6 +66,30 @@ export default function App() {
   } | null>(null);
 
   const searchInputRef = useRef<HTMLInputElement | null>(null);
+  const headerRef = useRef<HTMLElement | null>(null);
+  const toolbarRef = useRef<HTMLDivElement | null>(null);
+  const [headerLayout, setHeaderLayout] = useState({ searchWidth: 576, stacked: false });
+
+  useLayoutEffect(() => {
+    const header = headerRef.current;
+    const toolbar = toolbarRef.current;
+    if (!header || !toolbar) return;
+    const update = () => {
+      const available = header.clientWidth - 2 * (toolbar.getBoundingClientRect().width + 12);
+      const stacked = available < 320;
+      const searchWidth = stacked ? Math.min(576, header.clientWidth) : Math.min(576, available);
+      setHeaderLayout((prev) =>
+        prev.searchWidth === searchWidth && prev.stacked === stacked
+          ? prev
+          : { searchWidth, stacked }
+      );
+    };
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(header);
+    observer.observe(toolbar);
+    return () => observer.disconnect();
+  }, []);
 
   const toggleDemo = useCallback((next: boolean) => {
     setDemoMode(next);
@@ -126,6 +151,11 @@ export default function App() {
     };
     return () => es.close();
   }, [demoMode, fetchGraph, fetchHealth]);
+
+  useQueueSync(() => {
+    fetchHealth();
+    if (!demoMode) fetchGraph();
+  });
 
   // Debounced natural-language query expansion
   useEffect(() => {
@@ -270,25 +300,9 @@ export default function App() {
       )}
 
       {/* Floating Frosted-Glass Top Bar */}
-      <header className="fixed top-4 left-4 right-4 z-30 pointer-events-none flex items-center justify-between gap-3">
-        {/* Brand */}
-        <div className="pointer-events-auto glass-panel rounded-2xl px-3.5 py-2 flex items-center gap-2.5 shrink-0">
-          <img src="/favicon.svg" alt="" className="w-7 h-7 shrink-0" draggable={false} />
-          <div className="leading-tight">
-            <div className="text-[14px] font-bold tracking-tight text-slate-900 flex items-center gap-1.5">
-              连连看
-              <span className="text-[11px] font-medium text-slate-400">linklink</span>
-            </div>
-          </div>
-          {demoMode && (
-            <span className="ml-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-amber-50 text-amber-700 border border-amber-200">
-              演示模式
-            </span>
-          )}
-        </div>
-
+      <header ref={headerRef} className="app-header fixed top-4 left-4 right-4 z-30 pointer-events-none" data-stacked={headerLayout.stacked}>
         {/* Center Floating Natural-Language Search Box */}
-        <div className="pointer-events-auto flex-1 max-w-xl">
+        <div className="app-search pointer-events-auto min-w-0" style={{ width: headerLayout.searchWidth }}>
           <div className="glass-panel rounded-2xl px-3.5 py-2 flex items-center gap-2.5 focus-within:border-indigo-400 focus-within:ring-4 focus-within:ring-indigo-100/80 transition-all">
             <Search className="w-4 h-4 text-indigo-500 shrink-0" />
             <input
@@ -337,7 +351,17 @@ export default function App() {
         </div>
 
         {/* Right Controls */}
-        <div className="pointer-events-auto glass-panel rounded-2xl p-1.5 flex items-center gap-1 shrink-0">
+        <div className="app-controls flex flex-col items-end gap-2">
+        <div ref={toolbarRef} className="pointer-events-auto flex items-center gap-2">
+        {demoMode && (
+          <span
+            className="glass-pill px-2.5 py-1 rounded-full text-[11px] font-semibold text-amber-700 whitespace-nowrap"
+            title="当前显示的是内置演示数据，不会混入真实数据库"
+          >
+            演示数据
+          </span>
+        )}
+        <div className="glass-panel rounded-2xl p-1.5 flex items-center gap-1 shrink-0">
           <button
             onClick={() => setViewMode('graph')}
             className={`px-2.5 py-1.5 rounded-xl text-xs font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
@@ -394,6 +418,11 @@ export default function App() {
               <span className="absolute top-1 right-1 w-2 h-2 rounded-full bg-amber-500 ring-2 ring-white" />
             )}
           </button>
+        </div>
+        </div>
+        <div className="app-progress pointer-events-auto empty:hidden">
+          <QueueProgressPill onClick={() => setSettingsOpen(true)} demoMode={demoMode} />
+        </div>
         </div>
       </header>
 

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   CheckCircle2,
   Database,
@@ -12,6 +12,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { ImportRunState, ScanResult } from '../types';
+import { QueueProgressCard, refreshQueueProgress, useQueueProgress } from './QueueProgress';
 
 interface ImportModalProps {
   open: boolean;
@@ -41,6 +42,17 @@ export const ImportModal: React.FC<ImportModalProps> = ({ open, onClose, onImpor
   const [pathEditor, setPathEditor] = useState<string | null>(null);
   const [pathDraft, setPathDraft] = useState('');
   const [picking, setPicking] = useState<string | null>(null);
+  const extraction = useQueueProgress();
+  const extractionRef = useRef<HTMLDivElement | null>(null);
+  const [scrollToExtraction, setScrollToExtraction] = useState(0);
+
+  useEffect(() => {
+    if (!open || scrollToExtraction === 0) return;
+    const timer = window.setTimeout(() => {
+      extractionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' });
+    }, 100);
+    return () => window.clearTimeout(timer);
+  }, [open, scrollToExtraction]);
 
   const runScan = async (days: number, pathsOverride?: Record<string, string>) => {
     setScanning(true);
@@ -163,6 +175,8 @@ export const ImportModal: React.FC<ImportModalProps> = ({ open, onClose, onImpor
       }
       const stRes = await fetch('/api/import/status');
       setRunState(await stRes.json());
+      void refreshQueueProgress();
+      setScrollToExtraction((n) => n + 1);
     } catch (e: unknown) {
       setError(e instanceof Error ? e.message : '启动导入失败');
     }
@@ -497,6 +511,15 @@ export const ImportModal: React.FC<ImportModalProps> = ({ open, onClose, onImpor
                 <span>跳过重复：{runState.skipped}</span>
                 <span>失败：{runState.failed}</span>
               </div>
+            </div>
+          )}
+
+          {((runState && runState.status !== 'idle') || (extraction?.remaining ?? 0) > 0) && (
+            <div ref={extractionRef}>
+              <QueueProgressCard />
+              <p className="mt-2 px-1 text-[11px] text-slate-500">
+                关闭此窗口后，记忆整理仍会在后台继续。
+              </p>
             </div>
           )}
 

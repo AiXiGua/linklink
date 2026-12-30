@@ -126,6 +126,8 @@ pub struct PendingJob {
     #[serde(default)]
     pub last_error: Option<String>,
     pub created_at: i64,
+    #[serde(default)]
+    pub revision: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]

@@ -65,9 +65,9 @@ pub fn spawn_worker(state: AppState) {
                     let deferred = PendingJob {
                         next_run_at: now_ms() + 60_000,
                         last_error: Some("尚未配置 LLM API Key，请在界面「设置」中配置后自动继续".to_string()),
-                        ..job
+                        ..job.clone()
                     };
-                    let _ = state.store.upsert_pending_job(&deferred);
+                    let _ = state.store.reschedule_pending_job(&job, &deferred);
                 }
                 tokio::select! {
                     _ = state.worker_notify.notified() => {},
@@ -76,36 +76,81 @@ pub fn spawn_worker(state: AppState) {
                 continue;
             }
 
-            let llm = LlmClient::new(cfg_snapshot.llm);
+            let mut active_llm: Option<(crate::config::LlmConfig, LlmClient)> = None;
 
-            for job in due {
-                if let Err(err) = process_job(&state, &llm, &job).await {
-                    tracing::warn!(
-                        "会话 {} 记忆抽取失败（第 {} 次）: {}",
-                        job.session_id,
-                        job.attempts + 1,
-                        err
-                    );
-                    let next_attempts = job.attempts + 1;
-                    if next_attempts >= 8 {
-                        tracing::error!(
-                            "会话 {} 记忆抽取连续失败 {} 次，放弃该任务",
-                            job.session_id,
-                            next_attempts
-                        );
-                        let _ = state.store.delete_pending_job(&job.session_id);
-                    } else {
-                        let backoff_secs = (10_i64 * (1_i64 << next_attempts.min(6))).min(600);
-                        let updated = PendingJob {
-                            attempts: next_attempts,
-                            next_run_at: now_ms() + backoff_secs * 1000,
-                            last_error: Some(err),
-                            ..job
-                        };
-                        let _ = state.store.upsert_pending_job(&updated);
+            for queued in due {
+                // Pick up settings saved while this batch was running.
+                let cfg = state.config.read().unwrap().clone();
+                if !cfg.is_llm_configured() {
+                    break;
+                }
+                let changed = match &active_llm {
+                    Some((previous, _)) => {
+                        previous.base_url != cfg.llm.base_url
+                            || previous.model != cfg.llm.model
+                            || previous.api_key != cfg.llm.api_key
+                            || previous.max_tokens != cfg.llm.max_tokens
                     }
-                } else {
-                    let _ = state.store.delete_pending_job(&job.session_id);
+                    None => true,
+                };
+                if changed {
+                    active_llm = Some((cfg.llm.clone(), LlmClient::new(cfg.llm)));
+                }
+                let Some((_, llm)) = active_llm.as_ref() else {
+                    break;
+                };
+
+                let Ok(Some(job)) = state.store.get_pending_job(&queued.session_id) else {
+                    continue;
+                };
+                if job.next_run_at > now_ms() {
+                    continue;
+                }
+                let Ok(Some(job)) = state.store.begin_pending_job(&job.session_id) else {
+                    continue;
+                };
+                let outcome = match process_job(&state, llm, &job).await {
+                    Ok(()) => state.store.finish_pending_job(&job, crate::store::JobResult::Success),
+                    Err(err) => {
+                        let next_attempts = job.attempts + 1;
+                        tracing::warn!(
+                            "会话 {} 记忆抽取失败（第 {} 次）: {}",
+                            job.session_id,
+                            next_attempts,
+                            err
+                        );
+                        if next_attempts >= 8 {
+                            tracing::error!(
+                                "会话 {} 记忆抽取连续失败 {} 次，放弃该任务",
+                                job.session_id,
+                                next_attempts
+                            );
+                            state.store.finish_pending_job(
+                                &job,
+                                crate::store::JobResult::Failed { error: &err },
+                            )
+                        } else {
+                            let backoff_secs =
+                                (10_i64 * (1_i64 << next_attempts.min(6))).min(600);
+                            let updated = PendingJob {
+                                attempts: next_attempts,
+                                next_run_at: now_ms() + backoff_secs * 1000,
+                                last_error: Some(err.clone()),
+                                ..job.clone()
+                            };
+                            state.store.finish_pending_job(
+                                &job,
+                                crate::store::JobResult::Retry {
+                                    job: &updated,
+                                    error: &err,
+                                },
+                            )
+                        }
+                    }
+                };
+                if let Err(err) = outcome {
+                    tracing::error!("更新会话 {} 的整理进度失败: {}", job.session_id, err);
+                    state.store.clear_in_flight();
                 }
 
                 let pending = state

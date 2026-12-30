@@ -326,7 +326,7 @@ impl ImportManager {
                 attempts: 0,
                 next_run_at: now + job_delay_ms,
                 last_error: None,
-                created_at: now,
+                created_at: now, revision: 0,
             };
             store.upsert_pending_job(&job)?;
         }
@@ -368,6 +368,7 @@ impl ImportManager {
         let rid = run_id.clone();
 
         tokio::spawn(async move {
+            let _import_batch = store.begin_import_batch();
             let mut queue_items: Vec<(String, Option<DiscoveredSession>, Option<NormalizedSession>)> =
                 Vec::new();
 

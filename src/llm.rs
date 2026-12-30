@@ -90,6 +90,7 @@ impl SseParser {
 pub struct LlmClient {
     http: reqwest::Client,
     cfg: LlmConfig,
+    exact_max_tokens: bool,
 }
 
 impl LlmClient {
@@ -99,7 +100,12 @@ impl LlmClient {
             .timeout(Duration::from_secs(120))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
-        Self { http, cfg }
+        Self { http, cfg, exact_max_tokens: false }
+    }
+
+    pub async fn test_chat(mut self, messages: Vec<ChatMessage>) -> Result<String, String> {
+        self.exact_max_tokens = true;
+        self.chat_stream(messages).await
     }
 
     pub async fn chat_stream(&self, messages: Vec<ChatMessage>) -> Result<String, String> {
@@ -111,7 +117,7 @@ impl LlmClient {
             model: self.cfg.model.clone(),
             messages,
             stream: true,
-            max_tokens: self.cfg.max_tokens.max(512),
+            max_tokens: if self.exact_max_tokens { self.cfg.max_tokens } else { self.cfg.max_tokens.max(512) },
             temperature: 0.2,
         };
 

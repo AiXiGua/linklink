@@ -40,7 +40,7 @@ import {
 
 const DEMO_SAMPLE_QUERIES = [
   '构建卡住怎么解决',
-  'WebView2 独立窗口',
+  'static runtime',
   'SSE 流式解析坑',
 ];
 
@@ -154,10 +154,11 @@ export default function App() {
 
   useEffect(() => {
     chainRequest.current++;
+    setGraph({ nodes: [], edges: [], projects: [], demo: demoMode });
     setSelectedNodeId(null);
     setDetail(null);
     setQueryResult(null);
-  }, [scope]);
+  }, [scope, demoMode]);
 
   const fetchGraph = useCallback(async () => {
     const request = ++graphRequest.current;
@@ -279,6 +280,7 @@ export default function App() {
         }
         return;
       }
+      setDetail(null);
       setSelectedNodeId(node.id);
 
       // Expand chain centered on clicked node

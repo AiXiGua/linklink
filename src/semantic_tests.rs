@@ -199,3 +199,36 @@ fn bilingual_recall() {
         }
     }
 }
+
+#[test]
+fn demo_excludes_incidental_questions_and_keeps_cross_project_topics() {
+    let data = crate::demo::demo_dataset();
+    let graph = build_graph(&data.memories, None, true, true).filter_semantic(true);
+    assert!(graph
+        .edges
+        .iter()
+        .all(|e| e.source != "demo_ll_12" && e.target != "demo_ll_12"));
+    assert!(graph
+        .edges
+        .iter()
+        .any(|e| e.semantic.as_ref().unwrap().concept == "静态链接运行库"));
+    let index = &data.search;
+    let now = Instant::now();
+    for _ in 0..10 {
+        let g = build_graph(&data.memories, None, true, true);
+        std::hint::black_box(crate::graph::expand_graph_query(
+            &g,
+            index,
+            "static runtime",
+            None,
+            None,
+            2,
+        ));
+    }
+    println!(
+        "demo nodes={} semantic_edges={} graph+query_mean_ms={:.2}",
+        data.memories.len(),
+        graph.edges.len(),
+        now.elapsed().as_secs_f64() * 100.
+    );
+}

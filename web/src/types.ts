@@ -59,6 +59,8 @@ export interface GraphNode {
 export type EdgeKind = 'supersedes' | 'same_session' | 'shared_tag' | 'similarity' | 'semantic';
 
 export interface GraphEdge {
+  source_updated_at?: number;
+  target_updated_at?: number;
   semantic?: {
     concept: string;
     evidence: [string, string];

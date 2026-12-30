@@ -234,8 +234,13 @@ pub fn build_graph(
                 for (from, to) in [(i, j), (j, i)] {
                     let list = &mut nearest[from];
                     list.push((to, score));
-                    list.sort_by(|(a, x), (b, y)| y.total_cmp(x)
-                        .then_with(|| filtered[*a].id.cmp(&filtered[*b].id)));
+                    // Prefer nearby revisions on ties so a popular topic isn't
+                    // monopolized by the same few IDs on every node.
+                    list.sort_by(|(a, x), (b, y)| {
+                        y.total_cmp(x)
+                            .then_with(|| from.abs_diff(*a).cmp(&from.abs_diff(*b)))
+                            .then_with(|| filtered[*a].id.cmp(&filtered[*b].id))
+                    });
                     list.truncate(TOP_K);
                 }
             }
@@ -486,7 +491,10 @@ pub fn expand_graph_query(
         }
     } else if !query.trim().is_empty() {
         let hits = search.search_memories(query, None, project, true, usize::MAX);
-        let hits: Vec<_> = hits.into_iter().filter(|h| node_ids.contains(h.memory.id.as_str())).take(8).collect();
+        let hits: Vec<_> = hits.into_iter()
+            .filter(|h| node_ids.contains(h.memory.id.as_str()))
+            .take(8)
+            .collect();
         let top_score = hits.first().map(|h| h.score).unwrap_or(1.0).max(0.01);
         for hit in hits {
             if seed_scores.is_empty() || hit.score >= top_score * SEED_SCORE_RATIO {

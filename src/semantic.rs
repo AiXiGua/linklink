@@ -57,6 +57,22 @@ const PATTERNS: &[(&str, &str)] = &[
         "数据库锁定",
         r"(?:数据库|sqlite).{0,5}(?:被锁|锁定|锁冲突)|database is locked|sqlite_busy",
     ),
+    (
+        "静态链接运行库",
+        r"\+crt-static|静态链接(?:运行库|crt)|静态(?:编译|链接).{0,4}运行时|static(?:ally linked)? (?:crt|runtime)",
+    ),
+    (
+        "浅色界面",
+        r"浅色.{0,4}(?:主题|背景|模式|界面)|亮色主题|light (?:theme|mode)",
+    ),
+    (
+        "原子写入",
+        r"原子(?:写入|替换| rename)|atomic (?:write|rename|replace)|写临时文件再重命名",
+    ),
+    (
+        "字符截断",
+        r"(?:多字节|utf-8).{0,8}截断|跨块乱码|split utf-8 sequence|truncated multibyte",
+    ),
     ("死锁", r"死锁|deadlocks?|circular wait|循环等待"),
     (
         "竞态条件",
@@ -121,7 +137,12 @@ impl Concepts {
         if m.status != MemoryStatus::Active {
             return Self::default();
         }
-        Self::parse(&format!("{}\n{}", m.title, m.content))
+        // A quoted example query in a note about search is not its subject.
+        static EXAMPLE: LazyLock<Regex> = LazyLock::new(|| {
+            Regex::new(r#"(?i)[“"][^”"\n]{1,120}[”"]\s*(?:这类|这样的|等示例|作为示例)|(?:示例|例如|example:)\s*[“"][^”"\n]{1,120}[”"]"#).unwrap()
+        });
+        let body = EXAMPLE.replace_all(&m.content, "\n");
+        Self::parse(&format!("{}\n{}", m.title, body))
     }
     pub fn parse(text: &str) -> Self {
         let mut hits = Vec::new();

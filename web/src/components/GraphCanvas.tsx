@@ -1948,7 +1948,7 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
             y1,
             cpx,
             cpy,
-            text: e.label,
+            text: e.semantic ? `推断 · ${e.semantic.concept}` : e.label,
             color: fromG.a,
             priority: isHoveredChainEdge || isHoverEdge ? 3 : hop === 1 ? 2 : 1,
             isHover: Boolean(isHoverEdge || isHoveredChainEdge),
@@ -1991,7 +1991,7 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
         edgeLabelCandidates.sort((a, b) => b.priority - a.priority);
         const placedEdgeLabels: Box[] = [];
         const tSamples = [0.5, 0.42, 0.58, 0.35, 0.65];
-        const normalOffsets = [0, -14, 14, -26, 26];
+        const normalOffsets = [0, -14, 14, -26, 26, -42, 42];
 
         for (const item of edgeLabelCandidates) {
           if (!item.isHover && placedEdgeLabels.length >= 10) break;

@@ -70,7 +70,7 @@ fn scoped_edges_and_revisions() {
     a.status = MemoryStatus::Superseded;
     let e = &graph(&a, &b).edges[0];
     assert_eq!(e.kind, EdgeKind::Supersedes);
-    assert_eq!(e.source, "b");
+    assert_eq!((&*e.source, &*e.target), ("a", "b"));
     assert!(e.semantic.is_none());
 }
 

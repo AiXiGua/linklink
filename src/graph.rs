@@ -150,7 +150,7 @@ pub fn build_indexed_graph(
         .collect();
 
     let n = filtered.len();
-    let id_set: HashSet<_> = filtered.iter().map(|m| (&m.project, &m.id)).collect();
+    let id_set: HashSet<&str> = filtered.iter().map(|m| m.id.as_str()).collect();
 
     // Compute tag document frequency so generic / overly common tags are discounted
     let mut tag_df: HashMap<String, usize> = HashMap::new();
@@ -232,10 +232,10 @@ pub fn build_indexed_graph(
             let b = filtered[j];
 
             // 1. Supersede relationship (highest priority)
-            let is_supersede = a.project == b.project && (a.supersedes.as_deref() == Some(b.id.as_str())
+            let is_supersede = a.supersedes.as_deref() == Some(b.id.as_str())
                 || b.supersedes.as_deref() == Some(a.id.as_str())
                 || a.superseded_by.as_deref() == Some(b.id.as_str())
-                || b.superseded_by.as_deref() == Some(a.id.as_str()));
+                || b.superseded_by.as_deref() == Some(a.id.as_str());
             if is_supersede {
                 candidates.push((i, j, EdgeKind::Supersedes, 1.0, "结论演进".to_string()));
                 continue;
@@ -369,12 +369,6 @@ pub fn build_indexed_graph(
         deg[i] += 1;
         deg[j] += 1;
         pairs.insert((i, j), edges.len());
-        // Orient recorded supersession from the newer conclusion to its predecessor.
-        let (i, j) = if kind == EdgeKind::Supersedes &&
-            (filtered[j].supersedes.as_ref() == Some(&filtered[i].id)
-            || filtered[i].superseded_by.as_ref() == Some(&filtered[j].id)) {
-            (j, i)
-        } else { (i, j) };
         let src = filtered[i].id.clone();
         let dst = filtered[j].id.clone();
         let edge_id = format!("e_{}_{}", i, j);
@@ -437,11 +431,11 @@ pub fn build_indexed_graph(
             tags: m.tags.clone(),
             status: m.status,
             source_session_id: m.source_session_id.clone(),
-            supersedes: m.supersedes.clone().filter(|id| id_set.contains(&(&m.project, id))),
+            supersedes: m.supersedes.clone().filter(|id| id_set.contains(id.as_str())),
             superseded_by: m
                 .superseded_by
                 .clone()
-                .filter(|id| id_set.contains(&(&m.project, id))),
+                .filter(|id| id_set.contains(id.as_str())),
             created_at: m.created_at,
             updated_at: m.updated_at,
             degree: deg[idx],

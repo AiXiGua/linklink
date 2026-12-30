@@ -114,13 +114,13 @@ fn abstain_on_unsupported_direction_negation_or_bad_schema() {
     }
 }
 #[test]
-fn explicit_history_is_project_scoped_and_order_independent() {
+fn legacy_pointers_preserve_upstream_order_and_project_filter() {
     let mut old = mem("old", "原保留期为7天", "A");
     old.status = MemoryStatus::Superseded;
     let mut successor = mem("new", "明确将7天替换为14天", "A");
     successor.supersedes = Some(old.id.clone());
     let mut other = mem("other", "保留期改为14天", "B");
-    other.supersedes = Some(old.id.clone()); // untrusted legacy cross-project pointer
+    other.supersedes = Some(old.id.clone()); // pre-existing cross-project pointer
     let mut rows = [old, successor, other];
     for _ in 0..2 {
         let g = build_indexed_graph(&rows, None, true, false, &Snapshot::default());
@@ -129,15 +129,20 @@ fn explicit_history_is_project_scoped_and_order_independent() {
             .iter()
             .filter(|e| e.kind == EdgeKind::Supersedes)
             .collect();
-        assert_eq!(edges.len(), 1);
-        assert_eq!((&*edges[0].source, &*edges[0].target), ("new", "old"));
-        assert!(g
-            .nodes
-            .iter()
-            .find(|m| m.id == "other")
-            .unwrap()
-            .supersedes
-            .is_none());
+        assert_eq!(edges.len(), 2);
+        assert!(edges.iter().all(|e| e.semantic.is_none()));
+        assert_eq!(&edges[0].source, &rows[0].id);
+        assert!(
+            g.nodes
+                .iter()
+                .find(|m| m.id == "other")
+                .unwrap()
+                .supersedes
+                .as_deref()
+                == Some("old")
+        );
+        let scoped = build_indexed_graph(&rows, Some("B"), true, false, &Snapshot::default());
+        assert!(scoped.nodes[0].supersedes.is_none() && scoped.edges.is_empty());
         rows.reverse();
     }
 }
@@ -375,25 +380,74 @@ async fn discard_inflight_revision_and_limit_work() {
     assert_eq!(calls.lock().unwrap().len(), BUDGET + 1);
 }
 
-#[test]
-fn import_clock_does_not_reverse_source_history() {
-    use crate::extractor::can_revise;
-    let tmp = tempfile::tempdir().unwrap();
-    let store = Store::open(&tmp.path().join("test.redb")).unwrap();
-    let session = |id: &str, project: &str, event: i64, import: i64| -> crate::model::Session {
-        serde_json::from_value(json!({"id":id,"project":project,"started_at":event-1,"ended_at":event,"updated_at":import})).unwrap()
-    };
-    let early = session("early", "A", 100, 900);
-    let late = session("late", "A", 200, 400);
-    let other = session("other", "B", 300, 1000);
-    for s in [&late, &other, &early] {
-        store.upsert_session(s).unwrap()
+#[tokio::test]
+async fn similarity_never_writes_history_or_infers_a_cross_project_fact() {
+    let (url, calls) = mock().await;
+    let temp = tempfile::tempdir().unwrap();
+    let store = Store::open(&temp.path().join("data.redb")).unwrap();
+    let rt = runtime(&url, "ok", false, true);
+    let mut rows = [
+        mem("new", "保留期从7天改为14天", "A"),
+        mem("other", "数据留存14天", "B"),
+        mem("old", "保留7天", "A"),
+    ];
+    rows[0].updated_at = 200;
+    rows[2].updated_at = 100;
+    for row in &rows {
+        store.upsert_memory(row).unwrap();
     }
-    let mut old = mem("old", "保留7天", "A");
-    old.source_session_id = Some(early.id.clone());
-    let mut new = mem("new", "替换为14天", "A");
-    new.source_session_id = Some(late.id.clone());
-    assert!(can_revise(&store, &late, &old));
-    assert!(!can_revise(&store, &early, &new));
-    assert!(!can_revise(&store, &other, &old));
+    let before = serde_json::to_value(store.list_memories().unwrap()).unwrap();
+    let mut worker = Worker::load(&store);
+    worker.step(&store, &rt).await.unwrap();
+    let requests = calls.lock().unwrap();
+    let judgments: Vec<_> = requests
+        .iter()
+        .filter(|r| r.get("messages").is_some())
+        .collect();
+    assert_eq!(judgments.len(), 1);
+    assert!(!judgments[0].to_string().contains("数据留存"));
+    for _ in 0..2 {
+        let g = build_indexed_graph(&rows, None, true, false, &rt.snapshot());
+        assert!(g.nodes.iter().all(|n| n.supersedes.is_none()
+            && n.superseded_by.is_none()
+            && n.status == MemoryStatus::Active));
+        assert!(g.edges.iter().all(|e| e.kind != EdgeKind::Supersedes));
+        assert_eq!(g.edges.iter().filter(|e| e.semantic.is_some()).count(), 3);
+        assert!(g
+            .edges
+            .iter()
+            .all(|e| e.semantic.as_ref().unwrap().relation.is_none()));
+        rows.reverse();
+    }
+    assert_eq!(
+        before,
+        serde_json::to_value(store.list_memories().unwrap()).unwrap()
+    );
+}
+
+// Extraction must keep the existing lexical candidate set, even if a query
+// vector from the user-facing search path is mistakenly supplied.
+#[tokio::test]
+async fn extraction_ranking_is_lexical_only() {
+    let (url, calls) = mock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = Store::open(&dir.path().join("data.redb")).unwrap();
+    let rows = vec![mem("a", EN, "Work"), mem("b", "EADDRINUSE", "Work")];
+    for row in &rows {
+        store.upsert_memory(row).unwrap();
+    }
+    let rt = runtime(&url, "ok", true, false);
+    Worker::load(&store).step(&store, &rt).await.unwrap();
+    let q = rt.query(CN).await.unwrap();
+    let idx = SearchIndex::rebuild(rows, vec![]);
+    assert!(idx
+        .rank_memories(CN, None, None, false, 6, false, Some(&q))
+        .is_empty());
+    assert!(idx
+        .rank_memories("端口被占用", None, None, false, 6, false, None)
+        .is_empty());
+    let hits = idx.rank_memories("EADDRINUSE", None, Some("work"), false, 6, false, None);
+    assert_eq!(hits.len(), 1);
+    assert!(hits[0].semantic.is_none());
+    assert_eq!(calls.lock().unwrap().len(), 3);
 }

@@ -384,7 +384,7 @@ impl SearchIndex {
         let concepts = semantic.then(|| Concepts::parse(q_trim));
         let q_terms: HashSet<String> = tokenize_query(q_trim).into_iter().collect();
         let q_lower = q_trim.to_lowercase();
-        let ticket = q_lower.split_once('-').is_some_and(|(key, num)| {
+        let ticket = semantic && q_lower.split_once('-').is_some_and(|(key, num)| {
             !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphabetic())
                 && !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit())
         });
@@ -496,7 +496,7 @@ impl SearchIndex {
                     score *= 0.45;
                 }
             }
-            let evidence = vector.and_then(|q| q.compare(mem))
+            let evidence = vector.filter(|_| semantic).and_then(|q| q.compare(mem))
                 .or_else(|| concepts.as_ref().and_then(|q| q.compare(&doc.concepts)));
             if let Some(hit) = &evidence {
                 score += 5.0 * hit.similarity;

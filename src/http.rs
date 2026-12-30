@@ -1272,6 +1272,19 @@ mod tests {
             let m: serde_json::Value = serde_json::from_str(&raw).unwrap();
             ids.push(m["id"].as_str().unwrap().to_owned());
         }
+        let (_, health) = call(&state, "GET", "/api/health", None).await;
+        let health: serde_json::Value = serde_json::from_str(&health).unwrap();
+        assert_eq!(health["search_mode"], "bm25_jieba_graph");
+        assert_eq!(health["embedding"]["state"], "disabled");
+        assert_eq!(health["embedding"]["queries"], false);
+        assert_eq!(health["embedding"]["relations"], false);
+        let (_, list) = call(&state, "GET", "/api/memories?project=beta", None).await;
+        let list: serde_json::Value = serde_json::from_str(&list).unwrap();
+        let first = &list["items"][0];
+        assert_eq!(first["id"], ids[1]);
+        assert_eq!(first["content"], "EADDRINUSE");
+        assert_eq!(first["score"], 0.0);
+        assert!(first.get("semantic").is_none());
         for model in ["missing-model", ""] {
             state.config.write().unwrap().llm.model = model.into();
             let (_, body) = call(&state, "GET",

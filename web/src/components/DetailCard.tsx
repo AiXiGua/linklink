@@ -133,9 +133,7 @@ export const DetailCard: React.FC<DetailCardProps> = ({
                         {nMeta.label} · {neighbor.project || '默认'}
                       </span>
                       <span className="text-[11px] px-2 py-0.5 rounded-full bg-slate-100 text-slate-600 group-hover:bg-indigo-100/80 group-hover:text-indigo-700 transition-colors">
-                        {edge.kind === 'supersedes'
-                          ? (edge.source === node.id ? '替代旧结论' : '已被此结论替代')
-                          : edge.label}
+                        {edge.label}
                       </span>
                     </div>
                     <div className="text-[13px] font-medium text-slate-800 group-hover:text-indigo-900 line-clamp-1">

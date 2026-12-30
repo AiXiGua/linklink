@@ -291,17 +291,12 @@ mod tests {
         let lock_path = dir.path().join("instance.lock");
         let port_file = dir.path().join("port");
         // Old process: a child that locks the file, binds a port, writes the port, sleeps, exits.
-        let (python, lock_file) = if cfg!(windows) {
-            ("python", "import msvcrt\nmsvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)")
-        } else {
-            ("python3", "import fcntl\nfcntl.flock(f,fcntl.LOCK_EX)")
-        };
         let script = format!(
-            "import socket,time\nf=open({lock:?},'w')\n{lock_file}\ns=socket.socket()\ns.bind(('127.0.0.1',0))\ns.listen()\nopen({pf:?},'w').write(str(s.getsockname()[1]))\ntime.sleep(1.2)\n",
+            "import fcntl,socket,time,sys\nf=open({lock:?},'w')\nfcntl.flock(f,fcntl.LOCK_EX)\ns=socket.socket()\ns.bind(('127.0.0.1',0))\ns.listen()\nopen({pf:?},'w').write(str(s.getsockname()[1]))\ntime.sleep(1.2)\n",
             lock = lock_path.to_string_lossy(),
             pf = port_file.to_string_lossy()
         );
-        let mut old = std::process::Command::new(python).args(["-c", &script]).spawn().unwrap();
+        let mut old = std::process::Command::new("python3").args(["-c", &script]).spawn().unwrap();
         let start = Instant::now();
         while !port_file.exists() || std::fs::read_to_string(&port_file).unwrap_or_default().is_empty() {
             assert!(start.elapsed() < Duration::from_secs(10), "old process did not start");

@@ -3,6 +3,9 @@ import {
   Database,
   LayoutGrid,
   LocateFixed,
+  Monitor,
+  Moon,
+  Sun,
   Network,
   Search,
   Settings,
@@ -17,6 +20,7 @@ import { ImportModal } from './components/ImportModal';
 import { ListView } from './components/ListView';
 import { SettingsModal } from './components/SettingsModal';
 import { QueueProgressPill, useQueueSync } from './components/QueueProgress';
+import { cycleThemePref, useTheme, CANVAS_THEMES } from './theme';
 import {
   GraphData,
   GraphEdge,
@@ -273,9 +277,16 @@ export default function App() {
   };
 
   const isEmptyReal = !demoMode && graph.nodes.length === 0;
+  const { pref: themePref, mode: themeMode } = useTheme();
+  const themeTitle =
+    themePref === 'light'
+      ? '当前：浅色主题，点击切换为深色'
+      : themePref === 'dark'
+      ? '当前：深色主题，点击切换为跟随系统'
+      : `当前：跟随系统（${themeMode === 'dark' ? '深色' : '浅色'}），点击切换为浅色`;
 
   return (
-    <div className="relative h-screen w-screen overflow-hidden bg-[#F7F9FC] text-slate-800 select-none">
+    <div className="relative h-screen w-screen overflow-hidden v3-ambient text-slate-800 select-none">
       {/* Main Full-Bleed Canvas or List View */}
       {viewMode === 'graph' ? (
         <GraphCanvas
@@ -303,18 +314,19 @@ export default function App() {
       <header ref={headerRef} className="app-header fixed top-4 left-4 right-4 z-30 pointer-events-none" data-stacked={headerLayout.stacked}>
         {/* Center Floating Natural-Language Search Box */}
         <div className="app-search pointer-events-auto min-w-0" style={{ width: headerLayout.searchWidth }}>
-          <div className="glass-panel rounded-2xl px-3.5 py-2 flex items-center gap-2.5 focus-within:border-indigo-400 focus-within:ring-4 focus-within:ring-indigo-100/80 transition-all">
-            <Search className="w-4 h-4 text-indigo-500 shrink-0" />
+          <div className="v3-search">
+           <div className="v3-search-inner">
+            <Search className="w-4 h-4 shrink-0" style={{ color: 'var(--v3-accent)' }} />
             <input
               ref={searchInputRef}
               type="text"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="输入一句话找相关记忆，例如：构建卡住怎么解决…（Ctrl+K）"
+              placeholder="输入一句话找相关记忆，例如：构建卡住怎么解决…"
               className="w-full bg-transparent text-[13.5px] text-slate-800 placeholder:text-slate-400 focus:outline-none"
             />
             {queryResult && queryResult.nodes.length > 0 && (
-              <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-indigo-50 text-indigo-700 border border-indigo-100 shrink-0">
+              <span className="v3-count-chip shrink-0">
                 连出 {queryResult.nodes.length} 条
               </span>
             )}
@@ -326,12 +338,14 @@ export default function App() {
                   setDetail(null);
                   setQueryResult(null);
                 }}
-                className="p-1 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 cursor-pointer"
+                className="p-1 rounded-lg v3-btn cursor-pointer"
                 aria-label="清空搜索"
               >
                 <X className="w-3.5 h-3.5" />
               </button>
             )}
+            {!query && <span className="v3-kbd shrink-0">Ctrl K</span>}
+           </div>
           </div>
 
           {/* Quick sample query chips in demo mode when search is empty */}
@@ -341,7 +355,7 @@ export default function App() {
                 <button
                   key={sq}
                   onClick={() => setQuery(sq)}
-                  className="glass-pill px-2.5 py-1 rounded-full text-[11px] font-medium text-slate-600 hover:text-indigo-700 hover:border-indigo-300 transition-colors cursor-pointer"
+                  className="v3-sample px-2.5 py-1 rounded-full text-[11px] font-medium transition-colors cursor-pointer"
                 >
                   试试：{sq}
                 </button>
@@ -361,13 +375,13 @@ export default function App() {
             演示数据
           </span>
         )}
-        <div className="glass-panel rounded-2xl p-1.5 flex items-center gap-1 shrink-0">
+        <div className="v3-toolbar rounded-2xl p-1.5 flex items-center gap-1 shrink-0">
           <button
             onClick={() => setViewMode('graph')}
             className={`px-2.5 py-1.5 rounded-xl text-xs font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
               viewMode === 'graph'
-                ? 'bg-indigo-600 text-white shadow-xs'
-                : 'text-slate-600 hover:bg-slate-100'
+                ? 'v3-btn-active'
+                : 'v3-btn'
             }`}
           >
             <Network className="w-3.5 h-3.5" />
@@ -377,19 +391,19 @@ export default function App() {
             onClick={() => setViewMode('list')}
             className={`px-2.5 py-1.5 rounded-xl text-xs font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
               viewMode === 'list'
-                ? 'bg-indigo-600 text-white shadow-xs'
-                : 'text-slate-600 hover:bg-slate-100'
+                ? 'v3-btn-active'
+                : 'v3-btn'
             }`}
           >
             <LayoutGrid className="w-3.5 h-3.5" />
             列表
           </button>
 
-          <div className="w-px h-5 bg-slate-200 mx-0.5" />
+          <div className="w-px h-5 v3-divider mx-0.5" />
 
           <button
             onClick={() => setImportOpen(true)}
-            className="px-2.5 py-1.5 rounded-xl text-xs font-medium text-slate-700 hover:bg-indigo-50 hover:text-indigo-700 inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+            className="px-2.5 py-1.5 rounded-xl text-xs font-medium v3-btn inline-flex items-center gap-1.5 transition-colors cursor-pointer"
           >
             <Database className="w-3.5 h-3.5 text-teal-600" />
             导入历史
@@ -400,7 +414,7 @@ export default function App() {
             className={`px-2.5 py-1.5 rounded-xl text-xs font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
               demoMode
                 ? 'bg-amber-50 text-amber-800 border border-amber-200'
-                : 'text-slate-600 hover:bg-slate-100'
+                : 'v3-btn'
             }`}
             title="一键切换内置中文演示数据（不混入真实记忆）"
           >
@@ -409,8 +423,23 @@ export default function App() {
           </button>
 
           <button
+            onClick={cycleThemePref}
+            className="p-1.5 rounded-xl v3-btn cursor-pointer"
+            title={themeTitle}
+            aria-label={themeTitle}
+          >
+            {themePref === 'system' ? (
+              <Monitor className="w-4 h-4" />
+            ) : themeMode === 'dark' ? (
+              <Sun className="w-4 h-4" />
+            ) : (
+              <Moon className="w-4 h-4" />
+            )}
+          </button>
+
+          <button
             onClick={() => setSettingsOpen(true)}
-            className="relative p-1.5 rounded-xl text-slate-600 hover:bg-slate-100 hover:text-slate-900 transition-colors cursor-pointer"
+            className="relative p-1.5 rounded-xl v3-btn cursor-pointer"
             title="模型配置与状态"
           >
             <Settings className="w-4 h-4" />
@@ -436,8 +465,8 @@ export default function App() {
                 onClick={() => setProjectFilter(null)}
                 className={`px-2.5 py-0.5 rounded-full text-[11px] font-medium transition-colors cursor-pointer ${
                   projectFilter === null
-                    ? 'bg-slate-800 text-white'
-                    : 'text-slate-600 hover:bg-slate-100'
+                    ? 'v3-chip-active'
+                    : 'v3-btn'
                 }`}
               >
                 全部项目 ({graph.nodes.length})
@@ -448,8 +477,8 @@ export default function App() {
                   onClick={() => setProjectFilter(projectFilter === p ? null : p)}
                   className={`px-2.5 py-0.5 rounded-full text-[11px] font-medium transition-colors cursor-pointer ${
                     projectFilter === p
-                      ? 'bg-indigo-600 text-white'
-                      : 'text-slate-600 hover:bg-slate-100'
+                      ? 'v3-grad-active'
+                      : 'v3-btn'
                   }`}
                 >
                   {p}
@@ -469,16 +498,13 @@ export default function App() {
                   onClick={() => setKindFilter(active ? null : k)}
                   className={`inline-flex items-center gap-1.5 text-[11px] font-medium px-2 py-0.5 rounded-full transition-all cursor-pointer ${
                     active
-                      ? 'bg-slate-800 text-white'
+                      ? 'v3-chip-active'
                       : kindFilter
-                      ? 'opacity-45 hover:opacity-80 text-slate-600'
-                      : 'text-slate-600 hover:bg-slate-100'
+                      ? 'opacity-45 hover:opacity-80 v3-muted'
+                      : 'v3-btn'
                   }`}
                 >
-                  <span
-                    className="w-2.5 h-2.5 rounded-full shrink-0"
-                    style={{ backgroundColor: m.color }}
-                  />
+                  <KindGlyph kind={k} mode={themeMode} />
                   {m.label}
                 </button>
               );
@@ -496,21 +522,21 @@ export default function App() {
         >
           <button
             onClick={() => triggerCamera('zoom_in')}
-            className="p-2 rounded-xl text-slate-600 hover:text-slate-900 hover:bg-slate-100 cursor-pointer"
+            className="p-2 rounded-xl v3-btn cursor-pointer"
             title="放大"
           >
             <ZoomIn className="w-4 h-4" />
           </button>
           <button
             onClick={() => triggerCamera('zoom_out')}
-            className="p-2 rounded-xl text-slate-600 hover:text-slate-900 hover:bg-slate-100 cursor-pointer"
+            className="p-2 rounded-xl v3-btn cursor-pointer"
             title="缩小"
           >
             <ZoomOut className="w-4 h-4" />
           </button>
           <button
             onClick={() => triggerCamera('fit')}
-            className="p-2 rounded-xl text-slate-600 hover:text-slate-900 hover:bg-slate-100 cursor-pointer"
+            className="p-2 rounded-xl v3-btn cursor-pointer"
             title="重置视图"
             aria-label="重置视图"
           >
@@ -586,5 +612,37 @@ export default function App() {
         onSaved={fetchHealth}
       />
     </div>
+  );
+}
+
+function KindGlyph({ kind, mode }: { kind: MemoryKind; mode: 'light' | 'dark' }) {
+  const g = CANVAS_THEMES[mode].kinds[kind];
+  const id = `lg-${kind}-${mode}`;
+  const stroke = `url(#${id})`;
+  const sw = 2.2;
+  let shape: React.ReactNode;
+  if (kind === 'pitfall') {
+    shape = <path d="M7 1.8 L12.4 11.6 L1.6 11.6 Z" strokeLinejoin="round" />;
+  } else if (kind === 'convention') {
+    shape = <path d="M7 1.2 L12.2 4.1 L12.2 9.9 L7 12.8 L1.8 9.9 L1.8 4.1 Z" strokeLinejoin="round" />;
+  } else if (kind === 'preference') {
+    shape = <path d="M7 12.2 C2.2 8.8 1.2 6.2 2.4 4.2 C3.5 2.4 6 2.6 7 4.4 C8 2.6 10.5 2.4 11.6 4.2 C12.8 6.2 11.8 8.8 7 12.2 Z" strokeLinejoin="round" />;
+  } else if (kind === 'todo') {
+    shape = <rect x="1.8" y="1.8" width="10.4" height="10.4" rx="3" />;
+  } else {
+    shape = <circle cx="7" cy="7" r="5.3" />;
+  }
+  return (
+    <svg width="14" height="14" viewBox="0 0 14 14" className="shrink-0" aria-hidden="true">
+      <defs>
+        <linearGradient id={id} x1="0" y1="0" x2="1" y2="1">
+          <stop offset="0" stopColor={g.a} />
+          <stop offset="1" stopColor={g.b} />
+        </linearGradient>
+      </defs>
+      <g fill="none" stroke={stroke} strokeWidth={sw}>
+        {shape}
+      </g>
+    </svg>
   );
 }

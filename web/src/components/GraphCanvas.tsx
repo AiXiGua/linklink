@@ -8,6 +8,7 @@ import {
   MemoryKind,
   PROJECT_PALETTE,
 } from '../types';
+import { CANVAS_THEMES, CanvasTheme, ThemeMode, useTheme, rgba as hexA } from '../theme';
 
 interface SimNode extends GraphNode {
   homeX: number;
@@ -153,6 +154,162 @@ function buildNodeSprite(color: string, radius: number, dpr: number): HTMLCanvas
   return off;
 }
 
+
+// ---- V3 流体霓虹 shape helpers -------------------------------------------
+function traceShape(c: CanvasRenderingContext2D, kind: MemoryKind, cx: number, cy: number, r: number) {
+  c.beginPath();
+  if (kind === 'pitfall') {
+    // rounded triangle
+    const pts = [
+      [cx, cy - r * 1.08],
+      [cx + r * 1.02, cy + r * 0.78],
+      [cx - r * 1.02, cy + r * 0.78],
+    ];
+    roundedPoly(c, pts, r * 0.22);
+  } else if (kind === 'convention') {
+    const pts: number[][] = [];
+    for (let i = 0; i < 6; i++) {
+      const a = -Math.PI / 2 + (i * Math.PI) / 3;
+      pts.push([cx + Math.cos(a) * r * 1.06, cy + Math.sin(a) * r * 1.06]);
+    }
+    roundedPoly(c, pts, r * 0.18);
+  } else if (kind === 'preference') {
+    const s = r * 1.12;
+    c.moveTo(cx, cy + s * 0.86);
+    c.bezierCurveTo(cx - s * 1.15, cy + s * 0.1, cx - s * 0.72, cy - s * 0.95, cx, cy - s * 0.32);
+    c.bezierCurveTo(cx + s * 0.72, cy - s * 0.95, cx + s * 1.15, cy + s * 0.1, cx, cy + s * 0.86);
+    c.closePath();
+  } else if (kind === 'todo') {
+    const h = r * 0.92;
+    const rr = r * 0.42;
+    c.moveTo(cx - h + rr, cy - h);
+    c.arcTo(cx + h, cy - h, cx + h, cy + h, rr);
+    c.arcTo(cx + h, cy + h, cx - h, cy + h, rr);
+    c.arcTo(cx - h, cy + h, cx - h, cy - h, rr);
+    c.arcTo(cx - h, cy - h, cx + h, cy - h, rr);
+    c.closePath();
+  } else {
+    c.arc(cx, cy, r, 0, Math.PI * 2);
+  }
+}
+
+function roundedPoly(c: CanvasRenderingContext2D, pts: number[][], rad: number) {
+  const n = pts.length;
+  for (let i = 0; i < n; i++) {
+    const p0 = pts[(i - 1 + n) % n];
+    const p1 = pts[i];
+    const p2 = pts[(i + 1) % n];
+    const d1 = Math.hypot(p1[0] - p0[0], p1[1] - p0[1]) || 1;
+    const d2 = Math.hypot(p2[0] - p1[0], p2[1] - p1[1]) || 1;
+    const a1 = [p1[0] + ((p0[0] - p1[0]) / d1) * rad, p1[1] + ((p0[1] - p1[1]) / d1) * rad];
+    const a2 = [p1[0] + ((p2[0] - p1[0]) / d2) * rad, p1[1] + ((p2[1] - p1[1]) / d2) * rad];
+    if (i === 0) c.moveTo(a1[0], a1[1]);
+    else c.lineTo(a1[0], a1[1]);
+    c.quadraticCurveTo(p1[0], p1[1], a2[0], a2[1]);
+  }
+  c.closePath();
+}
+
+function kindGradient(c: CanvasRenderingContext2D, th: CanvasTheme, kind: MemoryKind, cx: number, cy: number, r: number) {
+  const g = th.kinds[kind];
+  const grad = c.createLinearGradient(cx - r, cy - r, cx + r, cy + r);
+  grad.addColorStop(0, g.a);
+  grad.addColorStop(1, g.b);
+  return grad;
+}
+
+// Overview node: gradient ring following the type shape, core in theme colour.
+function buildRingSprite(th: CanvasTheme, kind: MemoryKind, radius: number, dpr: number): HTMLCanvasElement {
+  const pad = 12;
+  const logical = (radius + pad) * 2;
+  const off = document.createElement('canvas');
+  off.width = Math.ceil(logical * dpr);
+  off.height = Math.ceil(logical * dpr);
+  const c = off.getContext('2d');
+  if (!c) return off;
+  c.scale(dpr, dpr);
+  const cx = logical / 2;
+  const cy = logical / 2;
+  const g = th.kinds[kind];
+  const lw = Math.max(2.2, radius * 0.34);
+
+  // soft shadow / glow baked once
+  c.save();
+  if (th.dark) {
+    c.shadowColor = hexA(g.a, 0.55);
+    c.shadowBlur = 9;
+  } else {
+    c.shadowColor = 'rgba(20, 20, 40, 0.16)';
+    c.shadowBlur = 7;
+    c.shadowOffsetY = 2;
+  }
+  traceShape(c, kind, cx, cy, radius);
+  c.fillStyle = th.ringCore;
+  c.fill();
+  c.restore();
+
+  traceShape(c, kind, cx, cy, radius);
+  c.fillStyle = th.ringCore;
+  c.fill();
+  traceShape(c, kind, cx, cy, radius - lw / 2);
+  c.lineWidth = lw;
+  c.strokeStyle = kindGradient(c, th, kind, cx, cy, radius);
+  c.lineJoin = 'round';
+  c.stroke();
+
+  // tiny inner tint so the core is not flat
+  traceShape(c, kind, cx, cy, Math.max(radius - lw - 0.5, 1));
+  c.fillStyle = kindGradient(c, th, kind, cx, cy, radius);
+  c.globalAlpha = th.dark ? 0.16 : 0.10;
+  c.fill();
+  c.globalAlpha = 1;
+  return off;
+}
+
+// Pre-rendered V3 backdrop: base, colour washes and fluid contour lines.
+function buildBackdrop(th: CanvasTheme, W: number, H: number, dpr: number): HTMLCanvasElement {
+  const off = document.createElement('canvas');
+  off.width = Math.max(1, Math.ceil(W * dpr));
+  off.height = Math.max(1, Math.ceil(H * dpr));
+  const c = off.getContext('2d');
+  if (!c) return off;
+  c.scale(dpr, dpr);
+  c.fillStyle = th.base;
+  c.fillRect(0, 0, W, H);
+  const span = Math.max(W, H);
+  for (const [color, fx, fy, fr] of th.wash) {
+    const cx = W * fx;
+    const cy = H * fy;
+    const rr = span * fr * 1.35;
+    const g = c.createRadialGradient(cx, cy, 0, cx, cy, rr);
+    g.addColorStop(0, hexA(color, th.washAlpha));
+    g.addColorStop(0.55, hexA(color, th.washAlpha * 0.45));
+    g.addColorStop(1, hexA(color, 0));
+    c.fillStyle = g;
+    c.fillRect(0, 0, W, H);
+  }
+  // fluid contour lines
+  c.strokeStyle = th.contour;
+  c.lineWidth = 1.1;
+  const lines = 16;
+  for (let i = 0; i < lines; i++) {
+    const baseY = (i / (lines - 1)) * (H + 160) - 80;
+    c.beginPath();
+    for (let x = -20; x <= W + 20; x += 12) {
+      const t = x / W;
+      const y =
+        baseY +
+        Math.sin(t * Math.PI * 1.6 + i * 0.42) * 46 +
+        Math.sin(t * Math.PI * 3.1 + i * 0.23) * 18 +
+        Math.cos(t * Math.PI * 0.9 + i * 0.7) * 22;
+      if (x === -20) c.moveTo(x, y);
+      else c.lineTo(x, y);
+    }
+    c.stroke();
+  }
+  return off;
+}
+
 export const GraphCanvas: React.FC<GraphCanvasProps> = ({
   graph,
   queryResult,
@@ -162,6 +319,9 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
   onSelectNode,
   cameraAction,
 }) => {
+  const { mode: themeMode } = useTheme();
+  const themeRef = useRef<ThemeMode>(themeMode);
+  themeRef.current = themeMode;
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const simNodesRef = useRef<SimNode[]>([]);
   const simEdgesRef = useRef<SimEdge[]>([]);
@@ -169,6 +329,8 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
   const projectsRef = useRef<string[]>([]);
   const overviewKeyIdsRef = useRef<Set<string>>(new Set());
   const spriteCacheRef = useRef<Map<string, { canvas: HTMLCanvasElement; pad: number }>>(new Map());
+  const backdropRef = useRef<{ key: string; canvas: HTMLCanvasElement } | null>(null);
+  const prevBackdropRef = useRef<{ canvas: HTMLCanvasElement; since: number } | null>(null);
 
   // Camera state (world coords at screen center + scale)
   const camRef = useRef({
@@ -738,14 +900,18 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
     if (!ctx) return;
 
     let rafId = 0;
+    const reduceMotion =
+      typeof window !== 'undefined' &&
+      !!window.matchMedia &&
+      window.matchMedia('(prefers-reduced-motion: reduce)').matches;
 
     const getSprite = (kind: MemoryKind, radius: number, dpr: number) => {
       const bucket = Math.round(radius * 2) / 2;
-      const key = `${kind}:${bucket}:${dpr}`;
+      const key = `${themeRef.current}:${kind}:${bucket}:${dpr}`;
       const cached = spriteCacheRef.current.get(key);
       if (cached) return cached;
       const spr = {
-        canvas: buildNodeSprite(KIND_META[kind].color, bucket, dpr),
+        canvas: buildRingSprite(CANVAS_THEMES[themeRef.current], kind, bucket, dpr),
         pad: 12,
       };
       spriteCacheRef.current.set(key, spr);
@@ -935,32 +1101,27 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
       const W = rect.width;
       const H = rect.height;
 
-      // 1. Clean porcelain light background
-      const bgGrad = ctx.createRadialGradient(
-        W * 0.5,
-        H * 0.36,
-        60,
-        W * 0.5,
-        H * 0.5,
-        Math.max(W, H) * 0.85
-      );
-      bgGrad.addColorStop(0, '#FFFFFF');
-      bgGrad.addColorStop(0.58, '#F9FAFC');
-      bgGrad.addColorStop(1, '#F1F5F9');
-      ctx.fillStyle = bgGrad;
-      ctx.fillRect(0, 0, W, H);
-
-      // 2. Ultra-subtle architectural dot grid
-      const gridStep = 40;
-      const scaledStep = gridStep * cam.zoom;
-      if (scaledStep > 14) {
-        const offsetX = ((W / 2 - cam.x * cam.zoom) % scaledStep + scaledStep) % scaledStep;
-        const offsetY = ((H / 2 - cam.y * cam.zoom) % scaledStep + scaledStep) % scaledStep;
-        ctx.fillStyle = 'rgba(148, 163, 184, 0.18)';
-        for (let gx = offsetX; gx < W; gx += scaledStep) {
-          for (let gy = offsetY; gy < H; gy += scaledStep) {
-            ctx.fillRect(gx - 0.7, gy - 0.7, 1.4, 1.4);
-          }
+      // 1. V3 fluid backdrop (pre-rendered, rebuilt on resize / theme change)
+      const th = CANVAS_THEMES[themeRef.current];
+      const bgKey = `${themeRef.current}:${targetW}x${targetH}`;
+      if (!backdropRef.current || backdropRef.current.key !== bgKey) {
+        const prev = backdropRef.current;
+        if (prev && prev.key.endsWith(`:${targetW}x${targetH}`)) {
+          // theme changed at same size: cross-fade from the previous backdrop
+          prevBackdropRef.current = { canvas: prev.canvas, since: now };
+        }
+        backdropRef.current = { key: bgKey, canvas: buildBackdrop(th, W, H, dpr) };
+      }
+      ctx.drawImage(backdropRef.current.canvas, 0, 0, W, H);
+      if (prevBackdropRef.current) {
+        const t = (now - prevBackdropRef.current.since) / 260;
+        if (t >= 1 || reduceMotion) {
+          prevBackdropRef.current = null;
+        } else {
+          ctx.save();
+          ctx.globalAlpha = 1 - Math.max(t, 0);
+          ctx.drawImage(prevBackdropRef.current.canvas, 0, 0, W, H);
+          ctx.restore();
         }
       }
 
@@ -1037,52 +1198,50 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
           if (d > maxR) maxR = d;
         }
         const idx = Math.max(projectsRef.current.indexOf(projName), 0);
-        const pal = PROJECT_PALETTE[idx % PROJECT_PALETTE.length];
         const dimmed = hasChain || (pFilter && pFilter !== projName);
 
-        // Ultra-soft feather-blurred radial tint cloud
+        // Faint cluster tint (kept very subtle so the V3 washes dominate)
         ctx.save();
-        ctx.globalAlpha = dimmed ? 0.22 : 1;
+        ctx.globalAlpha = dimmed ? 0.18 : 0.55;
         const wash = ctx.createRadialGradient(cx, cy, maxR * 0.08, cx, cy, maxR * 1.18);
-        wash.addColorStop(0, pal.fill);
-        wash.addColorStop(0.55, pal.fill.replace(/0\.0[0-9]+/, '0.032'));
-        wash.addColorStop(1, 'rgba(255, 255, 255, 0)');
+        const tint = th.kinds[(['decision', 'todo', 'convention', 'pitfall', 'preference'] as MemoryKind[])[idx % 5]];
+        wash.addColorStop(0, hexA(tint.a, th.dark ? 0.07 : 0.06));
+        wash.addColorStop(1, hexA(tint.b, 0));
         ctx.fillStyle = wash;
         ctx.beginPath();
         ctx.arc(cx, cy, maxR * 1.18, 0, Math.PI * 2);
         ctx.fill();
 
-        // Readable project header label (only in overview, softly fades in query mode)
+        // Bold cluster name with gradient underline
         if (!hasChain) {
-          const fontSize = Math.max(12, Math.min(14.5, 13.5 / Math.sqrt(cam.zoom)));
-          ctx.font = `600 ${fontSize}px ${FONT_FAMILY}`;
+          const fontSize = Math.max(15, Math.min(19, 17 / Math.sqrt(cam.zoom)));
+          ctx.font = `800 ${fontSize}px ${FONT_FAMILY}`;
           const headerText = `${projName}`;
           const countText = `${group.length}`;
           const tw = ctx.measureText(headerText).width;
+          ctx.font = `600 ${fontSize * 0.66}px ${FONT_FAMILY}`;
           const cw = ctx.measureText(countText).width;
-          const pw = tw + cw + 26;
-          const ph = fontSize + 12;
+          const pw = tw + cw + 7;
           const hx = cx - pw / 2;
-          const hy = minY - 46 - ph / 2;
+          const baseY = minY - 44;
 
-          // Subtle translucent pill header
-          drawRoundedRect(ctx, hx, hy, pw, ph, ph / 2);
-          ctx.fillStyle = 'rgba(255, 255, 255, 0.86)';
-          ctx.fill();
-          ctx.strokeStyle = pal.stroke;
-          ctx.lineWidth = 1 / cam.zoom;
-          ctx.stroke();
-
-          ctx.fillStyle = pal.text;
           ctx.textAlign = 'left';
-          ctx.textBaseline = 'middle';
-          ctx.fillText(headerText, hx + 11, hy + ph / 2 + 0.5);
+          ctx.textBaseline = 'alphabetic';
+          ctx.font = `800 ${fontSize}px ${FONT_FAMILY}`;
+          ctx.fillStyle = th.clusterText;
+          ctx.fillText(headerText, hx, baseY);
+          ctx.font = `600 ${fontSize * 0.66}px ${FONT_FAMILY}`;
+          ctx.fillStyle = th.clusterCount;
+          ctx.fillText(countText, hx + tw + 7, baseY);
 
-          ctx.fillStyle = 'rgba(100, 116, 139, 0.72)';
-          ctx.font = `500 ${fontSize * 0.86}px ${FONT_FAMILY}`;
-          ctx.fillText(countText, hx + 11 + tw + 7, hy + ph / 2 + 0.5);
+          const ug = ctx.createLinearGradient(hx, 0, hx + Math.max(tw, 40), 0);
+          ug.addColorStop(0, tint.a);
+          ug.addColorStop(1, tint.b);
+          ctx.fillStyle = ug;
+          drawRoundedRect(ctx, hx, baseY + 6, Math.max(tw * 0.62, 34), 3, 1.5);
+          ctx.fill();
 
-          placedOverviewBoxes.push({ x1: hx, y1: hy, x2: hx + pw, y2: hy + ph });
+          placedOverviewBoxes.push({ x1: hx, y1: baseY - fontSize, x2: hx + pw, y2: baseY + 10 });
         }
         ctx.restore();
       });
@@ -1113,11 +1272,7 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
           ctx.setLineDash([4, 4]);
         }
         const fadeOut = hasChain || (hoverId && !isHoverEdge);
-        ctx.strokeStyle = fadeOut
-          ? 'rgba(148, 163, 184, 0.045)'
-          : sameProj
-          ? 'rgba(148, 163, 184, 0.20)'
-          : 'rgba(148, 163, 184, 0.09)';
+        ctx.strokeStyle = fadeOut ? th.edgeFaded : sameProj ? th.edge : th.edgeCross;
         ctx.lineWidth = fadeOut ? 0.75 : sameProj ? 1.05 : 0.85;
         ctx.stroke();
         ctx.setLineDash([]);
@@ -1176,36 +1331,40 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
         const reveal = ae ? Math.min(Math.max((elapsed - edgeDelay) / 340, 0), 1) : 1;
         if (reveal <= 0.01) continue;
 
-        const fromColor = KIND_META[fromNode.kind].color;
-        const toColor = KIND_META[toNode.kind].color;
+
+        const fromG = th.kinds[fromNode.kind];
+        const toG = th.kinds[toNode.kind];
+        const band = ctx.createLinearGradient(fromNode.x, fromNode.y, toNode.x, toNode.y);
+        band.addColorStop(0, fromG.a);
+        band.addColorStop(0.5, fromG.b);
+        band.addColorStop(1, toG.b);
+        const bandW = ae ? (hop === 1 ? 7.5 : hop === 2 ? 5 : 6.5) : 3;
 
         ctx.save();
-        // Soft tinted glow track
-        ctx.beginPath();
-        ctx.moveTo(fromNode.x, fromNode.y);
-        ctx.quadraticCurveTo(cpx, cpy, toNode.x, toNode.y);
-        ctx.strokeStyle = hexToRgba(fromColor, hop === 1 ? 0.14 : 0.08);
-        ctx.lineWidth = hop === 1 ? 7 : 4.5;
         ctx.lineCap = 'round';
-        ctx.globalAlpha = reveal;
-        ctx.stroke();
-
-        // Crisp colored gradient edge
-        const grad = ctx.createLinearGradient(fromNode.x, fromNode.y, toNode.x, toNode.y);
-        grad.addColorStop(0, fromColor);
-        grad.addColorStop(1, toColor);
+        // Neon glow only in dark theme
+        if (th.dark && ae) {
+          ctx.beginPath();
+          ctx.moveTo(fromNode.x, fromNode.y);
+          ctx.quadraticCurveTo(cpx, cpy, toNode.x, toNode.y);
+          ctx.strokeStyle = hexA(fromG.a, 0.22);
+          ctx.lineWidth = bandW * 2.6;
+          ctx.globalAlpha = reveal;
+          ctx.stroke();
+        }
+        // Flowing gradient band
         ctx.beginPath();
         ctx.moveTo(fromNode.x, fromNode.y);
         ctx.quadraticCurveTo(cpx, cpy, toNode.x, toNode.y);
-        if (e.kind === 'supersedes') ctx.setLineDash([5, 4]);
-        ctx.strokeStyle = grad;
-        ctx.lineWidth = hop === 1 ? 2.1 : 1.5;
-        ctx.globalAlpha = (hop === 1 ? 0.88 : 0.58) * reveal;
+        if (e.kind === 'supersedes') ctx.setLineDash([7, 5]);
+        ctx.strokeStyle = band;
+        ctx.lineWidth = bandW;
+        ctx.globalAlpha = (ae ? (hop === 2 ? 0.72 : 0.92) : 0.7) * reveal;
         ctx.stroke();
         ctx.setLineDash([]);
 
         // Animated flowing light pulse along the curve
-        if (ae && reveal > 0.35) {
+        if (ae && reveal > 0.35 && !reduceMotion) {
           const period = hop === 1 ? 1900 : 2400;
           const t = ((elapsed - edgeDelay) % period) / period;
           const inv = 1 - t;
@@ -1215,8 +1374,8 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
           const haloR = hop === 1 ? 10 : 7;
           const pGrad = ctx.createRadialGradient(px, py, 0.5, px, py, haloR);
           pGrad.addColorStop(0, '#FFFFFF');
-          pGrad.addColorStop(0.38, fromColor);
-          pGrad.addColorStop(1, hexToRgba(fromColor, 0));
+          pGrad.addColorStop(0.38, fromG.a);
+          pGrad.addColorStop(1, hexA(fromG.a, 0));
           ctx.globalAlpha = hop === 1 ? 0.92 : 0.62;
           ctx.fillStyle = pGrad;
           ctx.beginPath();
@@ -1227,6 +1386,21 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
           ctx.beginPath();
           ctx.arc(px, py, hop === 1 ? 2.4 : 1.8, 0, Math.PI * 2);
           ctx.fill();
+        }
+        // White beads riding the gradient band
+        if (ae && reveal > 0.5) {
+          const beads = hop === 1 ? 3 : 2;
+          for (let bi = 1; bi <= beads; bi++) {
+            const t = bi / (beads + 1);
+            const inv = 1 - t;
+            const bx = inv * inv * fromNode.x + 2 * inv * t * cpx + t * t * toNode.x;
+            const by = inv * inv * fromNode.y + 2 * inv * t * cpy + t * t * toNode.y;
+            ctx.globalAlpha = 0.9 * reveal;
+            ctx.fillStyle = th.dark ? 'rgba(255,255,255,0.92)' : 'rgba(255,255,255,0.95)';
+            ctx.beginPath();
+            ctx.arc(bx, by, hop === 1 ? 1.9 : 1.5, 0, Math.PI * 2);
+            ctx.fill();
+          }
         }
         ctx.restore();
 
@@ -1239,7 +1413,7 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
             cpx,
             cpy,
             text: e.label,
-            color: fromColor,
+            color: fromG.a,
             priority: isHoveredChainEdge || isHoverEdge ? 3 : hop === 1 ? 2 : 1,
             isHover: Boolean(isHoverEdge || isHoveredChainEdge),
           });
@@ -1278,11 +1452,11 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
 
         // Soft hover/selected halo
         if ((isHovered || isSelected) && !hasChain) {
-          const meta = KIND_META[n.kind];
-          const haloR = r * 2.3;
+          const haloColor = th.kinds[n.kind].a;
+          const haloR = r * 2.6;
           const hGrad = ctx.createRadialGradient(n.x, n.y, r * 0.6, n.x, n.y, haloR);
-          hGrad.addColorStop(0, hexToRgba(meta.color, 0.26));
-          hGrad.addColorStop(1, hexToRgba(meta.color, 0));
+          hGrad.addColorStop(0, hexA(haloColor, th.dark ? 0.42 : 0.26));
+          hGrad.addColorStop(1, hexA(haloColor, 0));
           ctx.fillStyle = hGrad;
           ctx.beginPath();
           ctx.arc(n.x, n.y, haloR, 0, Math.PI * 2);
@@ -1299,7 +1473,12 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
         ctx.restore();
       }
 
-      // 5b. Draw Highlighted Chain Nodes as Refined White Pill Cards
+      // 5b. Draw Highlighted Chain Nodes as V3 shaped nodes + numbered label pills
+      const chainOrder = new Map<string, number>();
+      if (qr && hasChain) {
+        const ordered = [...qr.nodes].sort((a, b) => a.hop - b.hop || (seedOrder.get(a.id) ?? 99) - (seedOrder.get(b.id) ?? 99));
+        ordered.forEach((qn, i) => chainOrder.set(qn.id, i + 1));
+      }
       if (hasChain) {
         // Draw hop 2 -> hop 1 -> hop 0 so primary matches sit cleanly on top
         const chainNodes = nodes
@@ -1308,7 +1487,6 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
 
         for (const n of chainNodes) {
           const hop = hopMap.get(n.id) ?? 2;
-          const meta = KIND_META[n.kind];
           const isSelected = selected === n.id;
           const isHovered = hoverId === n.id;
 
@@ -1342,7 +1520,7 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
             const prog = localT / 900;
             const pad = 6 + prog * 22;
             drawRoundedRect(ctx, x - pad, y - pad * 0.65, w + pad * 2, h + pad * 1.3, radius + pad * 0.65);
-            ctx.strokeStyle = hexToRgba(meta.color, (1 - prog) * 0.42);
+            ctx.strokeStyle = hexA(th.kinds[n.kind].a, (1 - prog) * 0.42);
             ctx.lineWidth = 2;
             ctx.stroke();
           }
@@ -1355,9 +1533,9 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
             ctx.save();
             ctx.scale(Math.max(stretchX, 1), 1);
             const g = ctx.createRadialGradient(0, 0, h * 0.25, 0, 0, baseR);
-            g.addColorStop(0, hexToRgba(meta.color, hop === 0 || isSelected ? 0.20 : 0.13));
-            g.addColorStop(0.45, hexToRgba(meta.color, hop === 0 || isSelected ? 0.08 : 0.04));
-            g.addColorStop(1, hexToRgba(meta.color, 0));
+            g.addColorStop(0, hexA(th.kinds[n.kind].a, hop === 0 || isSelected ? 0.20 : 0.13));
+            g.addColorStop(0.45, hexA(th.kinds[n.kind].a, hop === 0 || isSelected ? 0.08 : 0.04));
+            g.addColorStop(1, hexA(th.kinds[n.kind].a, 0));
             ctx.fillStyle = g;
             ctx.beginPath();
             ctx.arc(0, 0, baseR, 0, Math.PI * 2);
@@ -1365,61 +1543,83 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
             ctx.restore();
           }
 
-          // Lightweight layered drop shadow (zero shadowBlur cost)
-          drawRoundedRect(ctx, x, y + 3, w, h, radius);
-          ctx.fillStyle = 'rgba(15, 23, 42, 0.06)';
-          ctx.fill();
-          drawRoundedRect(ctx, x, y + 1.5, w, h, radius);
-          ctx.fillStyle = 'rgba(15, 23, 42, 0.05)';
-          ctx.fill();
+          // V3 chain label: pill with gradient border + numbered gradient badge
+          const kg = th.kinds[n.kind];
+          const order = chainOrder.get(n.id) ?? 0;
+          const borderGrad = ctx.createLinearGradient(x, y, x + w, y + h);
+          borderGrad.addColorStop(0, kg.a);
+          borderGrad.addColorStop(1, kg.b);
 
-          // White pill card body
+          if (!th.dark) {
+            drawRoundedRect(ctx, x, y + 2.5, w, h, radius);
+            ctx.fillStyle = 'rgba(20, 20, 40, 0.07)';
+            ctx.fill();
+          }
+
           drawRoundedRect(ctx, x, y, w, h, radius);
-          ctx.fillStyle = hop === 0 ? '#FFFFFF' : 'rgba(255, 255, 255, 0.96)';
+          ctx.fillStyle = th.chainLabelBg;
           ctx.fill();
 
-          // Crisp border
-          ctx.lineWidth = hop === 0 || isSelected ? 1.65 : isHovered ? 1.35 : 1.05;
-          ctx.strokeStyle =
-            hop === 0 || isSelected
-              ? hexToRgba(meta.color, 0.62)
-              : isHovered
-              ? hexToRgba(meta.color, 0.45)
-              : 'rgba(203, 213, 225, 0.9)';
+          const bw = hop === 0 || isSelected ? 1.8 : isHovered ? 1.5 : 1.2;
+          ctx.lineWidth = bw;
+          ctx.strokeStyle = borderGrad;
+          ctx.globalAlpha *= hop === 2 && !isHovered && !isSelected ? 0.8 : 1;
           ctx.stroke();
 
-          // Left colored dot
-          const dotR = hop === 0 ? 5 : 4;
-          const dotX = x + 15;
+          // Numbered gradient badge
+          const badgeR = h * 0.34;
+          const badgeX = x + h * 0.5;
           ctx.beginPath();
-          ctx.arc(dotX, 0, dotR, 0, Math.PI * 2);
-          ctx.fillStyle = meta.color;
+          ctx.arc(badgeX, 0, badgeR, 0, Math.PI * 2);
+          ctx.fillStyle = borderGrad;
           ctx.fill();
-
-          // Kind mini-badge on primary matches
-          let textStartX = dotX + dotR + 8;
-          if (hop === 0) {
-            const badgeText = meta.label;
-            ctx.font = `600 10px ${FONT_FAMILY}`;
-            const bw = ctx.measureText(badgeText).width + 10;
-            const bh = 18;
-            drawRoundedRect(ctx, textStartX, -bh / 2, bw, bh, bh / 2);
-            ctx.fillStyle = meta.softBg;
-            ctx.fill();
-            ctx.fillStyle = meta.text;
-            ctx.textAlign = 'center';
-            ctx.textBaseline = 'middle';
-            ctx.fillText(badgeText, textStartX + bw / 2, 0.5);
-            textStartX += bw + 7;
-          }
+          ctx.font = `700 ${Math.round(badgeR * 1.15)}px ${FONT_FAMILY}`;
+          ctx.fillStyle = '#FFFFFF';
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(String(order), badgeX, 0.5);
 
           // Title text
           const fontSize = hop === 0 ? 13 : hop === 1 ? 12 : 11.5;
-          ctx.font = `${hop === 0 ? 600 : 500} ${fontSize}px ${FONT_FAMILY}`;
-          ctx.fillStyle = hop === 0 ? '#0F172A' : hop === 1 ? '#1E293B' : '#334155';
+          ctx.font = `${hop === 0 ? 650 : 550} ${fontSize}px ${FONT_FAMILY}`;
+          ctx.fillStyle = th.chainText;
           ctx.textAlign = 'left';
           ctx.textBaseline = 'middle';
-          ctx.fillText(n.pillTitle, textStartX, 0.5);
+          ctx.fillText(n.pillTitle, badgeX + badgeR + 8, 0.5);
+
+          // Filled gradient shaped node with white centre dot and outer rings
+          {
+            const kg0 = th.kinds[n.kind];
+            const nr = hop === 0 ? 15 : hop === 1 ? 12.5 : 10.5;
+            const nx = -w / 2 - nr - 12;
+            ctx.save();
+            ctx.globalAlpha = ease;
+            const rings = hop === 0 ? 2 : 1;
+            for (let ri = rings; ri >= 1; ri--) {
+              traceShape(ctx, n.kind, nx, 0, nr + 5 + ri * 5.5);
+              ctx.strokeStyle = hexA(kg0.a, ri === 1 ? 0.32 : 0.16);
+              ctx.lineWidth = 1.2;
+              ctx.stroke();
+            }
+            if (th.dark) {
+              ctx.save();
+              ctx.shadowColor = hexA(kg0.b, 0.85);
+              ctx.shadowBlur = 18;
+              traceShape(ctx, n.kind, nx, 0, nr);
+              ctx.fillStyle = kg0.a;
+              ctx.fill();
+              ctx.restore();
+            }
+            traceShape(ctx, n.kind, nx, 0, nr);
+            ctx.fillStyle = kindGradient(ctx, th, n.kind, nx, 0, nr);
+            ctx.fill();
+            ctx.beginPath();
+            ctx.arc(nx, n.kind === 'pitfall' ? nr * 0.18 : 0, Math.max(2.6, nr * 0.26), 0, Math.PI * 2);
+            ctx.fillStyle = '#FFFFFF';
+            ctx.fill();
+            ctx.restore();
+          }
+
 
           ctx.restore();
         }
@@ -1506,17 +1706,21 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
 
           ctx.save();
           drawRoundedRect(ctx, chosen.x1, chosen.y1, pw, ph, ph / 2);
-          ctx.fillStyle = isForced
-            ? 'rgba(255, 255, 255, 0.96)'
-            : 'rgba(255, 255, 255, 0.82)';
+          ctx.fillStyle = isForced ? th.chainLabelBg : th.labelBg;
           ctx.fill();
-          ctx.strokeStyle = isForced
-            ? hexToRgba(KIND_META[n.kind].color, 0.4)
-            : 'rgba(226, 232, 240, 0.85)';
-          ctx.lineWidth = 0.9 / cam.zoom;
+          if (isForced) {
+            const lg = ctx.createLinearGradient(chosen.x1, chosen.y1, chosen.x2, chosen.y2);
+            lg.addColorStop(0, th.kinds[n.kind].a);
+            lg.addColorStop(1, th.kinds[n.kind].b);
+            ctx.strokeStyle = lg;
+            ctx.lineWidth = 1.3 / cam.zoom;
+          } else {
+            ctx.strokeStyle = th.panelBorder;
+            ctx.lineWidth = 0.9 / cam.zoom;
+          }
           ctx.stroke();
 
-          ctx.fillStyle = isForced ? '#0F172A' : '#334155';
+          ctx.fillStyle = isForced ? th.chainText : th.labelText;
           ctx.textAlign = 'center';
           ctx.textBaseline = 'middle';
           ctx.fillText(text, chosen.x1 + pw / 2, chosen.y1 + ph / 2 + 0.5);
@@ -1563,20 +1767,23 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
 
           ctx.save();
           drawRoundedRect(ctx, chosen.x1, chosen.y1, pw, ph, ph / 2);
-          ctx.fillStyle = item.isHover
-            ? 'rgba(255, 255, 255, 0.98)'
-            : 'rgba(255, 255, 255, 0.90)';
+          ctx.fillStyle = th.chainLabelBg;
           ctx.fill();
-          ctx.strokeStyle = item.isHover
-            ? hexToRgba(item.color, 0.45)
-            : 'rgba(226, 232, 240, 0.95)';
+          ctx.strokeStyle = th.panelBorder;
           ctx.lineWidth = 0.9;
           ctx.stroke();
+          // gradient underline accent
+          const rg = ctx.createLinearGradient(chosen.x1, 0, chosen.x2, 0);
+          rg.addColorStop(0, item.color);
+          rg.addColorStop(1, hexA(item.color, 0.35));
+          ctx.fillStyle = rg;
+          drawRoundedRect(ctx, chosen.x1 + pw * 0.22, chosen.y2 - 2.2, pw * 0.56, 1.8, 0.9);
+          ctx.fill();
 
-          ctx.fillStyle = item.isHover ? '#1E293B' : '#64748B';
+          ctx.fillStyle = item.isHover ? th.chainText : th.text2;
           ctx.textAlign = 'center';
           ctx.textBaseline = 'middle';
-          ctx.fillText(text, chosen.x1 + pw / 2, chosen.y1 + ph / 2 + 0.5);
+          ctx.fillText(text, chosen.x1 + pw / 2, chosen.y1 + ph / 2 - 0.5);
           ctx.restore();
         }
       }

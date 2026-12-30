@@ -41,6 +41,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/settings", get(get_settings))
         .route("/settings/llm", put(update_llm_settings))
         .route("/settings/llm/test", post(test_llm_settings))
+        .route("/settings/theme", get(get_theme).put(update_theme))
         .route("/import/scan", get(import_scan))
         .route("/import/start", post(import_start))
         .route("/import/status", get(import_status))
@@ -1445,4 +1446,66 @@ mod tests {
         let p = store.queue_progress(true).unwrap();
         assert_eq!((p.total, p.done, p.remaining), (2, 1, 1));
     }
+}
+
+// UI theme preference mirrored from the WebView so the native window can use a
+// matching background colour on the next launch (avoids a white flash in dark mode).
+// Stored as two lines in <data_dir>/ui-theme: preference and resolved mode.
+#[derive(Deserialize)]
+struct ThemeRequest {
+    theme: String,
+    #[serde(default)]
+    resolved: Option<String>,
+}
+
+fn read_theme_file(data_dir: &StdPath) -> (String, String) {
+    let raw = std::fs::read_to_string(data_dir.join("ui-theme")).unwrap_or_default();
+    let mut lines = raw.lines().map(|l| l.trim().to_string());
+    let pref = lines.next().unwrap_or_default();
+    let resolved = lines.next().unwrap_or_default();
+    let pref = if matches!(pref.as_str(), "light" | "dark" | "system") { pref } else { "light".to_string() };
+    let resolved = if matches!(resolved.as_str(), "light" | "dark") { resolved } else { pref.clone() };
+    let resolved = if resolved == "system" { "light".to_string() } else { resolved };
+    (pref, resolved)
+}
+
+async fn get_theme(State(state): State<AppState>) -> impl IntoResponse {
+    let (theme, resolved) = read_theme_file(&state.data_dir);
+    Json(serde_json::json!({ "theme": theme, "resolved": resolved }))
+}
+
+async fn update_theme(
+    State(state): State<AppState>,
+    Json(req): Json<ThemeRequest>,
+) -> impl IntoResponse {
+    if !matches!(req.theme.as_str(), "light" | "dark" | "system") {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "theme 必须是 light / dark / system" })),
+        )
+            .into_response();
+    }
+    let resolved = match req.resolved.as_deref() {
+        Some("dark") => "dark",
+        Some("light") => "light",
+        _ => {
+            if req.theme == "dark" {
+                "dark"
+            } else {
+                "light"
+            }
+        }
+    };
+    let _ = std::fs::create_dir_all(&state.data_dir);
+    if let Err(e) = std::fs::write(
+        state.data_dir.join("ui-theme"),
+        format!("{}\n{}\n", req.theme, resolved),
+    ) {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("保存主题失败: {e}") })),
+        )
+            .into_response();
+    }
+    Json(serde_json::json!({ "theme": req.theme, "resolved": resolved })).into_response()
 }

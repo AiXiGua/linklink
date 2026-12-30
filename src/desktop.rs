@@ -200,7 +200,15 @@ pub fn run_desktop_app(port_override: Option<u16>) {
     let _ = std::fs::create_dir_all(&webview_data_dir);
     let mut web_context = WebContext::new(Some(webview_data_dir));
 
+    // Match the WebView background to the saved theme so dark mode does not flash white.
+    let saved_theme = std::fs::read_to_string(data_dir.join("ui-theme")).unwrap_or_default();
+    let dark_startup = saved_theme.lines().nth(1).map(|l| l.trim() == "dark").unwrap_or(false)
+        || (saved_theme.lines().next().map(|l| l.trim() == "dark").unwrap_or(false)
+            && saved_theme.lines().nth(1).is_none());
+    let bg = if dark_startup { (8, 8, 12, 255) } else { (246, 245, 242, 255) };
+
     let webview = WebViewBuilder::with_web_context(&mut web_context)
+        .with_background_color(bg)
         .with_url(&base_url)
         .with_devtools(cfg!(debug_assertions))
         .build(&window);

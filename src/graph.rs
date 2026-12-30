@@ -43,6 +43,9 @@ pub enum EdgeKind {
 pub struct GraphEdge {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub semantic: Option<Match>,
+    /// Snapshot revisions for source and target, in evidence order.
+    pub source_updated_at: i64,
+    pub target_updated_at: i64,
     pub id: String,
     pub source: String,
     pub target: String,
@@ -358,6 +361,8 @@ pub fn build_graph(
         let dst = filtered[j].id.clone();
         let edge_id = format!("e_{}_{}", i, j);
         edges.push(GraphEdge {
+            source_updated_at: filtered[i].updated_at,
+            target_updated_at: filtered[j].updated_at,
             semantic: None,
             id: edge_id,
             source: src,
@@ -393,6 +398,8 @@ pub fn build_graph(
                     kind: EdgeKind::Semantic,
                     weight,
                     label,
+                    source_updated_at: filtered[i].updated_at,
+                    target_updated_at: filtered[j].updated_at,
                     semantic: Some(hit),
                 });
             }
@@ -445,7 +452,9 @@ fn cosine_with_top_term(
             let prod = wa * wb;
             dot += prod;
             let term_rank = if is_generic_term(term) { prod * 0.35 } else { prod };
-            if term_rank > best_contrib {
+            if term_rank > best_contrib
+                || (term_rank == best_contrib && Some(term.as_str()) < best_term)
+            {
                 best_contrib = term_rank;
                 best_term = Some(term.as_str());
             }

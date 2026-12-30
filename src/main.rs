@@ -17,6 +17,8 @@ mod model;
 mod redact;
 mod search;
 mod semantic;
+#[cfg(test)]
+mod semantic_tests;
 mod store;
 mod updater;
 

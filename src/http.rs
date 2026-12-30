@@ -1245,6 +1245,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn semantic_search_respects_scope_and_never_contacts_llm() {
+        let dir = tempfile::tempdir().unwrap();
+        let (url, captured, handle) = mock_llm().await;
+        let state = test_state(dir.path(), &url);
+        let mut ids = Vec::new();
+        for (project, title) in [("alpha", "端口被占用"), ("beta", "EADDRINUSE"),
+                                 ("alpha", "address already in use")] {
+            let body = serde_json::json!({
+                "kind":"pitfall", "title": title, "content": title, "project":project
+            });
+            let (status, raw) = call(&state, "POST", "/api/memories", Some(body)).await;
+            assert_eq!(status, StatusCode::CREATED);
+            let m: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            ids.push(m["id"].as_str().unwrap().to_owned());
+        }
+        for model in ["missing-model", ""] {
+            state.config.write().unwrap().llm.model = model.into();
+            let (_, body) = call(&state, "GET",
+                "/api/memories?q=EADDRINUSE&project=alpha", None).await;
+            let result: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(result["items"].as_array().unwrap().len(), 2);
+            assert_eq!(result["items"][0]["semantic"]["status"], "inferred");
+            assert!(!body.contains(&ids[1]));
+        }
+        let (_, detail) = call(&state, "GET", &format!("/api/memories/{}", ids[0]), None).await;
+        let result: serde_json::Value = serde_json::from_str(&detail).unwrap();
+        assert_eq!(result["semantic_related"][0]["target"], ids[2]);
+        assert!(!detail.contains(&ids[1]));
+        let (_, graph) = call(&state, "GET",
+            "/api/graph/query?semantic_only=true&project=alpha&q=EADDRINUSE", None).await;
+        assert!(graph.contains(&ids[0]) && graph.contains(&ids[2]));
+        assert!(!graph.contains(&ids[1]));
+        assert!(captured.lock().unwrap().is_empty());
+        handle.abort();
+    }
+
+    #[tokio::test]
     async fn connection_test_uses_unsaved_form_without_persisting() {
         let (saved_url, saved_calls, h1) = mock_llm().await;
         let (other_url, other_calls, h2) = mock_llm().await;

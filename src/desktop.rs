@@ -51,68 +51,17 @@ fn acquire_window_singleton() -> Option<isize> {
 }
 
 fn create_tray_icon_rgba() -> Icon {
-    if let Some((rgba, w, h)) = crate::app_icon::icon_rgba(32) {
-        if let Ok(icon) = Icon::from_rgba(rgba, w, h) {
-            return icon;
-        }
-    }
-    fallback_tray_icon_rgba()
-}
-
-fn fallback_tray_icon_rgba() -> Icon {
-    let size = 32usize;
-    let mut rgba = vec![0u8; size * size * 4];
-    for y in 0..size {
-        for x in 0..size {
-            let idx = (y * size + x) * 4;
-            let fx = x as f32 + 0.5;
-            let fy = y as f32 + 0.5;
-
-            let dx = (fx - 16.0).abs() - 10.0;
-            let dy = (fy - 16.0).abs() - 10.0;
-            let outside = (dx.max(0.0).hypot(dy.max(0.0))) - 5.0;
-            if outside <= 0.0 {
-                let t = (fx + fy) / 64.0;
-                rgba[idx] = (238.0 * (1.0 - t) + 224.0 * t) as u8;
-                rgba[idx + 1] = (242.0 * (1.0 - t) + 242.0 * t) as u8;
-                rgba[idx + 2] = 255;
-                rgba[idx + 3] = 255;
-            }
-
-            let lx = 22.0 - 10.0;
-            let ly = 11.0 - 21.0;
-            let proj =
-                (((fx - 10.0) * lx + (fy - 21.0) * ly) / (lx * lx + ly * ly)).clamp(0.0, 1.0);
-            let px = 10.0 + proj * lx;
-            let py = 21.0 + proj * ly;
-            if (fx - px).hypot(fy - py) <= 1.7 {
-                rgba[idx] = 99;
-                rgba[idx + 1] = 102;
-                rgba[idx + 2] = 241;
-                rgba[idx + 3] = 255;
-            }
-
-            if (fx - 10.0).hypot(fy - 21.0) <= 4.4 {
-                rgba[idx] = 79;
-                rgba[idx + 1] = 70;
-                rgba[idx + 2] = 229;
-                rgba[idx + 3] = 255;
-            }
-            if (fx - 22.0).hypot(fy - 11.0) <= 4.4 {
-                rgba[idx] = 13;
-                rgba[idx + 1] = 148;
-                rgba[idx + 2] = 136;
-                rgba[idx + 3] = 255;
-            }
-            if (fx - 22.0).hypot(fy - 22.0) <= 3.0 {
-                rgba[idx] = 217;
-                rgba[idx + 1] = 119;
-                rgba[idx + 2] = 6;
-                rgba[idx + 3] = 255;
-            }
-        }
-    }
-    Icon::from_rgba(rgba, size as u32, size as u32).expect("valid tray icon")
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSMICON};
+    let system_size = unsafe { GetSystemMetrics(SM_CXSMICON) };
+    let size = match system_size {
+        ..=16 => 16,
+        17..=20 => 20,
+        21..=24 => 24,
+        _ => 32,
+    };
+    let (rgba, w, h) = crate::app_icon::tray_icon_rgba(size)
+        .expect("embedded tray icon must be valid");
+    Icon::from_rgba(rgba, w, h).expect("valid tray icon")
 }
 
 fn is_server_alive(base_url: &str) -> bool {
@@ -235,6 +184,12 @@ pub fn run_desktop_app(port_override: Option<u16>) {
     if let Some((rgba, w, h)) = crate::app_icon::icon_rgba(128) {
         if let Ok(icon) = tao::window::Icon::from_rgba(rgba, w, h) {
             window_builder = window_builder.with_window_icon(Some(icon));
+        }
+    }
+    if let Some((rgba, w, h)) = crate::app_icon::icon_rgba(128) {
+        if let Ok(icon) = tao::window::Icon::from_rgba(rgba, w, h) {
+            use tao::platform::windows::WindowBuilderExtWindows;
+            window_builder = window_builder.with_taskbar_icon(Some(icon));
         }
     }
     let window = window_builder

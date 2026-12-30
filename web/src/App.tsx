@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   Database,
   LayoutGrid,
-  Maximize2,
+  LocateFixed,
   Network,
   Search,
   Settings,
@@ -273,9 +273,7 @@ export default function App() {
       <header className="fixed top-4 left-4 right-4 z-30 pointer-events-none flex items-center justify-between gap-3">
         {/* Brand */}
         <div className="pointer-events-auto glass-panel rounded-2xl px-3.5 py-2 flex items-center gap-2.5 shrink-0">
-          <div className="w-7 h-7 rounded-xl bg-gradient-to-br from-indigo-600 to-teal-500 flex items-center justify-center text-white shadow-xs">
-            <Sparkles className="w-4 h-4" />
-          </div>
+          <img src="/favicon.svg" alt="" className="w-7 h-7 shrink-0" draggable={false} />
           <div className="leading-tight">
             <div className="text-[14px] font-bold tracking-tight text-slate-900 flex items-center gap-1.5">
               连连看
@@ -484,9 +482,10 @@ export default function App() {
           <button
             onClick={() => triggerCamera('fit')}
             className="p-2 rounded-xl text-slate-600 hover:text-slate-900 hover:bg-slate-100 cursor-pointer"
-            title="重置全景视角"
+            title="重置视图"
+            aria-label="重置视图"
           >
-            <Maximize2 className="w-4 h-4" />
+            <LocateFixed className="w-4 h-4" aria-hidden="true" />
           </button>
         </div>
       )}

@@ -2,24 +2,37 @@
 
 #[cfg_attr(not(windows), allow(dead_code))]
 const ICO: &[u8] = include_bytes!("../assets/linklink.ico");
+#[cfg_attr(not(windows), allow(dead_code))]
+const TRAY_ICO: &[u8] = include_bytes!("../assets/linklink-tray.ico");
 
 /// Decode the icon entry whose size is closest to (and preferably >=) the wanted size.
 /// Returns (rgba, width, height). Supports 32-bit BMP entries.
 #[cfg_attr(not(windows), allow(dead_code))]
 pub fn icon_rgba(want: u32) -> Option<(Vec<u8>, u32, u32)> {
-    if ICO.len() < 6 {
+    decode_icon(ICO, want)
+}
+
+/// The tray always uses the simplified three-dot constellation.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub fn tray_icon_rgba(want: u32) -> Option<(Vec<u8>, u32, u32)> {
+    decode_icon(TRAY_ICO, want)
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn decode_icon(ico: &[u8], want: u32) -> Option<(Vec<u8>, u32, u32)> {
+    if ico.len() < 6 {
         return None;
     }
-    let count = u16::from_le_bytes([ICO[4], ICO[5]]) as usize;
+    let count = u16::from_le_bytes([ico[4], ico[5]]) as usize;
     let mut best: Option<(u32, usize, usize)> = None; // (size, offset, len)
     for i in 0..count {
         let e = 6 + i * 16;
-        if e + 16 > ICO.len() {
+        if e + 16 > ico.len() {
             break;
         }
-        let size = if ICO[e] == 0 { 256 } else { ICO[e] as u32 };
-        let len = u32::from_le_bytes([ICO[e + 8], ICO[e + 9], ICO[e + 10], ICO[e + 11]]) as usize;
-        let off = u32::from_le_bytes([ICO[e + 12], ICO[e + 13], ICO[e + 14], ICO[e + 15]]) as usize;
+        let size = if ico[e] == 0 { 256 } else { ico[e] as u32 };
+        let len = u32::from_le_bytes([ico[e + 8], ico[e + 9], ico[e + 10], ico[e + 11]]) as usize;
+        let off = u32::from_le_bytes([ico[e + 12], ico[e + 13], ico[e + 14], ico[e + 15]]) as usize;
         let score = |s: u32| if s >= want { s - want } else { (want - s) * 4 };
         let better = match best {
             None => true,
@@ -30,7 +43,7 @@ pub fn icon_rgba(want: u32) -> Option<(Vec<u8>, u32, u32)> {
         }
     }
     let (size, off, len) = best?;
-    let data = ICO.get(off..off + len)?;
+    let data = ico.get(off..off + len)?;
     if data.starts_with(&[0x89, b'P', b'N', b'G']) || data.len() < 40 {
         return None;
     }
@@ -63,12 +76,21 @@ mod tests {
 
     #[test]
     fn embedded_icon_decodes_at_common_sizes() {
-        for want in [16u32, 24, 32, 48, 64] {
+        for want in [16u32, 20, 24, 32, 40, 48, 64, 128] {
             let (rgba, w, h) = icon_rgba(want).expect("icon entry");
             assert_eq!((w, h), (want, want));
             assert_eq!(rgba.len(), (w * h * 4) as usize);
             let c = ((h / 2 * w + w / 2) * 4) as usize;
             assert_eq!(rgba[c + 3], 255);
         }
+    }
+    #[test]
+    fn tray_uses_simplified_icon_at_every_size() {
+        for want in [16u32, 20, 24] {
+            assert_eq!(tray_icon_rgba(want), icon_rgba(want));
+        }
+        let tray = tray_icon_rgba(32).expect("simplified tray icon");
+        assert_eq!((tray.1, tray.2), (32, 32));
+        assert_ne!(Some(tray), icon_rgba(32));
     }
 }

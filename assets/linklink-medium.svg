@@ -1,0 +1,33 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256">
+  <defs>
+    <linearGradient id="tile" gradientUnits="userSpaceOnUse" x1="4" y1="4" x2="252" y2="252">
+      <stop offset="0" stop-color="#343CC0"/>
+      <stop offset="0.45" stop-color="#493BBF"/>
+      <stop offset="1" stop-color="#753BCB"/>
+    </linearGradient>
+    <clipPath id="clip">
+      <rect x="4" y="4" width="248" height="248" rx="50"/>
+    </clipPath>
+    <radialGradient id="halo">
+      <stop offset="0.25" stop-color="#BBA0FF" stop-opacity="0.72"/>
+      <stop offset="0.60" stop-color="#987AF0" stop-opacity="0.28"/>
+      <stop offset="1" stop-color="#987AF0" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="link" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#F1EAFF"/>
+      <stop offset="1" stop-color="#D5C7FF"/>
+    </linearGradient>
+  </defs>
+  <rect x="4" y="4" width="248" height="248" rx="50" fill="url(#tile)"/>
+  <g clip-path="url(#clip)">
+    <circle cx="118" cy="106" r="46" fill="url(#halo)"/>
+    <path d="M118 82 Q119 104 119.5 104 Q120 105 141 106 Q120 107 119.5 108 Q119 108 118 130 Q117 108 116.5 108 Q116 107 95 106 Q116 105 116.5 104 Q117 104 118 82Z" fill="#E9DCFF" opacity="0.8"/>
+    <path d="M48 149 L118 106 L166 158 L208 112" fill="none" stroke="url(#link)" stroke-width="5.6" stroke-linecap="round" stroke-linejoin="round"/>
+  </g>
+  <g fill="#F5F0FF" stroke="#FFFFFF" stroke-width="1.5">
+    <circle cx="48" cy="149" r="10.5"/>
+    <circle cx="166" cy="158" r="10.5"/>
+    <circle cx="208" cy="112" r="10.5"/>
+  </g>
+  <circle cx="118" cy="106" r="15.5" fill="#FFFFFF"/>
+</svg>

@@ -2,7 +2,9 @@
 
 use crate::config::Config;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use std::time::Duration;
 use tao::event::{Event, StartCause, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
@@ -16,6 +18,8 @@ use windows_sys::Win32::System::Threading::{
 };
 use wry::{WebContext, WebViewBuilder};
 
+use crate::lifecycle::{self, InstanceDecision, LaunchFlags};
+
 const MUTEX_NAME: &str = "Local\\LinkLinkDesktopWindowMutex\0";
 static SINGLETON_HANDLE: AtomicIsize = AtomicIsize::new(0);
 const FOCUS_EVENT_NAME: &str = "Local\\LinkLinkFocusWindowEvent\0";
@@ -25,34 +29,46 @@ enum UserEvent {
     FocusWindow,
     TrayOpen,
     TrayQuit,
+    /// The backend answered again; load the app.
+    BackendUp,
+    /// The backend is unreachable; show the built-in offline page.
+    BackendDown,
 }
 
 fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()
 }
 
-fn acquire_window_singleton() -> Option<isize> {
+/// Try to become the single desktop instance.
+/// Returns Ok(handle) when acquired, Err(()) when another process holds the mutex.
+fn try_acquire_window_singleton() -> Result<isize, ()> {
     unsafe {
         let name = to_wide(MUTEX_NAME);
         let handle = CreateMutexW(std::ptr::null(), 1, name.as_ptr());
         if handle.is_null() {
-            return Some(0);
+            return Ok(0);
         }
         if GetLastError() == ERROR_ALREADY_EXISTS {
-            let ev_name = to_wide(FOCUS_EVENT_NAME);
-            let ev = OpenEventW(EVENT_MODIFY_STATE, 0, ev_name.as_ptr());
-            if !ev.is_null() {
-                SetEvent(ev);
-                CloseHandle(ev);
-            }
             CloseHandle(handle);
-            return None;
+            return Err(());
         }
         SINGLETON_HANDLE.store(handle as isize, Ordering::SeqCst);
-        Some(handle as isize)
+        Ok(handle as isize)
     }
 }
 
+fn signal_focus_existing() {
+    unsafe {
+        let ev_name = to_wide(FOCUS_EVENT_NAME);
+        let ev = OpenEventW(EVENT_MODIFY_STATE, 0, ev_name.as_ptr());
+        if !ev.is_null() {
+            SetEvent(ev);
+            CloseHandle(ev);
+        }
+    }
+}
+
+#[allow(dead_code)]
 pub fn release_window_singleton() {
     let h = SINGLETON_HANDLE.swap(0, Ordering::SeqCst);
     if h != 0 {
@@ -101,17 +117,180 @@ fn is_server_alive(base_url: &str) -> bool {
     .is_some()
 }
 
+
+fn show_native_error(msg: &str) {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        MessageBoxW, MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MB_TOPMOST,
+    };
+    let text = to_wide(&format!("{msg}\0"));
+    let caption = to_wide("连连看 · linklink\0");
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            text.as_ptr(),
+            caption.as_ptr(),
+            MB_OK | MB_ICONERROR | MB_SETFOREGROUND | MB_TOPMOST,
+        );
+    }
+}
+
+/// Built-in page shown instead of the raw WebView2 error page when the local
+/// backend cannot be reached. The watchdog reloads the app automatically once
+/// the backend answers again; the button asks the watchdog to retry now.
+fn offline_page_html(base_url: &str, _ok: bool) -> String {
+    let log = lifecycle::log_path_display();
+    format!(
+        r##"<!doctype html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>连连看 · linklink</title>
+<style>
+  :root {{ color-scheme: light dark; }}
+  body {{ margin:0; min-height:100vh; display:flex; align-items:center; justify-content:center;
+         font-family:"Segoe UI","Microsoft YaHei",system-ui,sans-serif; background:#f6f5f2; color:#1f2330; }}
+  @media (prefers-color-scheme: dark) {{ body {{ background:#08080c; color:#e6e8f0; }} .card {{ background:#12131a !important; border-color:#262838 !important; }} }}
+  .card {{ width:min(460px,88vw); padding:32px 34px; border-radius:20px; background:#fff; border:1px solid #e6e4de;
+          box-shadow:0 18px 50px rgba(20,20,40,.10); text-align:center; }}
+  .spin {{ width:34px; height:34px; margin:0 auto 18px; border-radius:50%; border:3px solid rgba(99,102,241,.2);
+          border-top-color:#6366f1; animation:r 0.9s linear infinite; }}
+  @keyframes r {{ to {{ transform:rotate(360deg); }} }}
+  h1 {{ font-size:19px; margin:0 0 10px; }}
+  p {{ font-size:13.5px; line-height:1.7; margin:6px 0; opacity:.8; }}
+  code {{ font-family:Consolas,monospace; font-size:12.5px; }}
+  button {{ margin-top:18px; padding:9px 26px; border:0; border-radius:12px; background:#6366f1; color:#fff;
+           font-size:14px; cursor:pointer; }}
+  button:hover {{ background:#4f46e5; }}
+</style></head><body><div class="card">
+  <div class="spin"></div>
+  <h1>正在重新连接本地服务…</h1>
+  <p>连连看的本地服务（<code>{base_url}</code>）暂时无法访问，正在自动重试。</p>
+  <p>如果刚刚进行了更新，新版本启动可能需要几秒钟。</p>
+  <button onclick="try{{window.ipc.postMessage('retry')}}catch(e){{}}">重试</button>
+  <p style="margin-top:18px;font-size:12px;opacity:.6">若长时间未恢复，请查看日志：<code>{log}</code></p>
+</div></body></html>"##
+    )
+}
+
 fn open_in_browser(url: &str) {
     let _ = std::process::Command::new("cmd")
         .args(["/C", "start", "", url])
         .spawn();
 }
 
-pub fn run_desktop_app(port_override: Option<u16>) {
-    let Some(_singleton_guard) = acquire_window_singleton() else {
-        return;
-    };
+/// Owns the embedded HTTP server thread and knows whether the backend we are
+/// showing belongs to another process (e.g. linklink serve started by the MCP plugin).
+struct ServerSupervisor {
+    port_override: Option<u16>,
+    base_url: String,
+    thread_running: AtomicBool,
+    external: AtomicBool,
+    last_error: Mutex<Option<String>>,
+}
 
+impl ServerSupervisor {
+    fn new(port_override: Option<u16>, base_url: String) -> Self {
+        Self {
+            port_override,
+            base_url,
+            thread_running: AtomicBool::new(false),
+            external: AtomicBool::new(false),
+            last_error: Mutex::new(None),
+        }
+    }
+
+    fn alive(&self) -> bool {
+        is_server_alive(&self.base_url)
+    }
+
+    fn spawn_server(self: &Arc<Self>) {
+        if self.thread_running.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        lifecycle::log_event("启动内置 HTTP 服务线程");
+        let me = Arc::clone(self);
+        std::thread::spawn(move || {
+            let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+            let port_override = me.port_override;
+            let res = rt.block_on(async move { crate::run_serve_fallible(port_override, false, false).await });
+            if let Err(e) = res {
+                lifecycle::log_event(&format!("内置 HTTP 服务结束: {e}"));
+                *me.last_error.lock().unwrap() = Some(e);
+            }
+            me.thread_running.store(false, Ordering::SeqCst);
+        });
+    }
+
+    /// Make sure a backend answers on base_url. Returns false if none could be started.
+    fn ensure_ready(self: &Arc<Self>, after_update: bool) -> bool {
+        if self.alive() {
+            if after_update {
+                // We already waited for the old process; a responding server is a
+                // separate background daemon. Use it.
+                self.external.store(true, Ordering::SeqCst);
+                return true;
+            }
+            // Normal launch (also the path taken when an OLD updater relaunched us
+            // while it was still shutting down): the responding server may belong to
+            // the previous version that is about to exit. Watch it for a moment.
+            let watch = Instant::now();
+            while watch.elapsed() < Duration::from_millis(2500) {
+                std::thread::sleep(Duration::from_millis(150));
+                if !self.alive() {
+                    lifecycle::log_event("启动时检测到的后端已停止（旧版本正在退出），改为启动内置服务");
+                    break;
+                }
+            }
+            if self.alive() {
+                self.external.store(true, Ordering::SeqCst);
+                lifecycle::log_event("复用已在运行的后台服务");
+                return true;
+            }
+        } else {
+            lifecycle::log_event("启动时后端未运行，启动内置服务");
+        }
+        self.external.store(false, Ordering::SeqCst);
+        self.start_and_wait(Duration::from_secs(15))
+    }
+
+    fn start_and_wait(self: &Arc<Self>, timeout: Duration) -> bool {
+        let start = Instant::now();
+        self.spawn_server();
+        let mut last_spawn = Instant::now();
+        while start.elapsed() < timeout {
+            if self.alive() {
+                return true;
+            }
+            // If our server thread died (port busy / db locked by the exiting old
+            // process), retry with backoff.
+            if !self.thread_running.load(Ordering::SeqCst)
+                && last_spawn.elapsed() > Duration::from_millis(500)
+            {
+                self.spawn_server();
+                last_spawn = Instant::now();
+            }
+            std::thread::sleep(Duration::from_millis(120));
+        }
+        self.alive()
+    }
+
+    /// Called by the watchdog when the backend stopped answering.
+    fn recover(self: &Arc<Self>) -> bool {
+        if self.alive() {
+            return true;
+        }
+        if self.external.load(Ordering::SeqCst) {
+            // Give an external daemon a moment; if it is gone, become the server.
+            std::thread::sleep(Duration::from_millis(800));
+            if self.alive() {
+                return true;
+            }
+            lifecycle::log_event("外部后台服务已停止，切换为内置服务");
+            self.external.store(false, Ordering::SeqCst);
+        }
+        self.start_and_wait(Duration::from_secs(5))
+    }
+}
+
+pub fn run_desktop_app(port_override: Option<u16>, launch: LaunchFlags) {
     let data_dir = Config::data_dir();
     let _ = Config::ensure_default_config_file(&data_dir);
     let mut config = Config::load(&data_dir);
@@ -120,22 +299,58 @@ pub fn run_desktop_app(port_override: Option<u16>) {
     }
     let base_url = config.base_url();
 
-    if !is_server_alive(&base_url) {
-        let p_override = port_override;
-        std::thread::spawn(move || {
-            let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
-            rt.block_on(async move {
-                crate::run_serve_internal(p_override, false).await;
-            });
-        });
-
-        for _ in 0..40 {
-            if is_server_alive(&base_url) {
-                break;
+    // ---- Single instance, with retry/take-over for stale or dying owners. ----
+    let started = Instant::now();
+    let deadline = Duration::from_secs(if launch.after_update { 15 } else { 10 });
+    let unresponsive_grace = Duration::from_secs(6);
+    let mut signalled = false;
+    let mut took_over = false;
+    let _singleton_guard = loop {
+        let acquired = try_acquire_window_singleton();
+        let owner_responded = if acquired.is_err() {
+            is_server_alive(&base_url)
+        } else {
+            false
+        };
+        match lifecycle::decide_instance(
+            acquired.is_ok(),
+            owner_responded,
+            started.elapsed(),
+            deadline,
+            unresponsive_grace,
+            launch.after_update,
+        ) {
+            InstanceDecision::Acquired => break acquired.unwrap_or(0),
+            InstanceDecision::OtherInstanceAlive => {
+                signal_focus_existing();
+                lifecycle::log_event("已有实例在运行，已请求其显示窗口，本进程退出");
+                return;
             }
-            std::thread::sleep(Duration::from_millis(100));
+            InstanceDecision::KeepWaiting => {
+                if !signalled && !launch.after_update {
+                    signal_focus_existing();
+                    signalled = true;
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            InstanceDecision::TakeOver => {
+                took_over = true;
+                lifecycle::log_event(
+                    "单实例锁被无响应的进程占用超过等待时间，继续启动（接管）",
+                );
+                break 0;
+            }
         }
-    }
+    };
+    lifecycle::log_event(&format!(
+        "桌面启动：after_update={} wait_pid={:?} takeover={} url={}",
+        launch.after_update, launch.wait_pid, took_over, base_url
+    ));
+
+    // ---- Backend. ----
+    let server = Arc::new(ServerSupervisor::new(port_override, base_url.clone()));
+    let backend_ok = server.ensure_ready(launch.after_update);
+    lifecycle::log_event(&format!("后端就绪={backend_ok}"));
 
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy_focus = event_loop.create_proxy();
@@ -219,21 +434,86 @@ pub fn run_desktop_app(port_override: Option<u16>) {
             && saved_theme.lines().nth(1).is_none());
     let bg = if dark_startup { (8, 8, 12, 255) } else { (246, 245, 242, 255) };
 
-    let webview = WebViewBuilder::with_web_context(&mut web_context)
+    let offline_html = offline_page_html(&base_url, backend_ok);
+    let ipc_proxy = event_loop.create_proxy();
+    let mut builder = WebViewBuilder::with_web_context(&mut web_context)
         .with_background_color(bg)
-        .with_url(&base_url)
         .with_devtools(cfg!(debug_assertions))
-        .build(&window);
+        .with_ipc_handler(move |req: wry::http::Request<String>| {
+            if req.body().trim() == "retry" {
+                let _ = ipc_proxy.send_event(UserEvent::BackendDown);
+            }
+        });
+    builder = if backend_ok {
+        builder.with_url(&base_url)
+    } else {
+        builder.with_html(offline_html.clone())
+    };
+    let webview = builder.build(&window);
 
     let _webview_guard = match webview {
         Ok(wv) => Some(wv),
         Err(err) => {
             tracing::warn!("WebView2 初始化失败（{}），降级使用系统浏览器打开", err);
+            lifecycle::log_event(&format!("WebView2 初始化失败: {err}"));
             window.set_visible(false);
             open_in_browser(&base_url);
             None
         }
     };
+
+    if !backend_ok {
+        let detail = server
+            .last_error
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| "本地服务在等待时间内没有响应".to_string());
+        lifecycle::log_event(&format!("后端启动失败，显示错误提示: {detail}"));
+        show_native_error(&format!(
+            "连连看的本地服务没能启动。\n\n原因：{detail}\n\n窗口中可以点击“重试”。如果端口被其他程序占用，请关闭该程序后重试。\n日志文件：{}",
+            lifecycle::log_path_display()
+        ));
+    }
+
+    // Backend watchdog: if the local server disappears, show the built-in offline
+    // page (never the raw WebView2 error page) and try to bring the server back.
+    if _webview_guard.is_some() {
+        let proxy = event_loop.create_proxy();
+        let sup = Arc::clone(&server);
+        let initially_ok = backend_ok;
+        std::thread::spawn(move || {
+            let mut up = initially_ok;
+            let mut misses = 0u32;
+            loop {
+                std::thread::sleep(Duration::from_millis(if up { 1000 } else { 1500 }));
+                if sup.alive() {
+                    misses = 0;
+                    if !up {
+                        up = true;
+                        lifecycle::log_event("后端恢复，重新加载界面");
+                        let _ = proxy.send_event(UserEvent::BackendUp);
+                    }
+                    continue;
+                }
+                misses += 1;
+                if up && misses < 2 {
+                    continue;
+                }
+                if up {
+                    up = false;
+                    lifecycle::log_event("后端无法访问，显示内置离线页面并尝试恢复");
+                    let _ = proxy.send_event(UserEvent::BackendDown);
+                }
+                if sup.recover() {
+                    misses = 0;
+                    up = true;
+                    lifecycle::log_event("后端恢复，重新加载界面");
+                    let _ = proxy.send_event(UserEvent::BackendUp);
+                }
+            }
+        });
+    }
 
     let url_for_fallback = base_url.clone();
     let has_webview = _webview_guard.is_some();
@@ -258,7 +538,22 @@ pub fn run_desktop_app(port_override: Option<u16>) {
                 }
             }
             Event::UserEvent(UserEvent::TrayQuit) => {
+                lifecycle::log_event("用户从托盘退出");
                 *control_flow = ControlFlow::Exit;
+            }
+            Event::UserEvent(UserEvent::BackendDown) => {
+                if let Some(wv) = _webview_guard.as_ref() {
+                    if server.alive() {
+                        let _ = wv.load_url(&url_for_fallback);
+                    } else {
+                        let _ = wv.load_html(&offline_page_html(&url_for_fallback, false));
+                    }
+                }
+            }
+            Event::UserEvent(UserEvent::BackendUp) => {
+                if let Some(wv) = _webview_guard.as_ref() {
+                    let _ = wv.load_url(&url_for_fallback);
+                }
             }
             _ => {}
         }

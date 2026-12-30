@@ -451,7 +451,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </div>
           <div className="settings-sidebar-footer">
             <span>连连看</span>
-            <span className="font-mono">v{updateState?.current_version || health?.version || '0.4.1'}</span>
+            <span className="font-mono">v{updateState?.current_version || health?.version || '0.4.2'}</span>
             <p>所有配置仅保存在本机</p>
           </div>
         </aside>
@@ -688,7 +688,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <ArrowUpCircle className="w-4 h-4 text-indigo-600 shrink-0" />
                 <span className="text-xs font-semibold text-slate-900">当前版本</span>
                 <span className="px-2 py-0.5 rounded-full text-[10.5px] font-mono bg-slate-100 text-slate-600">
-                  v{updateState?.current_version || health?.version || '0.4.0'}
+                  v{updateState?.current_version || health?.version || '0.4.2'}
                 </span>
                 {updateState?.status === 'available' && updateState.latest_version && (
                   <span className="v3-count-chip">
@@ -823,7 +823,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               <div className="settings-about">
                 <img src="/favicon.svg" alt="" width={42} height={42} />
                 <div>
-                  <h4>连连看 <span className="font-mono">v{health?.version || '0.4.0'}</span></h4>
+                  <h4>连连看 <span className="font-mono">v{health?.version || '0.4.2'}</span></h4>
                   <p>本地 Agent 记忆图谱，让散落的记忆连成线索。</p>
                 </div>
               </div>
@@ -833,7 +833,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <div><strong>{progress?.remaining ?? health?.counts.pending_jobs ?? 0}</strong><span>队列任务</span></div>
               </div>
               <dl className="settings-card settings-info">
-                <div><dt>软件版本</dt><dd className="font-mono">v{health?.version || '0.4.0'}</dd></div>
+                <div><dt>软件版本</dt><dd className="font-mono">v{health?.version || '0.4.2'}</dd></div>
                 <div><dt>本机监听地址</dt><dd className="font-mono">http://{settings?.host || '127.0.0.1'}:{settings?.port || 3320}</dd></div>
                 <div><dt>数据目录</dt><dd className="font-mono">{settings?.data_dir || '~/.linklink'}</dd></div>
                 <div><dt>配置文件</dt><dd className="font-mono">{settings?.data_dir ? settings.data_dir.replace(/[\\/]+$/, '') + (settings.data_dir.includes('\\') ? '\\' : '/') + 'config.toml' : '~/.linklink/config.toml'}</dd></div>

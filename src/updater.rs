@@ -113,6 +113,21 @@ pub fn cleanup_old_exe() {
     }
 }
 
+
+/// Path of the installed executable. After the running exe has been renamed to
+/// `.exe.old`, Windows may report the renamed path; strip that suffix so we
+/// never relaunch the old binary.
+fn installed_exe_path(current_exe: &Path) -> PathBuf {
+    let s = current_exe.as_os_str().to_string_lossy().to_string();
+    if let Some(stripped) = s.strip_suffix(".old") {
+        let p = PathBuf::from(stripped);
+        if p.exists() {
+            return p;
+        }
+    }
+    current_exe.to_path_buf()
+}
+
 fn old_exe_path(exe: &Path) -> PathBuf {
     let mut os = exe.as_os_str().to_os_string();
     os.push(".old");
@@ -560,19 +575,52 @@ async fn perform_install(
         s.status = UpdateStatus::Restarting;
     }
 
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let restart_exe = current_exe.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(450)).await;
-        #[cfg(windows)]
-        crate::desktop::release_window_singleton();
-
-        let _ = std::process::Command::new(&restart_exe).args(&args).spawn();
-        tokio::time::sleep(Duration::from_millis(150)).await;
-        std::process::exit(0);
-    });
-
-    Ok(())
+    // Hand-off: launch the new exe, which waits for THIS process to exit before it
+    // touches the single-instance lock, the database or the port. Then exit
+    // immediately so the window, tray icon, HTTP server, database lock and mutex
+    // are all released by the OS. Never reload the old webview.
+    let exe_for_restart = installed_exe_path(&current_exe);
+    let mut args = crate::lifecycle::relaunch_args(std::env::args().skip(1));
+    args.push(crate::lifecycle::AFTER_UPDATE_FLAG.to_string());
+    args.push(crate::lifecycle::WAIT_PID_FLAG.to_string());
+    args.push(std::process::id().to_string());
+    crate::lifecycle::log_event(&format!(
+        "更新文件替换完成，准备启动新版本 {} 参数={:?}",
+        exe_for_restart.display(),
+        args
+    ));
+    let mut cmd = std::process::Command::new(&exe_for_restart);
+    cmd.args(&args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        // DETACHED_PROCESS: no console; the child does not inherit our std handles.
+        cmd.creation_flags(0x0000_0008);
+    }
+    match cmd.spawn() {
+        Ok(child) => {
+            crate::lifecycle::log_event(&format!(
+                "已启动新版本进程 pid={}，旧进程立即退出",
+                child.id()
+            ));
+            // Give the HTTP response a moment to reach the UI, then exit fully.
+            std::thread::sleep(Duration::from_millis(300));
+            std::process::exit(0);
+        }
+        Err(e) => {
+            crate::lifecycle::log_event(&format!("启动新版本失败: {e}，尝试回滚"));
+            let _ = std::fs::rename(&current_exe, &staged_exe);
+            let _ = std::fs::rename(&old_exe, &current_exe);
+            let _ = std::fs::remove_file(&staged_exe);
+            return Err(format!(
+                "新版本已下载，但无法启动新版本程序：{e}。请关闭连连看后重新打开。日志：{}",
+                crate::lifecycle::log_path_display()
+            ));
+        }
+    }
 }
 
 #[cfg(test)]

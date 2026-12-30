@@ -10,6 +10,7 @@ mod graph;
 mod http;
 mod import;
 mod install;
+mod lifecycle;
 mod llm;
 mod mcp;
 mod model;
@@ -94,17 +95,37 @@ fn attach_parent_console_if_cli() {
 }
 
 fn main() {
+    let raw_args: Vec<String> = std::env::args().collect();
+    let launch = lifecycle::parse_launch_flags(raw_args.iter().skip(1));
+    lifecycle::log_event(&format!(
+        "启动 v{} 参数={:?}",
+        env!("CARGO_PKG_VERSION"),
+        raw_args.iter().skip(1).collect::<Vec<_>>()
+    ));
+    if launch.after_update {
+        if let Some(pid) = launch.wait_pid {
+            let exited = lifecycle::wait_for_pid_exit(
+                pid,
+                lifecycle::AFTER_UPDATE_WAIT,
+                std::time::Duration::from_millis(100),
+            );
+            lifecycle::log_event(&format!("更新后启动：等待旧进程 {pid} 退出，结果 exited={exited}"));
+        }
+    }
     updater::cleanup_old_exe();
     #[cfg(windows)]
     attach_parent_console_if_cli();
 
-    let cli = Cli::parse();
+    // Strip updater hand-off flags so clap does not reject them.
+    let mut clap_args: Vec<String> = lifecycle::relaunch_args(raw_args.iter().skip(1));
+    clap_args.insert(0, raw_args.first().cloned().unwrap_or_else(|| "linklink".to_string()));
+    let cli = Cli::parse_from(clap_args);
 
     match cli.command {
         None => {
             #[cfg(windows)]
             {
-                desktop::run_desktop_app(None);
+                desktop::run_desktop_app(None, launch);
             }
             #[cfg(not(windows))]
             {
@@ -161,6 +182,16 @@ fn main() {
 }
 
 pub async fn run_serve_internal(port_override: Option<u16>, init_tracing: bool) {
+    let _ = run_serve_fallible(port_override, init_tracing, true).await;
+}
+
+/// Returns Err instead of exiting the process when fatal is false (desktop mode),
+/// so the window can show a friendly error instead of dying silently.
+pub async fn run_serve_fallible(
+    port_override: Option<u16>,
+    init_tracing: bool,
+    fatal: bool,
+) -> Result<(), String> {
     if init_tracing {
         let _ = tracing_subscriber::fmt()
             .with_env_filter(
@@ -178,10 +209,17 @@ pub async fn run_serve_internal(port_override: Option<u16>, init_tracing: bool) 
     }
 
     let db_path = data_dir.join("data.redb");
-    let store = Arc::new(Store::open(&db_path).unwrap_or_else(|e| {
-        tracing::error!("打开数据库失败: {}", e);
-        std::process::exit(1);
-    }));
+    let store = match Store::open(&db_path) {
+        Ok(s) => Arc::new(s),
+        Err(e) => {
+            tracing::error!("打开数据库失败: {}", e);
+            lifecycle::log_event(&format!("打开数据库失败: {e}"));
+            if fatal {
+                std::process::exit(1);
+            }
+            return Err(format!("打开数据库失败: {e}"));
+        }
+    };
 
     let memories = store.list_memories().unwrap_or_default();
     let sessions = store.list_sessions().unwrap_or_default();
@@ -218,10 +256,18 @@ pub async fn run_serve_internal(port_override: Option<u16>, init_tracing: bool) 
 
     extractor::spawn_worker(state.clone());
 
-    let listener = tokio::net::TcpListener::bind(&addr).await.unwrap_or_else(|e| {
-        tracing::error!("监听 {} 失败: {}", addr, e);
-        std::process::exit(1);
-    });
+    let listener = match tokio::net::TcpListener::bind(&addr).await {
+        Ok(l) => l,
+        Err(e) => {
+            tracing::error!("监听 {} 失败: {}", addr, e);
+            lifecycle::log_event(&format!("监听 {addr} 失败: {e}"));
+            if fatal {
+                std::process::exit(1);
+            }
+            return Err(format!("监听 {addr} 失败: {e}"));
+        }
+    };
+    lifecycle::log_event(&format!("HTTP 服务已监听 {addr}"));
 
     tracing::info!(
         "✨ 连连看 (linklink) v{} 已启动: http://{} (数据目录: {})",
@@ -233,8 +279,13 @@ pub async fn run_serve_internal(port_override: Option<u16>, init_tracing: bool) 
     let app = http::build_router(state);
     if let Err(e) = axum::serve(listener, app).await {
         tracing::error!("HTTP 服务异常退出: {}", e);
-        std::process::exit(1);
+        lifecycle::log_event(&format!("HTTP 服务异常退出: {e}"));
+        if fatal {
+            std::process::exit(1);
+        }
+        return Err(format!("HTTP 服务异常退出: {e}"));
     }
+    Ok(())
 }
 
 async fn run_import_cli(

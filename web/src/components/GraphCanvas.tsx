@@ -4,11 +4,16 @@ import {
   GraphEdge,
   GraphNode,
   GraphQueryResult,
-  KIND_META,
   MemoryKind,
-  PROJECT_PALETTE,
 } from '../types';
-import { CANVAS_THEMES, CanvasTheme, ThemeMode, useTheme, rgba as hexA } from '../theme';
+import {
+  CanvasTheme,
+  getCanvasTheme,
+  PaletteId,
+  rgba as hexA,
+  ThemeMode,
+  useTheme,
+} from '../theme';
 
 interface SimNode extends GraphNode {
   homeX: number;
@@ -22,10 +27,14 @@ interface SimNode extends GraphNode {
   radius: number;
   projIndex: number;
   alpha: number;
-  // Pill card dimensions in query mode
   pillW: number;
   pillH: number;
   pillTitle: string;
+  pillFont: string;
+  pillLeftPad: number;
+  pillTruncated: boolean;
+  glyphRadius: number;
+  glyphReserve: number;
 }
 
 interface SimEdge extends GraphEdge {
@@ -52,20 +61,81 @@ interface GraphCanvasProps {
 }
 
 const FONT_FAMILY =
-  '"Inter", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif';
+  '"Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", "Hiragino Sans GB", system-ui, sans-serif';
 
-function truncateLabel(text: string, maxLen: number): string {
-  if (text.length <= maxLen) return text;
-  return text.slice(0, maxLen - 1) + '…';
+let measureCtxCache: CanvasRenderingContext2D | null = null;
+function getMeasureCtx(): CanvasRenderingContext2D | null {
+  if (measureCtxCache) return measureCtxCache;
+  if (typeof document === 'undefined') return null;
+  const c = document.createElement('canvas');
+  measureCtxCache = c.getContext('2d');
+  return measureCtxCache;
 }
 
-function estimateTextWidth(text: string, fontSize: number): number {
-  let w = 0;
-  for (let i = 0; i < text.length; i++) {
-    const code = text.charCodeAt(i);
-    w += code > 255 ? fontSize * 0.98 : fontSize * 0.56;
+function ellipsizeToWidth(
+  ctx: CanvasRenderingContext2D | null,
+  text: string,
+  font: string,
+  maxWidth: number
+): { text: string; width: number; truncated: boolean } {
+  const m = ctx || getMeasureCtx();
+  if (!m) {
+    return { text, width: text.length * 11, truncated: false };
   }
-  return w;
+  m.font = font;
+  const fullW = m.measureText(text).width;
+  if (fullW <= maxWidth) {
+    return { text, width: fullW, truncated: false };
+  }
+  const ellipsis = '…';
+  const ellW = m.measureText(ellipsis).width;
+  const budget = Math.max(12, maxWidth - ellW);
+  let lo = 0;
+  let hi = text.length;
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    const w = m.measureText(text.slice(0, mid)).width;
+    if (w <= budget) lo = mid;
+    else hi = mid - 1;
+  }
+  const cut = text.slice(0, Math.max(1, lo)).trimEnd() + ellipsis;
+  return { text: cut, width: m.measureText(cut).width, truncated: true };
+}
+
+function computePillMetrics(
+  ctx: CanvasRenderingContext2D | null,
+  n: SimNode,
+  hop: number
+) {
+  const fontSize = hop === 0 ? 13 : hop === 1 ? 12 : 11.5;
+  const fontWeight = hop === 0 ? 600 : 500;
+  const font = fontWeight + ' ' + fontSize + 'px ' + FONT_FAMILY;
+  const pillH = hop === 0 ? 36 : hop === 1 ? 32 : 29;
+  const minW = hop === 0 ? 140 : hop === 1 ? 126 : 116;
+  const maxW = hop === 0 ? 310 : hop === 1 ? 268 : 242;
+
+  const badgeR = pillH * 0.33;
+  const badgeX = pillH * 0.5;
+  const leftPad = Math.ceil(badgeX + badgeR + 10);
+  const rightPad = 16;
+  const maxTextW = Math.max(60, maxW - leftPad - rightPad);
+
+  const measured = ellipsizeToWidth(ctx, n.title, font, maxTextW);
+  const pillW = Math.ceil(
+    Math.max(minW, Math.min(maxW, leftPad + measured.width + rightPad))
+  );
+
+  const glyphRadius = hop === 0 ? 10.5 : hop === 1 ? 8.8 : 7.5;
+  const glyphReserve = Math.ceil(glyphRadius * 2 + 16);
+
+  n.pillFont = font;
+  n.pillTitle = measured.text;
+  n.pillTruncated = measured.truncated;
+  n.pillH = pillH;
+  n.pillW = pillW;
+  n.pillLeftPad = leftPad;
+  n.glyphRadius = glyphRadius;
+  n.glyphReserve = glyphReserve;
 }
 
 function boxesOverlap(a: Box, b: Box, pad = 0): boolean {
@@ -95,71 +165,38 @@ function drawRoundedRect(
   ctx.closePath();
 }
 
-function hexToRgba(hex: string, alpha: number): string {
-  const clean = hex.replace('#', '');
-  const r = parseInt(clean.slice(0, 2), 16);
-  const g = parseInt(clean.slice(2, 4), 16);
-  const b = parseInt(clean.slice(4, 6), 16);
-  return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+function roundedPoly(c: CanvasRenderingContext2D, pts: number[][], rad: number) {
+  const n = pts.length;
+  for (let i = 0; i < n; i++) {
+    const p0 = pts[(i - 1 + n) % n];
+    const p1 = pts[i];
+    const p2 = pts[(i + 1) % n];
+    const d1 = Math.hypot(p1[0] - p0[0], p1[1] - p0[1]) || 1;
+    const d2 = Math.hypot(p2[0] - p1[0], p2[1] - p1[1]) || 1;
+    const a1 = [
+      p1[0] + ((p0[0] - p1[0]) / d1) * rad,
+      p1[1] + ((p0[1] - p1[1]) / d1) * rad,
+    ];
+    const a2 = [
+      p1[0] + ((p2[0] - p1[0]) / d2) * rad,
+      p1[1] + ((p2[1] - p1[1]) / d2) * rad,
+    ];
+    if (i === 0) c.moveTo(a1[0], a1[1]);
+    else c.lineTo(a1[0], a1[1]);
+    c.quadraticCurveTo(p1[0], p1[1], a2[0], a2[1]);
+  }
+  c.closePath();
 }
 
-function lightenHex(hex: string, amount: number): string {
-  const clean = hex.replace('#', '');
-  const r = Math.min(255, Math.round(parseInt(clean.slice(0, 2), 16) + (255 - parseInt(clean.slice(0, 2), 16)) * amount));
-  const g = Math.min(255, Math.round(parseInt(clean.slice(2, 4), 16) + (255 - parseInt(clean.slice(2, 4), 16)) * amount));
-  const b = Math.min(255, Math.round(parseInt(clean.slice(4, 6), 16) + (255 - parseInt(clean.slice(4, 6), 16)) * amount));
-  return `rgb(${r}, ${g}, ${b})`;
-}
-
-// Pre-rendered node circle sprite (soft subtle gradient, thin white ring, gentle shadow)
-// Eliminates per-frame shadowBlur for smooth 60fps rendering.
-function buildNodeSprite(color: string, radius: number, dpr: number): HTMLCanvasElement {
-  const pad = 12;
-  const logical = (radius + pad) * 2;
-  const off = document.createElement('canvas');
-  off.width = Math.ceil(logical * dpr);
-  off.height = Math.ceil(logical * dpr);
-  const c = off.getContext('2d');
-  if (!c) return off;
-
-  c.scale(dpr, dpr);
-  const cx = logical / 2;
-  const cy = logical / 2;
-
-  // Soft elevation shadow baked once into sprite
-  c.save();
-  c.shadowColor = 'rgba(15, 23, 42, 0.14)';
-  c.shadowBlur = 8;
-  c.shadowOffsetY = 2.5;
-  c.beginPath();
-  c.arc(cx, cy, radius, 0, Math.PI * 2);
-  c.fillStyle = color;
-  c.fill();
-  c.restore();
-
-  // Soft flat / subtle vertical gradient fill (refined, non-glossy)
-  const grad = c.createLinearGradient(cx, cy - radius, cx, cy + radius);
-  grad.addColorStop(0, lightenHex(color, 0.18));
-  grad.addColorStop(1, color);
-  c.beginPath();
-  c.arc(cx, cy, radius, 0, Math.PI * 2);
-  c.fillStyle = grad;
-  c.fill();
-
-  // Thin crisp white ring
-  c.lineWidth = 2;
-  c.strokeStyle = '#FFFFFF';
-  c.stroke();
-
-  return off;
-}
-
-
-// ---- V3 流体霓虹 shape helpers -------------------------------------------
-function traceShape(c: CanvasRenderingContext2D, kind: MemoryKind, cx: number, cy: number, r: number) {
+function traceShape(
+  c: CanvasRenderingContext2D,
+  kind: MemoryKind,
+  cx: number,
+  cy: number,
+  r: number
+) {
   c.beginPath();
   if (kind === 'pitfall') {
-    // rounded triangle
     const pts = [
       [cx, cy - r * 1.08],
       [cx + r * 1.02, cy + r * 0.78],
@@ -176,8 +213,22 @@ function traceShape(c: CanvasRenderingContext2D, kind: MemoryKind, cx: number, c
   } else if (kind === 'preference') {
     const s = r * 1.12;
     c.moveTo(cx, cy + s * 0.86);
-    c.bezierCurveTo(cx - s * 1.15, cy + s * 0.1, cx - s * 0.72, cy - s * 0.95, cx, cy - s * 0.32);
-    c.bezierCurveTo(cx + s * 0.72, cy - s * 0.95, cx + s * 1.15, cy + s * 0.1, cx, cy + s * 0.86);
+    c.bezierCurveTo(
+      cx - s * 1.15,
+      cy + s * 0.1,
+      cx - s * 0.72,
+      cy - s * 0.95,
+      cx,
+      cy - s * 0.32
+    );
+    c.bezierCurveTo(
+      cx + s * 0.72,
+      cy - s * 0.95,
+      cx + s * 1.15,
+      cy + s * 0.1,
+      cx,
+      cy + s * 0.86
+    );
     c.closePath();
   } else if (kind === 'todo') {
     const h = r * 0.92;
@@ -193,24 +244,14 @@ function traceShape(c: CanvasRenderingContext2D, kind: MemoryKind, cx: number, c
   }
 }
 
-function roundedPoly(c: CanvasRenderingContext2D, pts: number[][], rad: number) {
-  const n = pts.length;
-  for (let i = 0; i < n; i++) {
-    const p0 = pts[(i - 1 + n) % n];
-    const p1 = pts[i];
-    const p2 = pts[(i + 1) % n];
-    const d1 = Math.hypot(p1[0] - p0[0], p1[1] - p0[1]) || 1;
-    const d2 = Math.hypot(p2[0] - p1[0], p2[1] - p1[1]) || 1;
-    const a1 = [p1[0] + ((p0[0] - p1[0]) / d1) * rad, p1[1] + ((p0[1] - p1[1]) / d1) * rad];
-    const a2 = [p1[0] + ((p2[0] - p1[0]) / d2) * rad, p1[1] + ((p2[1] - p1[1]) / d2) * rad];
-    if (i === 0) c.moveTo(a1[0], a1[1]);
-    else c.lineTo(a1[0], a1[1]);
-    c.quadraticCurveTo(p1[0], p1[1], a2[0], a2[1]);
-  }
-  c.closePath();
-}
-
-function kindGradient(c: CanvasRenderingContext2D, th: CanvasTheme, kind: MemoryKind, cx: number, cy: number, r: number) {
+function kindGradient(
+  c: CanvasRenderingContext2D,
+  th: CanvasTheme,
+  kind: MemoryKind,
+  cx: number,
+  cy: number,
+  r: number
+) {
   const g = th.kinds[kind];
   const grad = c.createLinearGradient(cx - r, cy - r, cx + r, cy + r);
   grad.addColorStop(0, g.a);
@@ -218,9 +259,13 @@ function kindGradient(c: CanvasRenderingContext2D, th: CanvasTheme, kind: Memory
   return grad;
 }
 
-// Overview node: gradient ring following the type shape, core in theme colour.
-function buildRingSprite(th: CanvasTheme, kind: MemoryKind, radius: number, dpr: number): HTMLCanvasElement {
-  const pad = 12;
+function buildRingSprite(
+  th: CanvasTheme,
+  kind: MemoryKind,
+  radius: number,
+  dpr: number
+): HTMLCanvasElement {
+  const pad = 10;
   const logical = (radius + pad) * 2;
   const off = document.createElement('canvas');
   off.width = Math.ceil(logical * dpr);
@@ -231,17 +276,16 @@ function buildRingSprite(th: CanvasTheme, kind: MemoryKind, radius: number, dpr:
   const cx = logical / 2;
   const cy = logical / 2;
   const g = th.kinds[kind];
-  const lw = Math.max(2.2, radius * 0.34);
+  const lw = Math.max(1.8, radius * 0.30);
 
-  // soft shadow / glow baked once
   c.save();
   if (th.dark) {
-    c.shadowColor = hexA(g.a, 0.55);
-    c.shadowBlur = 9;
-  } else {
-    c.shadowColor = 'rgba(20, 20, 40, 0.16)';
+    c.shadowColor = hexA(g.a, 0.38);
     c.shadowBlur = 7;
-    c.shadowOffsetY = 2;
+  } else {
+    c.shadowColor = 'rgba(20, 24, 40, 0.12)';
+    c.shadowBlur = 5;
+    c.shadowOffsetY = 1.5;
   }
   traceShape(c, kind, cx, cy, radius);
   c.fillStyle = th.ringCore;
@@ -257,17 +301,20 @@ function buildRingSprite(th: CanvasTheme, kind: MemoryKind, radius: number, dpr:
   c.lineJoin = 'round';
   c.stroke();
 
-  // tiny inner tint so the core is not flat
-  traceShape(c, kind, cx, cy, Math.max(radius - lw - 0.5, 1));
+  traceShape(c, kind, cx, cy, Math.max(radius - lw - 0.4, 1));
   c.fillStyle = kindGradient(c, th, kind, cx, cy, radius);
-  c.globalAlpha = th.dark ? 0.16 : 0.10;
+  c.globalAlpha = th.dark ? 0.14 : 0.08;
   c.fill();
   c.globalAlpha = 1;
   return off;
 }
 
-// Pre-rendered V3 backdrop: base, colour washes and fluid contour lines.
-function buildBackdrop(th: CanvasTheme, W: number, H: number, dpr: number): HTMLCanvasElement {
+function buildBackdrop(
+  th: CanvasTheme,
+  W: number,
+  H: number,
+  dpr: number
+): HTMLCanvasElement {
   const off = document.createElement('canvas');
   off.width = Math.max(1, Math.ceil(W * dpr));
   off.height = Math.max(1, Math.ceil(H * dpr));
@@ -283,31 +330,45 @@ function buildBackdrop(th: CanvasTheme, W: number, H: number, dpr: number): HTML
     const rr = span * fr * 1.35;
     const g = c.createRadialGradient(cx, cy, 0, cx, cy, rr);
     g.addColorStop(0, hexA(color, th.washAlpha));
-    g.addColorStop(0.55, hexA(color, th.washAlpha * 0.45));
+    g.addColorStop(0.55, hexA(color, th.washAlpha * 0.42));
     g.addColorStop(1, hexA(color, 0));
     c.fillStyle = g;
     c.fillRect(0, 0, W, H);
   }
-  // fluid contour lines
   c.strokeStyle = th.contour;
-  c.lineWidth = 1.1;
-  const lines = 16;
+  c.lineWidth = 1.0;
+  const lines = 15;
   for (let i = 0; i < lines; i++) {
     const baseY = (i / (lines - 1)) * (H + 160) - 80;
     c.beginPath();
-    for (let x = -20; x <= W + 20; x += 12) {
+    for (let x = -20; x <= W + 20; x += 14) {
       const t = x / W;
       const y =
         baseY +
-        Math.sin(t * Math.PI * 1.6 + i * 0.42) * 46 +
-        Math.sin(t * Math.PI * 3.1 + i * 0.23) * 18 +
-        Math.cos(t * Math.PI * 0.9 + i * 0.7) * 22;
+        Math.sin(t * Math.PI * 1.6 + i * 0.42) * 44 +
+        Math.sin(t * Math.PI * 3.1 + i * 0.23) * 16 +
+        Math.cos(t * Math.PI * 0.9 + i * 0.7) * 20;
       if (x === -20) c.moveTo(x, y);
       else c.lineTo(x, y);
     }
     c.stroke();
   }
   return off;
+}
+
+function hashStr(s: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return (h >>> 0) / 4294967295;
+}
+
+function graphStructureKey(graph: GraphData): string {
+  const nIds = graph.nodes.map((n) => n.id).sort().join(',');
+  const eIds = graph.edges.map((e) => e.id).sort().join(',');
+  return (graph.demo ? '1' : '0') + '|' + nIds + '|' + eIds;
 }
 
 export const GraphCanvas: React.FC<GraphCanvasProps> = ({
@@ -319,20 +380,36 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
   onSelectNode,
   cameraAction,
 }) => {
-  const { mode: themeMode } = useTheme();
+  const { mode: themeMode, palette } = useTheme();
   const themeRef = useRef<ThemeMode>(themeMode);
+  const paletteRef = useRef<PaletteId>(palette);
   themeRef.current = themeMode;
+  paletteRef.current = palette;
+
+  const onSelectNodeRef = useRef(onSelectNode);
+  onSelectNodeRef.current = onSelectNode;
+
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const simNodesRef = useRef<SimNode[]>([]);
   const simEdgesRef = useRef<SimEdge[]>([]);
   const nodeMapRef = useRef<Map<string, SimNode>>(new Map());
   const projectsRef = useRef<string[]>([]);
   const overviewKeyIdsRef = useRef<Set<string>>(new Set());
-  const spriteCacheRef = useRef<Map<string, { canvas: HTMLCanvasElement; pad: number }>>(new Map());
-  const backdropRef = useRef<{ key: string; canvas: HTMLCanvasElement } | null>(null);
-  const prevBackdropRef = useRef<{ canvas: HTMLCanvasElement; since: number } | null>(null);
+  const spriteCacheRef = useRef<
+    Map<string, { canvas: HTMLCanvasElement; pad: number }>
+  >(new Map());
+  const backdropRef = useRef<{ key: string; canvas: HTMLCanvasElement } | null>(
+    null
+  );
+  const prevBackdropRef = useRef<{
+    canvas: HTMLCanvasElement;
+    since: number;
+  } | null>(null);
+  const structureKeyRef = useRef<string>('');
+  const lastDprRef = useRef<number>(
+    typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1
+  );
 
-  // Camera state (world coords at screen center + scale)
   const camRef = useRef({
     x: 0,
     y: 0,
@@ -342,7 +419,6 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
     tz: 0.9,
   });
 
-  // Interaction state
   const hoverIdRef = useRef<string | null>(null);
   const dragNodeRef = useRef<SimNode | null>(null);
   const isPanningRef = useRef(false);
@@ -350,7 +426,6 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
   const lastPointerRef = useRef({ x: 0, y: 0 });
   const movedDuringDragRef = useRef(false);
 
-  // Active query / chain state
   const queryRef = useRef<GraphQueryResult | null>(null);
   const selectedRef = useRef<string | null>(null);
   const kindFilterRef = useRef<MemoryKind | null>(null);
@@ -371,7 +446,13 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
     maxX: number,
     minY: number,
     maxY: number,
-    opts?: { topPad?: number; botPad?: number; leftPad?: number; rightPad?: number; maxZoom?: number }
+    opts?: {
+      topPad?: number;
+      botPad?: number;
+      leftPad?: number;
+      rightPad?: number;
+      maxZoom?: number;
+    }
   ) => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -382,7 +463,7 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
     const botPad = opts?.botPad ?? 106;
     const leftPad = opts?.leftPad ?? 68;
     const rightPad = opts?.rightPad ?? (selectedRef.current ? 420 : 68);
-    const maxZoom = opts?.maxZoom ?? 1.25;
+    const maxZoom = opts?.maxZoom ?? 1.2;
 
     const cx = (minX + maxX) / 2;
     const cy = (minY + maxY) / 2;
@@ -390,7 +471,10 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
     const spanY = Math.max(maxY - minY, 200);
     const availW = Math.max(rect.width - leftPad - rightPad, 240);
     const availH = Math.max(rect.height - topPad - botPad, 200);
-    const zoom = Math.min(Math.max(Math.min(availW / spanX, availH / spanY), 0.35), maxZoom);
+    const zoom = Math.min(
+      Math.max(Math.min(availW / spanX, availH / spanY), 0.35),
+      maxZoom
+    );
 
     camRef.current.tx = cx + (rightPad - leftPad) / (2 * zoom);
     camRef.current.ty = cy - (topPad - botPad) / (2 * zoom);
@@ -418,13 +502,13 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
     });
   };
 
-  // Compute spacious, non-overlapping branching layout for active query chain
+  // Explicit left-to-right layered DAG layout for query chains.
+  // Guarantees zero overlap between pills, shaped glyphs, and reason labels even for 9-12+ nodes.
   const applyQueryLayout = (qr: GraphQueryResult | null) => {
     const nodes = simNodesRef.current;
     const nodeMap = nodeMapRef.current;
 
     if (!qr || qr.nodes.length === 0) {
-      // Smoothly return all nodes to their organic overview positions
       for (const n of nodes) {
         n.tx = n.homeX;
         n.ty = n.homeY;
@@ -435,214 +519,191 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
       return;
     }
 
+    const ctx = canvasRef.current?.getContext('2d') || getMeasureCtx();
     const hopMap = new Map<string, number>();
-    for (const qn of qr.nodes) hopMap.set(qn.id, qn.hop);
-
-    // Measure pill card sizes for every chain node
     const activeNodes: SimNode[] = [];
     for (const qn of qr.nodes) {
       const n = nodeMap.get(qn.id);
       if (!n) continue;
-      if (qn.hop === 0) {
-        n.pillTitle = truncateLabel(n.title, 22);
-        const tw = estimateTextWidth(n.pillTitle, 13);
-        const badgeW = 36;
-        n.pillW = Math.max(165, Math.min(340, tw + badgeW + 40));
-        n.pillH = 40;
-      } else if (qn.hop === 1) {
-        n.pillTitle = truncateLabel(n.title, 20);
-        const tw = estimateTextWidth(n.pillTitle, 12);
-        n.pillW = Math.max(145, Math.min(295, tw + 36));
-        n.pillH = 34;
-      } else {
-        n.pillTitle = truncateLabel(n.title, 18);
-        const tw = estimateTextWidth(n.pillTitle, 11.5);
-        n.pillW = Math.max(135, Math.min(265, tw + 32));
-        n.pillH = 30;
-      }
+      hopMap.set(qn.id, qn.hop);
+      computePillMetrics(ctx, n, qn.hop);
       activeNodes.push(n);
     }
+    if (activeNodes.length === 0) return;
 
-    // Build parent -> children adjacency from queryResult.edges
     const seedSet = new Set(qr.seeds);
-    const childrenMap = new Map<string, string[]>();
     const parentMap = new Map<string, string>();
+    const parentsAll = new Map<string, string[]>();
     for (const e of qr.edges) {
-      if (seedSet.has(e.to)) continue; // seed-to-seed link
-      if (!parentMap.has(e.to)) {
+      if (!hopMap.has(e.from) || !hopMap.has(e.to)) continue;
+      const hf = hopMap.get(e.from) ?? 0;
+      const ht = hopMap.get(e.to) ?? 0;
+      if (ht > hf) {
+        if (!parentMap.has(e.to)) parentMap.set(e.to, e.from);
+        const list = parentsAll.get(e.to);
+        if (list) list.push(e.from);
+        else parentsAll.set(e.to, [e.from]);
+      } else if (seedSet.has(e.from) && !seedSet.has(e.to) && !parentMap.has(e.to)) {
         parentMap.set(e.to, e.from);
-        const list = childrenMap.get(e.from);
-        if (list) list.push(e.to);
-        else childrenMap.set(e.from, [e.to]);
       }
     }
 
-    // Place seeds near center (0, 0) in a balanced widescreen arrangement
-    const idealPos = new Map<string, { x: number; y: number }>();
-    const seedAngle = new Map<string, number>();
-    const seeds = qr.seeds.filter((id) => nodeMap.has(id));
+    const colMap = new Map<number, SimNode[]>();
+    for (const n of activeNodes) {
+      const hop = hopMap.get(n.id) ?? 2;
+      const list = colMap.get(hop);
+      if (list) list.push(n);
+      else colMap.set(hop, [n]);
+    }
+    const cols = Array.from(colMap.keys()).sort((a, b) => a - b);
 
-    if (seeds.length === 1) {
-      idealPos.set(seeds[0], { x: 0, y: 0 });
-      seedAngle.set(seeds[0], 0);
-    } else if (seeds.length === 2) {
-      idealPos.set(seeds[0], { x: -165, y: -32 });
-      idealPos.set(seeds[1], { x: 165, y: 32 });
-      seedAngle.set(seeds[0], Math.PI);
-      seedAngle.set(seeds[1], 0);
-    } else {
-      const rx = 210;
-      const ry = 105;
-      seeds.forEach((sid, idx) => {
-        const a = -Math.PI / 2 + (idx / seeds.length) * Math.PI * 2;
-        idealPos.set(sid, { x: Math.cos(a) * rx, y: Math.sin(a) * ry });
-        seedAngle.set(sid, a);
-      });
+    const colGap = 158;
+    const rowGap = 26;
+    const colMaxLeftExtent = new Map<number, number>();
+    const colMaxRightExtent = new Map<number, number>();
+    for (const c of cols) {
+      let maxL = 0;
+      let maxR = 0;
+      for (const n of colMap.get(c)!) {
+        maxL = Math.max(maxL, n.pillW / 2 + n.glyphReserve);
+        maxR = Math.max(maxR, n.pillW / 2);
+      }
+      colMaxLeftExtent.set(c, maxL);
+      colMaxRightExtent.set(c, maxR);
     }
 
-    // Place hop-1 children around their parent seed
-    const nodeAngle = new Map<string, number>();
-    if (seeds.length === 1) {
-      const sid = seeds[0];
-      const kids = childrenMap.get(sid) || [];
-      const count = kids.length;
-      if (count === 1) {
-        // Balanced horizontal flow when a single seed chains through 1 hop-1 node
-        idealPos.set(sid, { x: -320, y: 0 });
-        idealPos.set(kids[0], { x: 85, y: 0 });
-        nodeAngle.set(kids[0], 0);
-      } else if (count === 2) {
-        idealPos.set(sid, { x: 0, y: 0 });
-        idealPos.set(kids[0], { x: -310, y: -38 });
-        idealPos.set(kids[1], { x: 310, y: 38 });
-        nodeAngle.set(kids[0], Math.PI);
-        nodeAngle.set(kids[1], 0);
+    const colX = new Map<number, number>();
+    let cursorX = 0;
+    cols.forEach((c, idx) => {
+      const leftExt = colMaxLeftExtent.get(c)!;
+      const rightExt = colMaxRightExtent.get(c)!;
+      if (idx === 0) {
+        colX.set(c, leftExt);
+        cursorX = leftExt + rightExt;
       } else {
-        // Wide elliptical radial distribution balanced left-to-right
-        const rx = 340;
-        const ry = 185;
-        kids.forEach((cid, idx) => {
-          const angle = -Math.PI * 0.5 + (idx / Math.max(count, 1)) * Math.PI * 2;
-          const px = Math.cos(angle) * rx;
-          const py = Math.sin(angle) * ry;
-          idealPos.set(cid, { x: px, y: py });
-          nodeAngle.set(cid, angle);
-        });
+        const cx = cursorX + colGap + leftExt;
+        colX.set(c, cx);
+        cursorX = cx + rightExt;
       }
-    } else {
-      seeds.forEach((sid) => {
-        const base = idealPos.get(sid) || { x: 0, y: 0 };
-        const baseAng = seedAngle.get(sid) ?? 0;
-        const kids = childrenMap.get(sid) || [];
-        const spread = Math.min(Math.PI * 0.85, 0.55 + kids.length * 0.32);
-        kids.forEach((cid, idx) => {
-          const offset =
-            kids.length === 1
-              ? 0
-              : ((idx / (kids.length - 1)) - 0.5) * spread;
-          const ang = baseAng + offset;
-          const rx = 295;
-          const ry = 165;
-          idealPos.set(cid, {
-            x: base.x + Math.cos(ang) * rx,
-            y: base.y + Math.sin(ang) * ry,
-          });
-          nodeAngle.set(cid, ang);
-        });
-      });
-    }
+    });
 
-    // Place hop-2 children extending cleanly outward from their hop-1 parent
-    for (const qn of qr.nodes) {
-      if (qn.hop !== 2) continue;
-      const pid = parentMap.get(qn.id);
-      if (!pid) continue;
-      const pPos = idealPos.get(pid) || { x: 0, y: 0 };
-      const pAng = nodeAngle.get(pid) ?? Math.atan2(pPos.y, pPos.x);
-      const siblings = childrenMap.get(pid) || [qn.id];
-      const idx = Math.max(0, siblings.indexOf(qn.id));
-      const spread = siblings.length > 1 ? 0.92 : 0;
-      const ang =
-        pAng + (siblings.length === 1 ? 0 : (idx / (siblings.length - 1) - 0.5) * spread);
-      const distX = 320;
-      const distY = 165;
-      idealPos.set(qn.id, {
-        x: pPos.x + Math.cos(ang) * distX,
-        y: pPos.y + Math.sin(ang) * distY,
-      });
-    }
-
-    // Fallback for any disconnected chain node
-    for (const n of activeNodes) {
-      if (!idealPos.has(n.id)) {
-        idealPos.set(n.id, { x: n.homeX * 0.4, y: n.homeY * 0.4 });
-      }
-    }
-
-    // Initialize target positions from idealPos
     const pos = new Map<string, { x: number; y: number }>();
-    for (const n of activeNodes) {
-      const p = idealPos.get(n.id)!;
-      pos.set(n.id, { x: p.x, y: p.y });
+    const seedOrder = new Map<string, number>();
+    qr.seeds.forEach((id, i) => seedOrder.set(id, i));
+
+    for (const c of cols) {
+      const list = colMap.get(c)!;
+      if (c === cols[0]) {
+        list.sort(
+          (a, b) =>
+            (seedOrder.get(a.id) ?? 999) - (seedOrder.get(b.id) ?? 999) ||
+            a.homeY - b.homeY
+        );
+      } else {
+        list.sort((a, b) => {
+          const avgParentY = (id: string, fallback: number) => {
+            const ps = parentsAll.get(id);
+            if (!ps || ps.length === 0) {
+              const p = parentMap.get(id);
+              return p && pos.has(p) ? pos.get(p)!.y : fallback;
+            }
+            let sum = 0;
+            let cnt = 0;
+            for (const pid of ps) {
+              const pp = pos.get(pid);
+              if (pp) {
+                sum += pp.y;
+                cnt++;
+              }
+            }
+            return cnt > 0 ? sum / cnt : fallback;
+          };
+          const ya = avgParentY(a.id, a.homeY);
+          const yb = avgParentY(b.id, b.homeY);
+          return ya - yb || a.id.localeCompare(b.id);
+        });
+      }
+
+      const totalH =
+        list.reduce((acc, n) => acc + n.pillH, 0) +
+        Math.max(0, list.length - 1) * rowGap;
+      let y = -totalH / 2;
+      const cx = colX.get(c)!;
+      for (const n of list) {
+        pos.set(n.id, { x: cx, y: y + n.pillH / 2 });
+        y += n.pillH + rowGap;
+      }
     }
 
-    // 2D AABB overlap relaxation so NO two pill cards ever collide
-    const padX = 68;
-    const padY = 28;
-    for (let iter = 0; iter < 48; iter++) {
+    let rawMinX = Infinity,
+      rawMaxX = -Infinity,
+      rawMinY = Infinity,
+      rawMaxY = -Infinity;
+    for (const n of activeNodes) {
+      const p = pos.get(n.id)!;
+      rawMinX = Math.min(rawMinX, p.x - n.pillW / 2 - n.glyphReserve);
+      rawMaxX = Math.max(rawMaxX, p.x + n.pillW / 2);
+      rawMinY = Math.min(rawMinY, p.y - n.pillH / 2);
+      rawMaxY = Math.max(rawMaxY, p.y + n.pillH / 2);
+    }
+    const offsetX = (rawMinX + rawMaxX) / 2;
+    const offsetY = (rawMinY + rawMaxY) / 2;
+    for (const n of activeNodes) {
+      const p = pos.get(n.id)!;
+      p.x -= offsetX;
+      p.y -= offsetY;
+    }
+
+    const padX = 28;
+    const padY = 20;
+    for (let iter = 0; iter < 24; iter++) {
+      let moved = false;
       for (let i = 0; i < activeNodes.length; i++) {
         const a = activeNodes[i];
         const pa = pos.get(a.id)!;
+        const ax1 = pa.x - a.pillW / 2 - a.glyphReserve;
+        const ax2 = pa.x + a.pillW / 2;
+        const ay1 = pa.y - a.pillH / 2;
+        const ay2 = pa.y + a.pillH / 2;
         for (let j = i + 1; j < activeNodes.length; j++) {
           const b = activeNodes[j];
           const pb = pos.get(b.id)!;
-          const dx = pb.x - pa.x;
-          const dy = pb.y - pa.y;
-          const minX = (a.pillW + b.pillW) / 2 + padX;
-          const minY = (a.pillH + b.pillH) / 2 + padY;
-          const ox = minX - Math.abs(dx);
-          const oy = minY - Math.abs(dy);
+          const bx1 = pb.x - b.pillW / 2 - b.glyphReserve;
+          const bx2 = pb.x + b.pillW / 2;
+          const by1 = pb.y - b.pillH / 2;
+          const by2 = pb.y + b.pillH / 2;
+          const ox = Math.min(ax2, bx2) - Math.max(ax1, bx1) + padX;
+          const oy = Math.min(ay2, by2) - Math.max(ay1, by1) + padY;
           if (ox > 0 && oy > 0) {
-            // Push apart along the axis with smaller penetration (slight preference for vertical separation)
-            if (oy * 1.15 < ox) {
-              const dir = dy >= 0 ? 1 : -1;
-              const shift = oy * 0.54;
-              pa.y -= dir * shift;
-              pb.y += dir * shift;
+            moved = true;
+            if (oy <= ox) {
+              const dir = pb.y >= pa.y ? 1 : -1;
+              pa.y -= dir * oy * 0.52;
+              pb.y += dir * oy * 0.52;
             } else {
-              const dir = dx >= 0 ? 1 : -1;
-              const shift = ox * 0.54;
-              pa.x -= dir * shift;
-              pb.x += dir * shift;
+              const dir = pb.x >= pa.x ? 1 : -1;
+              pa.x -= dir * ox * 0.52;
+              pb.x += dir * ox * 0.52;
             }
           }
         }
       }
-      // Very gentle spring back toward ideal position to keep tree readable
-      for (const n of activeNodes) {
-        const p = pos.get(n.id)!;
-        const ideal = idealPos.get(n.id)!;
-        const pull = hopMap.get(n.id) === 0 ? 0.08 : 0.035;
-        p.x += (ideal.x - p.x) * pull;
-        p.y += (ideal.y - p.y) * pull;
-      }
+      if (!moved) break;
     }
 
-    // Apply target positions to active nodes; background nodes remain quietly at home
     let minX = Infinity,
       maxX = -Infinity,
       minY = Infinity,
       maxY = -Infinity;
-
     for (const n of nodes) {
       const p = pos.get(n.id);
       if (p) {
         n.tx = p.x;
         n.ty = p.y;
-        minX = Math.min(minX, p.x - n.pillW / 2 - 28);
-        maxX = Math.max(maxX, p.x + n.pillW / 2 + 28);
-        minY = Math.min(minY, p.y - n.pillH / 2 - 28);
-        maxY = Math.max(maxY, p.y + n.pillH / 2 + 28);
+        minX = Math.min(minX, p.x - n.pillW / 2 - n.glyphReserve - 20);
+        maxX = Math.max(maxX, p.x + n.pillW / 2 + 24);
+        minY = Math.min(minY, p.y - n.pillH / 2 - 24);
+        maxY = Math.max(maxY, p.y + n.pillH / 2 + 24);
       } else {
         n.tx = n.homeX;
         n.ty = n.homeY;
@@ -651,23 +712,36 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
 
     if (activeNodes.length > 0 && isFinite(minX)) {
       computeFitBounds(minX, maxX, minY, maxY, {
-        topPad: 112,
+        topPad: 108,
         botPad: 108,
-        leftPad: 64,
-        rightPad: selectedRef.current ? 420 : 64,
-        maxZoom: 1.16,
+        leftPad: 56,
+        rightPad: selectedRef.current ? 420 : 56,
+        maxZoom: 1.15,
       });
     }
   };
 
-  // Update queryResult & animate nodes into spacious chain layout
+  useEffect(() => {
+    let cancelled = false;
+    if (typeof document !== 'undefined' && document.fonts && document.fonts.ready) {
+      document.fonts.ready.then(() => {
+        if (cancelled) return;
+        if (queryRef.current && queryRef.current.nodes.length > 0) {
+          applyQueryLayout(queryRef.current);
+        }
+      });
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
   useEffect(() => {
     queryRef.current = queryResult;
     chainStartTimeRef.current = performance.now();
     applyQueryLayout(queryResult);
   }, [queryResult]);
 
-  // Handle explicit camera actions from toolbar
   useEffect(() => {
     if (!cameraAction) return;
     if (cameraAction.type === 'fit') {
@@ -683,14 +757,38 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
     }
   }, [cameraAction]);
 
-  // Build organic widescreen force layout whenever graph changes
+  // Build or incrementally update force layout WITHOUT jumping settled nodes
   useEffect(() => {
+    const nextKey = graphStructureKey(graph);
+    const prevNodes = simNodesRef.current;
+
+    if (prevNodes.length > 0 && nextKey === structureKeyRef.current) {
+      const incomingMap = new Map(graph.nodes.map((n) => [n.id, n]));
+      for (const sn of prevNodes) {
+        const inc = incomingMap.get(sn.id);
+        if (inc) {
+          sn.title = inc.title;
+          sn.content = inc.content;
+          sn.degree = inc.degree;
+          sn.status = inc.status;
+          sn.updated_at = inc.updated_at;
+          sn.kind = inc.kind;
+          sn.project = inc.project;
+          sn.radius = Math.min(6.0 + Math.sqrt(inc.degree + 1) * 1.65, 11.0);
+        }
+      }
+      return;
+    }
+
+    const hadPrevious = prevNodes.length > 0;
+    const prevById = new Map<string, SimNode>(prevNodes.map((n) => [n.id, n]));
+    structureKeyRef.current = nextKey;
+
     const projects = Array.from(
       new Set(graph.nodes.map((n) => n.project || '默认项目'))
     ).sort();
     projectsRef.current = projects;
 
-    // Wide 16:9 organic cluster anchors (not a cramped pentagon)
     const projAnchors = new Map<string, { x: number; y: number }>();
     const pCount = Math.max(projects.length, 1);
     if (pCount === 1) {
@@ -729,22 +827,44 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
       });
     }
 
-    // Deterministic seeded hash
-    const hashStr = (s: string) => {
-      let h = 2166136261;
-      for (let i = 0; i < s.length; i++) {
-        h ^= s.charCodeAt(i);
-        h = Math.imul(h, 16777619);
-      }
-      return (h >>> 0) / 4294967295;
-    };
+    const isIncremental =
+      hadPrevious &&
+      graph.nodes.length > 0 &&
+      graph.nodes.some((n) => prevById.has(n.id));
 
+    const newIds = new Set<string>();
     const nodes: SimNode[] = graph.nodes.map((n, i) => {
       const proj = n.project || '默认项目';
       const anchor = projAnchors.get(proj) || { x: 0, y: 0 };
+      const radius = Math.min(6.0 + Math.sqrt(n.degree + 1) * 1.65, 11.0);
+      const existing = isIncremental ? prevById.get(n.id) : undefined;
+      if (existing) {
+        return {
+          ...n,
+          homeX: existing.homeX,
+          homeY: existing.homeY,
+          x: existing.x,
+          y: existing.y,
+          tx: existing.tx,
+          ty: existing.ty,
+          vx: 0,
+          vy: 0,
+          radius,
+          projIndex: Math.max(projects.indexOf(proj), 0),
+          alpha: existing.alpha,
+          pillW: existing.pillW,
+          pillH: existing.pillH,
+          pillTitle: existing.pillTitle,
+          pillFont: existing.pillFont,
+          pillLeftPad: existing.pillLeftPad,
+          pillTruncated: existing.pillTruncated,
+          glyphRadius: existing.glyphRadius,
+          glyphReserve: existing.glyphReserve,
+        };
+      }
+      newIds.add(n.id);
       const a = hashStr(n.id) * Math.PI * 2 + i * 2.39996;
       const r = 28 + Math.pow(hashStr(n.id + '_r'), 0.72) * 145;
-      const radius = Math.min(8.5 + Math.sqrt(n.degree + 1) * 2.4, 15.5);
       const ix = anchor.x + Math.cos(a) * r * 1.22;
       const iy = anchor.y + Math.sin(a) * r * 0.88;
       return {
@@ -762,7 +882,12 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
         alpha: 1,
         pillW: 180,
         pillH: 32,
-        pillTitle: truncateLabel(n.title, 16),
+        pillTitle: n.title,
+        pillFont: '500 12px ' + FONT_FAMILY,
+        pillLeftPad: 36,
+        pillTruncated: false,
+        glyphRadius: 8.8,
+        glyphReserve: 34,
       };
     });
 
@@ -784,15 +909,18 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
       }
     }
 
-    // Organic force-directed warm-up (210 ticks)
     const N = nodes.length;
-    for (let tick = 0; tick < 210; tick++) {
-      const cooling = Math.pow(1 - tick / 225, 1.15);
+    const ticks = isIncremental ? 45 : 210;
+    for (let tick = 0; tick < ticks; tick++) {
+      const cooling = Math.pow(1 - tick / (ticks + 15), 1.15);
 
       for (let i = 0; i < N; i++) {
         const a = nodes[i];
+        const aMovable = !isIncremental || newIds.has(a.id);
         for (let j = i + 1; j < N; j++) {
           const b = nodes[j];
+          const bMovable = !isIncremental || newIds.has(b.id);
+          if (!aMovable && !bMovable) continue;
           let dx = b.x - a.x;
           let dy = b.y - a.y;
           let distSq = dx * dx + dy * dy;
@@ -803,44 +931,52 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
           }
           const dist = Math.sqrt(distSq);
           const sameProj = a.projIndex === b.projIndex;
-          const minSep = sameProj ? 68 : 148;
-          const repulse = sameProj ? 4800 : 8600;
-          if (dist < 360) {
+          const minSep = sameProj ? 64 : 142;
+          const repulse = sameProj ? 4400 : 8200;
+          if (dist < 350) {
             let force = (repulse / (distSq + 220)) * cooling;
-            if (dist < minSep) {
-              force += (minSep - dist) * 0.085;
-            }
+            if (dist < minSep) force += (minSep - dist) * 0.085;
             const fx = (dx / dist) * force;
             const fy = (dy / dist) * force;
-            a.vx -= fx;
-            a.vy -= fy;
-            b.vx += fx;
-            b.vy += fy;
+            if (aMovable) {
+              a.vx -= fx;
+              a.vy -= fy;
+            }
+            if (bMovable) {
+              b.vx += fx;
+              b.vy += fy;
+            }
           }
         }
       }
 
-      // Edge springs (pull strongly related nodes naturally closer)
       for (const e of edges) {
         const a = e.sourceNode;
         const b = e.targetNode;
+        const aMovable = !isIncremental || newIds.has(a.id);
+        const bMovable = !isIncremental || newIds.has(b.id);
+        if (!aMovable && !bMovable) continue;
         const dx = b.x - a.x;
         const dy = b.y - a.y;
         const dist = Math.sqrt(dx * dx + dy * dy) || 1;
         const sameProj = a.projIndex === b.projIndex;
-        const ideal = sameProj ? 88 : 300;
+        const ideal = sameProj ? 86 : 290;
         const strength = (sameProj ? 0.028 : 0.004) * e.weight * cooling;
         const f = (dist - ideal) * strength;
         const fx = (dx / dist) * f;
         const fy = (dy / dist) * f;
-        a.vx += fx;
-        a.vy += fy;
-        b.vx -= fx;
-        b.vy -= fy;
+        if (aMovable) {
+          a.vx += fx;
+          a.vy += fy;
+        }
+        if (bMovable) {
+          b.vx -= fx;
+          b.vy -= fy;
+        }
       }
 
-      // Gentle anisotropic project gravity (wide organic clouds, not tight balls)
       for (const n of nodes) {
+        if (isIncremental && !newIds.has(n.id)) continue;
         const anchor = projAnchors.get(n.project || '默认项目') || { x: 0, y: 0 };
         n.vx += (anchor.x - n.x) * 0.017 * cooling;
         n.vy += (anchor.y - n.y) * 0.023 * cooling;
@@ -851,15 +987,17 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
       }
     }
 
-    // Save home positions
     for (const n of nodes) {
-      n.homeX = n.x;
-      n.homeY = n.y;
-      n.tx = n.x;
-      n.ty = n.y;
+      if (!isIncremental || newIds.has(n.id)) {
+        n.homeX = n.x;
+        n.homeY = n.y;
+        if (!queryRef.current || queryRef.current.nodes.length === 0) {
+          n.tx = n.x;
+          n.ty = n.y;
+        }
+      }
     }
 
-    // Pick top representative nodes per cluster for overview key labels
     const keyIds = new Set<string>();
     const byProj = new Map<string, SimNode[]>();
     for (const n of nodes) {
@@ -880,7 +1018,7 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
     simEdgesRef.current = edges;
     nodeMapRef.current = nodeMap;
 
-    if (nodes.length > 0) {
+    if (!isIncremental && nodes.length > 0) {
       if (queryRef.current && queryRef.current.nodes.length > 0) {
         applyQueryLayout(queryRef.current);
       } else {
@@ -892,7 +1030,6 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
     }
   }, [graph]);
 
-  // Main 60fps Canvas render & pointer loop
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -907,12 +1044,26 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
 
     const getSprite = (kind: MemoryKind, radius: number, dpr: number) => {
       const bucket = Math.round(radius * 2) / 2;
-      const key = `${themeRef.current}:${kind}:${bucket}:${dpr}`;
+      const key =
+        paletteRef.current +
+        ':' +
+        themeRef.current +
+        ':' +
+        kind +
+        ':' +
+        bucket +
+        ':' +
+        dpr;
       const cached = spriteCacheRef.current.get(key);
       if (cached) return cached;
       const spr = {
-        canvas: buildRingSprite(CANVAS_THEMES[themeRef.current], kind, bucket, dpr),
-        pad: 12,
+        canvas: buildRingSprite(
+          getCanvasTheme(themeRef.current, paletteRef.current),
+          kind,
+          bucket,
+          dpr
+        ),
+        pad: 10,
       };
       spriteCacheRef.current.set(key, spr);
       return spr;
@@ -930,34 +1081,28 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
     const hitTestNode = (wx: number, wy: number): SimNode | null => {
       const nodes = simNodesRef.current;
       const qr = queryRef.current;
-      const activeSet = qr && qr.nodes.length > 0
-        ? new Set(qr.nodes.map((n) => n.id))
-        : null;
+      const activeSet =
+        qr && qr.nodes.length > 0 ? new Set(qr.nodes.map((n) => n.id)) : null;
 
-      // Test active pill cards first when in query mode
       if (activeSet) {
         for (let i = nodes.length - 1; i >= 0; i--) {
           const n = nodes[i];
           if (!activeSet.has(n.id)) continue;
-          const hw = n.pillW / 2 + 4;
-          const hh = n.pillH / 2 + 4;
-          if (
-            wx >= n.x - hw &&
-            wx <= n.x + hw &&
-            wy >= n.y - hh &&
-            wy <= n.y + hh
-          ) {
+          const x1 = n.x - n.pillW / 2 - n.glyphReserve - 4;
+          const x2 = n.x + n.pillW / 2 + 4;
+          const y1 = n.y - n.pillH / 2 - 4;
+          const y2 = n.y + n.pillH / 2 + 4;
+          if (wx >= x1 && wx <= x2 && wy >= y1 && wy <= y2) {
             return n;
           }
         }
       }
 
-      // Then test standard circle nodes
       for (let i = nodes.length - 1; i >= 0; i--) {
         const n = nodes[i];
         const dx = wx - n.x;
         const dy = wy - n.y;
-        const hitR = Math.max(n.radius + 6, 15);
+        const hitR = Math.max(n.radius + 9, 16);
         if (dx * dx + dy * dy <= hitR * hitR) {
           return n;
         }
@@ -988,26 +1133,18 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
       const rect = canvas.getBoundingClientRect();
       const sx = e.clientX - rect.left;
       const sy = e.clientY - rect.top;
-      const dx = sx - lastPointerRef.current.x;
-      const dy = sy - lastPointerRef.current.y;
-      lastPointerRef.current = { x: sx, y: sy };
-
-      if (
-        Math.hypot(
-          sx - pointerDownPosRef.current.x,
-          sy - pointerDownPosRef.current.y
-        ) > 4
-      ) {
-        movedDuringDragRef.current = true;
-      }
+      const cam = camRef.current;
 
       if (dragNodeRef.current) {
+        const dx = sx - pointerDownPosRef.current.x;
+        const dy = sy - pointerDownPosRef.current.y;
+        if (Math.hypot(dx, dy) > 4) movedDuringDragRef.current = true;
         const world = screenToWorld(sx, sy);
         dragNodeRef.current.x = world.x;
         dragNodeRef.current.y = world.y;
         dragNodeRef.current.tx = world.x;
         dragNodeRef.current.ty = world.y;
-        if (!queryRef.current) {
+        if (!queryRef.current || queryRef.current.nodes.length === 0) {
           dragNodeRef.current.homeX = world.x;
           dragNodeRef.current.homeY = world.y;
         }
@@ -1016,11 +1153,21 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
       }
 
       if (isPanningRef.current) {
-        const cam = camRef.current;
+        const dx = sx - lastPointerRef.current.x;
+        const dy = sy - lastPointerRef.current.y;
+        if (
+          Math.hypot(
+            sx - pointerDownPosRef.current.x,
+            sy - pointerDownPosRef.current.y
+          ) > 4
+        ) {
+          movedDuringDragRef.current = true;
+        }
         cam.tx -= dx / cam.zoom;
         cam.ty -= dy / cam.zoom;
         cam.x = cam.tx;
         cam.y = cam.ty;
+        lastPointerRef.current = { x: sx, y: sy };
         canvas.style.cursor = 'grabbing';
         return;
       }
@@ -1032,18 +1179,20 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
     };
 
     const onPointerUp = (e: PointerEvent) => {
-      if (canvas.hasPointerCapture(e.pointerId)) {
-        canvas.releasePointerCapture(e.pointerId);
-      }
       const wasDraggingNode = dragNodeRef.current;
       dragNodeRef.current = null;
       isPanningRef.current = false;
+      try {
+        canvas.releasePointerCapture(e.pointerId);
+      } catch {
+        // ignore
+      }
 
       if (!movedDuringDragRef.current) {
         if (wasDraggingNode) {
-          onSelectNode(wasDraggingNode);
+          onSelectNodeRef.current(wasDraggingNode);
         } else {
-          onSelectNode(null);
+          onSelectNodeRef.current(null);
         }
       }
     };
@@ -1073,7 +1222,16 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
 
     const render = (now: number) => {
       const rect = canvas.getBoundingClientRect();
-      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const rawDpr = window.devicePixelRatio || 1;
+      const dpr = Math.min(rawDpr, 2);
+
+      if (Math.abs(rawDpr - lastDprRef.current) > 0.01) {
+        lastDprRef.current = rawDpr;
+        if (queryRef.current && queryRef.current.nodes.length > 0) {
+          applyQueryLayout(queryRef.current);
+        }
+      }
+
       const targetW = Math.max(1, Math.floor(rect.width * dpr));
       const targetH = Math.max(1, Math.floor(rect.height * dpr));
       if (canvas.width !== targetW || canvas.height !== targetH) {
@@ -1082,18 +1240,27 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
       }
 
       const cam = camRef.current;
-      cam.x += (cam.tx - cam.x) * 0.12;
-      cam.y += (cam.ty - cam.y) * 0.12;
-      cam.zoom += (cam.tz - cam.zoom) * 0.12;
+      if (Math.abs(cam.tx - cam.x) < 0.05) cam.x = cam.tx;
+      else cam.x += (cam.tx - cam.x) * 0.14;
+      if (Math.abs(cam.ty - cam.y) < 0.05) cam.y = cam.ty;
+      else cam.y += (cam.ty - cam.y) * 0.14;
+      if (Math.abs(cam.tz - cam.zoom) < 0.0005) cam.zoom = cam.tz;
+      else cam.zoom += (cam.tz - cam.zoom) * 0.14;
 
       const nodes = simNodesRef.current;
       const edges = simEdgesRef.current;
 
-      // Animate node positions smoothly toward target (home or query layout)
       for (const n of nodes) {
         if (dragNodeRef.current === n) continue;
-        n.x += (n.tx - n.x) * 0.13;
-        n.y += (n.ty - n.y) * 0.13;
+        const dx = n.tx - n.x;
+        const dy = n.ty - n.y;
+        if (Math.abs(dx) < 0.08 && Math.abs(dy) < 0.08) {
+          n.x = n.tx;
+          n.y = n.ty;
+        } else {
+          n.x += dx * 0.15;
+          n.y += dy * 0.15;
+        }
       }
 
       ctx.save();
@@ -1101,20 +1268,22 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
       const W = rect.width;
       const H = rect.height;
 
-      // 1. V3 fluid backdrop (pre-rendered, rebuilt on resize / theme change)
-      const th = CANVAS_THEMES[themeRef.current];
-      const bgKey = `${themeRef.current}:${targetW}x${targetH}`;
+      const th = getCanvasTheme(themeRef.current, paletteRef.current);
+      const sizeSuffix = ':' + targetW + 'x' + targetH;
+      const bgKey = paletteRef.current + ':' + themeRef.current + sizeSuffix;
       if (!backdropRef.current || backdropRef.current.key !== bgKey) {
         const prev = backdropRef.current;
-        if (prev && prev.key.endsWith(`:${targetW}x${targetH}`)) {
-          // theme changed at same size: cross-fade from the previous backdrop
+        if (prev && prev.key.endsWith(sizeSuffix)) {
           prevBackdropRef.current = { canvas: prev.canvas, since: now };
         }
-        backdropRef.current = { key: bgKey, canvas: buildBackdrop(th, W, H, dpr) };
+        backdropRef.current = {
+          key: bgKey,
+          canvas: buildBackdrop(th, W, H, dpr),
+        };
       }
       ctx.drawImage(backdropRef.current.canvas, 0, 0, W, H);
       if (prevBackdropRef.current) {
-        const t = (now - prevBackdropRef.current.since) / 260;
+        const t = (now - prevBackdropRef.current.since) / 240;
         if (t >= 1 || reduceMotion) {
           prevBackdropRef.current = null;
         } else {
@@ -1125,7 +1294,6 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
         }
       }
 
-      // World transform
       ctx.translate(W / 2, H / 2);
       ctx.scale(cam.zoom, cam.zoom);
       ctx.translate(-cam.x, -cam.y);
@@ -1142,7 +1310,14 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
       const seedOrder = new Map<string, number>();
       const activeEdgeMap = new Map<
         string,
-        { hop: number; from: string; to: string; label: string; kind: GraphEdge['kind']; weight: number }
+        {
+          hop: number;
+          from: string;
+          to: string;
+          label: string;
+          kind: GraphEdge['kind'];
+          weight: number;
+        }
       >();
 
       if (qr) {
@@ -1169,7 +1344,7 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
         }
       }
 
-      // 3. Soft Blurred Cluster Tints (no dashed circles!)
+      // 2. Cluster washes & bold cluster titles (overview only)
       const projGroups = new Map<string, SimNode[]>();
       for (const n of nodes) {
         const p = n.project || '默认项目';
@@ -1179,7 +1354,6 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
       }
 
       const placedOverviewBoxes: Box[] = [];
-
       projGroups.forEach((group, projName) => {
         if (group.length < 2) return;
         let sumX = 0,
@@ -1200,53 +1374,68 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
         const idx = Math.max(projectsRef.current.indexOf(projName), 0);
         const dimmed = hasChain || (pFilter && pFilter !== projName);
 
-        // Faint cluster tint (kept very subtle so the V3 washes dominate)
         ctx.save();
-        ctx.globalAlpha = dimmed ? 0.18 : 0.55;
-        const wash = ctx.createRadialGradient(cx, cy, maxR * 0.08, cx, cy, maxR * 1.18);
-        const tint = th.kinds[(['decision', 'todo', 'convention', 'pitfall', 'preference'] as MemoryKind[])[idx % 5]];
-        wash.addColorStop(0, hexA(tint.a, th.dark ? 0.07 : 0.06));
+        ctx.globalAlpha = dimmed ? 0.12 : 0.45;
+        const tint =
+          th.kinds[
+            (['decision', 'todo', 'convention', 'pitfall', 'preference'] as MemoryKind[])[
+              idx % 5
+            ]
+          ];
+        const wash = ctx.createRadialGradient(
+          cx,
+          cy,
+          maxR * 0.08,
+          cx,
+          cy,
+          maxR * 1.15
+        );
+        wash.addColorStop(0, hexA(tint.a, th.dark ? 0.06 : 0.05));
         wash.addColorStop(1, hexA(tint.b, 0));
         ctx.fillStyle = wash;
         ctx.beginPath();
-        ctx.arc(cx, cy, maxR * 1.18, 0, Math.PI * 2);
+        ctx.arc(cx, cy, maxR * 1.15, 0, Math.PI * 2);
         ctx.fill();
 
-        // Bold cluster name with gradient underline
         if (!hasChain) {
-          const fontSize = Math.max(15, Math.min(19, 17 / Math.sqrt(cam.zoom)));
-          ctx.font = `800 ${fontSize}px ${FONT_FAMILY}`;
-          const headerText = `${projName}`;
-          const countText = `${group.length}`;
+          const fontSize = Math.max(14, Math.min(18, 16 / Math.sqrt(cam.zoom)));
+          ctx.font = '700 ' + fontSize + 'px ' + FONT_FAMILY;
+          const headerText = projName;
+          const countText = String(group.length);
           const tw = ctx.measureText(headerText).width;
-          ctx.font = `600 ${fontSize * 0.66}px ${FONT_FAMILY}`;
+          ctx.font = '600 ' + fontSize * 0.68 + 'px ' + FONT_FAMILY;
           const cw = ctx.measureText(countText).width;
           const pw = tw + cw + 7;
           const hx = cx - pw / 2;
-          const baseY = minY - 44;
+          const baseY = minY - 40;
 
           ctx.textAlign = 'left';
           ctx.textBaseline = 'alphabetic';
-          ctx.font = `800 ${fontSize}px ${FONT_FAMILY}`;
+          ctx.font = '700 ' + fontSize + 'px ' + FONT_FAMILY;
           ctx.fillStyle = th.clusterText;
           ctx.fillText(headerText, hx, baseY);
-          ctx.font = `600 ${fontSize * 0.66}px ${FONT_FAMILY}`;
+          ctx.font = '600 ' + fontSize * 0.68 + 'px ' + FONT_FAMILY;
           ctx.fillStyle = th.clusterCount;
           ctx.fillText(countText, hx + tw + 7, baseY);
 
-          const ug = ctx.createLinearGradient(hx, 0, hx + Math.max(tw, 40), 0);
+          const ug = ctx.createLinearGradient(hx, 0, hx + Math.max(tw, 36), 0);
           ug.addColorStop(0, tint.a);
           ug.addColorStop(1, tint.b);
           ctx.fillStyle = ug;
-          drawRoundedRect(ctx, hx, baseY + 6, Math.max(tw * 0.62, 34), 3, 1.5);
+          drawRoundedRect(ctx, hx, baseY + 5, Math.max(tw * 0.56, 30), 2.5, 1.25);
           ctx.fill();
 
-          placedOverviewBoxes.push({ x1: hx, y1: baseY - fontSize, x2: hx + pw, y2: baseY + 10 });
+          placedOverviewBoxes.push({
+            x1: hx,
+            y1: baseY - fontSize,
+            x2: hx + pw,
+            y2: baseY + 9,
+          });
         }
         ctx.restore();
       });
 
-      // 4a. Background Edges (faint, gently curved)
+      // 3. Background Edges (hairline, refined)
       for (const e of edges) {
         const ae = activeEdgeMap.get(e.id);
         const isHoverEdge =
@@ -1268,34 +1457,83 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
         ctx.beginPath();
         ctx.moveTo(s.x, s.y);
         ctx.quadraticCurveTo(cpx, cpy, t.x, t.y);
-        if (e.kind === 'supersedes') {
-          ctx.setLineDash([4, 4]);
-        }
+        if (e.kind === 'supersedes') ctx.setLineDash([4, 4]);
         const fadeOut = hasChain || (hoverId && !isHoverEdge);
-        ctx.strokeStyle = fadeOut ? th.edgeFaded : sameProj ? th.edge : th.edgeCross;
-        ctx.lineWidth = fadeOut ? 0.75 : sameProj ? 1.05 : 0.85;
+        ctx.strokeStyle = fadeOut
+          ? th.edgeFaded
+          : sameProj
+          ? th.edge
+          : th.edgeCross;
+        ctx.lineWidth = fadeOut ? 0.55 : sameProj ? 0.85 : 0.6;
         ctx.stroke();
         ctx.setLineDash([]);
       }
 
-      // Collect card AABBs for edge-label collision avoidance
-      const cardBoxes: Box[] = [];
+      // 4. Non-chain Overview Nodes (drawn below active chain)
+      for (const n of nodes) {
+        const hop = hopMap.get(n.id);
+        if (hasChain && hop !== undefined) continue;
+
+        const isSelected = selected === n.id;
+        const isHovered = hoverId === n.id;
+        const filterMismatch =
+          (kFilter && n.kind !== kFilter) || (pFilter && n.project !== pFilter);
+
+        let targetAlpha = 1;
+        if (filterMismatch) targetAlpha = 0.1;
+        else if (hasChain) targetAlpha = 0.075;
+        else if (hoverId && !hoverNeighbors.has(n.id)) targetAlpha = 0.22;
+        if (n.status === 'superseded' && !isSelected) targetAlpha *= 0.65;
+        n.alpha += (targetAlpha - n.alpha) * 0.14;
+
+        const r = n.radius * (isSelected ? 1.18 : isHovered ? 1.14 : 1);
+        const spr = getSprite(n.kind, r, dpr);
+        const drawSize = (Math.round(r * 2) / 2 + spr.pad) * 2;
+
+        ctx.save();
+        ctx.globalAlpha = n.alpha;
+
+        if ((isHovered || isSelected) && !hasChain) {
+          const haloColor = th.kinds[n.kind].a;
+          const haloR = r * 2.5;
+          const hGrad = ctx.createRadialGradient(n.x, n.y, r * 0.5, n.x, n.y, haloR);
+          hGrad.addColorStop(0, hexA(haloColor, th.dark ? 0.36 : 0.22));
+          hGrad.addColorStop(1, hexA(haloColor, 0));
+          ctx.fillStyle = hGrad;
+          ctx.beginPath();
+          ctx.arc(n.x, n.y, haloR, 0, Math.PI * 2);
+          ctx.fill();
+        }
+
+        ctx.drawImage(
+          spr.canvas,
+          n.x - drawSize / 2,
+          n.y - drawSize / 2,
+          drawSize,
+          drawSize
+        );
+        ctx.restore();
+      }
+
+      const chainObstacleBoxes: Box[] = [];
       if (hasChain) {
         for (const n of nodes) {
           if (!hopMap.has(n.id)) continue;
-          cardBoxes.push({
-            x1: n.x - n.pillW / 2 - 4,
-            y1: n.y - n.pillH / 2 - 4,
-            x2: n.x + n.pillW / 2 + 4,
-            y2: n.y + n.pillH / 2 + 4,
+          chainObstacleBoxes.push({
+            x1: n.x - n.pillW / 2 - n.glyphReserve - 6,
+            y1: n.y - n.pillH / 2 - 6,
+            x2: n.x + n.pillW / 2 + 6,
+            y2: n.y + n.pillH / 2 + 6,
           });
         }
       }
 
-      // 4b. Active Chain & Hovered Edges with glowing paths & flowing light comets
+      // 5. Active Chain & Hovered Edges (refined thin 2.0-2.6px core + soft glow)
       const edgeLabelCandidates: Array<{
-        from: SimNode;
-        to: SimNode;
+        x0: number;
+        y0: number;
+        x1: number;
+        y1: number;
         cpx: number;
         cpy: number;
         text: string;
@@ -1317,66 +1555,86 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
           ? nodeMapRef.current.get(ae.to) || e.targetNode
           : e.targetNode;
 
-        const mx = (fromNode.x + toNode.x) / 2;
-        const my = (fromNode.y + toNode.y) / 2;
-        const dx = toNode.x - fromNode.x;
-        const dy = toNode.y - fromNode.y;
+        let x0 = fromNode.x;
+        let y0 = fromNode.y;
+        let x1 = toNode.x;
+        let y1 = toNode.y;
+        const sameCol = Boolean(ae && Math.abs(toNode.x - fromNode.x) <= 20);
+        if (ae) {
+          if (sameCol) {
+            x0 = fromNode.x - fromNode.pillW / 2 - fromNode.glyphRadius - 12;
+            x1 = toNode.x - toNode.pillW / 2 - toNode.glyphRadius - 12;
+          } else if (toNode.x > fromNode.x + 20) {
+            x0 = fromNode.x + fromNode.pillW / 2;
+            x1 = toNode.x - toNode.pillW / 2 - toNode.glyphRadius - 10;
+          } else if (fromNode.x > toNode.x + 20) {
+            x0 = fromNode.x - fromNode.pillW / 2 - fromNode.glyphRadius - 10;
+            x1 = toNode.x + toNode.pillW / 2;
+          }
+        }
+
+        const mx = (x0 + x1) / 2;
+        const my = (y0 + y1) / 2;
+        const dx = x1 - x0;
+        const dy = y1 - y0;
         const dist = Math.hypot(dx, dy) || 1;
-        const curve = Math.sign(e.curveOffset || 1) * Math.min(26, dist * 0.08);
-        const cpx = mx - (dy / dist) * curve;
-        const cpy = my + (dx / dist) * curve;
+        const curve = Math.sign(e.curveOffset || 1) * Math.min(20, dist * 0.07);
+        const cpx = sameCol
+          ? Math.min(x0, x1) - Math.min(54, 24 + Math.abs(dy) * 0.16)
+          : mx - (dy / dist) * curve;
+        const cpy = sameCol ? my : my + (dx / dist) * curve;
 
         const hop = ae ? ae.hop : 1;
-        const edgeDelay = hop === 1 ? 150 : 460;
-        const reveal = ae ? Math.min(Math.max((elapsed - edgeDelay) / 340, 0), 1) : 1;
+        const edgeDelay = hop === 1 ? 120 : 360;
+        const reveal = ae
+          ? Math.min(Math.max((elapsed - edgeDelay) / 300, 0), 1)
+          : 1;
         if (reveal <= 0.01) continue;
-
 
         const fromG = th.kinds[fromNode.kind];
         const toG = th.kinds[toNode.kind];
-        const band = ctx.createLinearGradient(fromNode.x, fromNode.y, toNode.x, toNode.y);
+        const band = ctx.createLinearGradient(x0, y0, x1, y1);
         band.addColorStop(0, fromG.a);
         band.addColorStop(0.5, fromG.b);
         band.addColorStop(1, toG.b);
-        const bandW = ae ? (hop === 1 ? 7.5 : hop === 2 ? 5 : 6.5) : 3;
+        const coreW = ae ? (hop === 1 ? 2.6 : 2.0) : 1.9;
 
         ctx.save();
         ctx.lineCap = 'round';
-        // Neon glow only in dark theme
-        if (th.dark && ae) {
+
+        if (ae) {
           ctx.beginPath();
-          ctx.moveTo(fromNode.x, fromNode.y);
-          ctx.quadraticCurveTo(cpx, cpy, toNode.x, toNode.y);
-          ctx.strokeStyle = hexA(fromG.a, 0.22);
-          ctx.lineWidth = bandW * 2.6;
+          ctx.moveTo(x0, y0);
+          ctx.quadraticCurveTo(cpx, cpy, x1, y1);
+          ctx.strokeStyle = hexA(fromG.a, th.dark ? 0.18 : 0.10);
+          ctx.lineWidth = coreW * 3.2;
           ctx.globalAlpha = reveal;
           ctx.stroke();
         }
-        // Flowing gradient band
+
         ctx.beginPath();
-        ctx.moveTo(fromNode.x, fromNode.y);
-        ctx.quadraticCurveTo(cpx, cpy, toNode.x, toNode.y);
-        if (e.kind === 'supersedes') ctx.setLineDash([7, 5]);
+        ctx.moveTo(x0, y0);
+        ctx.quadraticCurveTo(cpx, cpy, x1, y1);
+        if (e.kind === 'supersedes') ctx.setLineDash([6, 4]);
         ctx.strokeStyle = band;
-        ctx.lineWidth = bandW;
-        ctx.globalAlpha = (ae ? (hop === 2 ? 0.72 : 0.92) : 0.7) * reveal;
+        ctx.lineWidth = coreW;
+        ctx.globalAlpha = (ae ? (hop === 2 ? 0.78 : 0.94) : 0.75) * reveal;
         ctx.stroke();
         ctx.setLineDash([]);
 
-        // Animated flowing light pulse along the curve
         if (ae && reveal > 0.35 && !reduceMotion) {
-          const period = hop === 1 ? 1900 : 2400;
+          const period = hop === 1 ? 2100 : 2600;
           const t = ((elapsed - edgeDelay) % period) / period;
           const inv = 1 - t;
-          const px = inv * inv * fromNode.x + 2 * inv * t * cpx + t * t * toNode.x;
-          const py = inv * inv * fromNode.y + 2 * inv * t * cpy + t * t * toNode.y;
+          const px = inv * inv * x0 + 2 * inv * t * cpx + t * t * x1;
+          const py = inv * inv * y0 + 2 * inv * t * cpy + t * t * y1;
 
-          const haloR = hop === 1 ? 10 : 7;
-          const pGrad = ctx.createRadialGradient(px, py, 0.5, px, py, haloR);
+          const haloR = hop === 1 ? 6.5 : 5;
+          const pGrad = ctx.createRadialGradient(px, py, 0.4, px, py, haloR);
           pGrad.addColorStop(0, '#FFFFFF');
-          pGrad.addColorStop(0.38, fromG.a);
+          pGrad.addColorStop(0.4, fromG.a);
           pGrad.addColorStop(1, hexA(fromG.a, 0));
-          ctx.globalAlpha = hop === 1 ? 0.92 : 0.62;
+          ctx.globalAlpha = hop === 1 ? 0.88 : 0.6;
           ctx.fillStyle = pGrad;
           ctx.beginPath();
           ctx.arc(px, py, haloR, 0, Math.PI * 2);
@@ -1384,32 +1642,23 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
 
           ctx.fillStyle = '#FFFFFF';
           ctx.beginPath();
-          ctx.arc(px, py, hop === 1 ? 2.4 : 1.8, 0, Math.PI * 2);
+          ctx.arc(px, py, hop === 1 ? 1.7 : 1.3, 0, Math.PI * 2);
           ctx.fill();
-        }
-        // White beads riding the gradient band
-        if (ae && reveal > 0.5) {
-          const beads = hop === 1 ? 3 : 2;
-          for (let bi = 1; bi <= beads; bi++) {
-            const t = bi / (beads + 1);
-            const inv = 1 - t;
-            const bx = inv * inv * fromNode.x + 2 * inv * t * cpx + t * t * toNode.x;
-            const by = inv * inv * fromNode.y + 2 * inv * t * cpy + t * t * toNode.y;
-            ctx.globalAlpha = 0.9 * reveal;
-            ctx.fillStyle = th.dark ? 'rgba(255,255,255,0.92)' : 'rgba(255,255,255,0.95)';
-            ctx.beginPath();
-            ctx.arc(bx, by, hop === 1 ? 1.9 : 1.5, 0, Math.PI * 2);
-            ctx.fill();
-          }
         }
         ctx.restore();
 
         const isHoveredChainEdge =
-          Boolean(hoverId) && (fromNode.id === hoverId || toNode.id === hoverId);
-        if (reveal > 0.6 && (hop === 1 || hop === 2 || isHoverEdge || isHoveredChainEdge)) {
+          Boolean(hoverId) &&
+          (fromNode.id === hoverId || toNode.id === hoverId);
+        if (
+          reveal > 0.6 &&
+          (hop === 1 || hop === 2 || isHoverEdge || isHoveredChainEdge)
+        ) {
           edgeLabelCandidates.push({
-            from: fromNode,
-            to: toNode,
+            x0,
+            y0,
+            x1,
+            y1,
             cpx,
             cpy,
             text: e.label,
@@ -1420,212 +1669,302 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
         }
       }
 
-      // 5a. Draw Background / Overview Circle Nodes (using cached sprites!)
-      for (const n of nodes) {
-        const hop = hopMap.get(n.id);
-        if (hasChain && hop !== undefined) continue; // drawn as refined pill cards in 5b
-
-        const isSelected = selected === n.id;
-        const isHovered = hoverId === n.id;
-        const filterMismatch =
-          (kFilter && n.kind !== kFilter) || (pFilter && n.project !== pFilter);
-
-        let targetAlpha = 1;
-        if (filterMismatch) {
-          targetAlpha = 0.1;
-        } else if (hasChain) {
-          targetAlpha = 0.09;
-        } else if (hoverId && !hoverNeighbors.has(n.id)) {
-          targetAlpha = 0.24;
-        }
-        if (n.status === 'superseded' && !isSelected) {
-          targetAlpha *= 0.65;
-        }
-        n.alpha += (targetAlpha - n.alpha) * 0.14;
-
-        const r = n.radius * (isSelected ? 1.18 : isHovered ? 1.14 : 1);
-        const spr = getSprite(n.kind, r, dpr);
-        const drawSize = (Math.round(r * 2) / 2 + spr.pad) * 2;
-
-        ctx.save();
-        ctx.globalAlpha = n.alpha;
-
-        // Soft hover/selected halo
-        if ((isHovered || isSelected) && !hasChain) {
-          const haloColor = th.kinds[n.kind].a;
-          const haloR = r * 2.6;
-          const hGrad = ctx.createRadialGradient(n.x, n.y, r * 0.6, n.x, n.y, haloR);
-          hGrad.addColorStop(0, hexA(haloColor, th.dark ? 0.42 : 0.26));
-          hGrad.addColorStop(1, hexA(haloColor, 0));
-          ctx.fillStyle = hGrad;
-          ctx.beginPath();
-          ctx.arc(n.x, n.y, haloR, 0, Math.PI * 2);
-          ctx.fill();
-        }
-
-        ctx.drawImage(
-          spr.canvas,
-          n.x - drawSize / 2,
-          n.y - drawSize / 2,
-          drawSize,
-          drawSize
-        );
-        ctx.restore();
-      }
-
-      // 5b. Draw Highlighted Chain Nodes as V3 shaped nodes + numbered label pills
       const chainOrder = new Map<string, number>();
+      const orderedChainNodes: SimNode[] = [];
       if (qr && hasChain) {
-        const ordered = [...qr.nodes].sort((a, b) => a.hop - b.hop || (seedOrder.get(a.id) ?? 99) - (seedOrder.get(b.id) ?? 99));
+        const ordered = [...qr.nodes].sort(
+          (a, b) =>
+            a.hop - b.hop ||
+            (seedOrder.get(a.id) ?? 99) - (seedOrder.get(b.id) ?? 99)
+        );
         ordered.forEach((qn, i) => chainOrder.set(qn.id, i + 1));
+        for (const n of nodes) {
+          if (hopMap.has(n.id)) orderedChainNodes.push(n);
+        }
+        orderedChainNodes.sort(
+          (a, b) => (hopMap.get(b.id) ?? 9) - (hopMap.get(a.id) ?? 9)
+        );
       }
-      if (hasChain) {
-        // Draw hop 2 -> hop 1 -> hop 0 so primary matches sit cleanly on top
-        const chainNodes = nodes
-          .filter((n) => hopMap.has(n.id))
-          .sort((a, b) => (hopMap.get(b.id) ?? 9) - (hopMap.get(a.id) ?? 9));
 
-        for (const n of chainNodes) {
-          const hop = hopMap.get(n.id) ?? 2;
+      const chainReveal = (n: SimNode) => {
+        const hop = hopMap.get(n.id) ?? 2;
+        const delay =
+          hop === 0 ? (seedOrder.get(n.id) ?? 0) * 90 : hop === 1 ? 240 : 460;
+        const localT = Math.max(0, elapsed - delay);
+        const reveal = Math.min(localT / 260, 1);
+        return {
+          hop,
+          localT,
+          ease: 1 - Math.pow(1 - reveal, 3),
+        };
+      };
+
+      // 6. Chain Shaped Nodes (drawn AFTER edges, BEFORE edge labels & pills)
+      if (hasChain) {
+        for (const n of orderedChainNodes) {
+          const { hop, ease } = chainReveal(n);
+          if (ease <= 0.01) continue;
           const isSelected = selected === n.id;
           const isHovered = hoverId === n.id;
+          const scale =
+            0.9 + 0.1 * ease * (isHovered || isSelected ? 1.04 : 1);
+          const kg = th.kinds[n.kind];
+          const nr = n.glyphRadius;
+          const nx = -n.pillW / 2 - nr - 10;
 
-          let delay = 0;
-          if (hop === 0) {
-            delay = (seedOrder.get(n.id) ?? 0) * 110;
-          } else if (hop === 1) {
-            delay = 310;
-          } else {
-            delay = 600;
+          ctx.save();
+          ctx.translate(n.x, n.y);
+          ctx.scale(scale, scale);
+          ctx.globalAlpha = ease;
+
+          const rings = hop === 0 ? 2 : 1;
+          for (let ri = rings; ri >= 1; ri--) {
+            traceShape(ctx, n.kind, nx, 0, nr + 3.5 + ri * 4.0);
+            ctx.strokeStyle = hexA(kg.a, ri === 1 ? 0.30 : 0.14);
+            ctx.lineWidth = 1.0;
+            ctx.stroke();
           }
-          const localT = Math.max(0, elapsed - delay);
-          const reveal = Math.min(localT / 300, 1);
-          const ease = 1 - Math.pow(1 - reveal, 3);
+
+          if (th.dark) {
+            ctx.save();
+            ctx.shadowColor = hexA(kg.b, 0.72);
+            ctx.shadowBlur = 12;
+            traceShape(ctx, n.kind, nx, 0, nr);
+            ctx.fillStyle = kg.a;
+            ctx.fill();
+            ctx.restore();
+          }
+
+          traceShape(ctx, n.kind, nx, 0, nr);
+          ctx.fillStyle = kindGradient(ctx, th, n.kind, nx, 0, nr);
+          ctx.fill();
+
+          ctx.beginPath();
+          ctx.arc(
+            nx,
+            n.kind === 'pitfall' ? nr * 0.18 : 0,
+            Math.max(2.0, nr * 0.25),
+            0,
+            Math.PI * 2
+          );
+          ctx.fillStyle = '#FFFFFF';
+          ctx.fill();
+          ctx.restore();
+        }
+      }
+
+      // 7. Edge Reason Labels (midpoint offset along normal; collision-checked against all pills/nodes)
+      if (edgeLabelCandidates.length > 0) {
+        edgeLabelCandidates.sort((a, b) => b.priority - a.priority);
+        const placedEdgeLabels: Box[] = [];
+        const tSamples = [0.5, 0.42, 0.58, 0.35, 0.65];
+        const normalOffsets = [0, -14, 14, -26, 26];
+
+        for (const item of edgeLabelCandidates) {
+          if (!item.isHover && placedEdgeLabels.length >= 10) break;
+          const fontSize = 10.5;
+          const font = '500 ' + fontSize + 'px ' + FONT_FAMILY;
+          ctx.font = font;
+
+          const dx = item.x1 - item.x0;
+          const dy = item.y1 - item.y0;
+          const len = Math.hypot(dx, dy) || 1;
+          const nx = -dy / len;
+          const ny = dx / len;
+
+          const maxWidths = [128, 86];
+          let chosen: Box | null = null;
+          let chosenText = '';
+          let chosenPw = 0;
+          const ph = 18;
+
+          outer: for (const mw of maxWidths) {
+            const ell = ellipsizeToWidth(ctx, item.text, font, mw);
+            const pw = Math.ceil(ell.width + 14);
+            for (const t of tSamples) {
+              const inv = 1 - t;
+              const bx =
+                inv * inv * item.x0 + 2 * inv * t * item.cpx + t * t * item.x1;
+              const by =
+                inv * inv * item.y0 + 2 * inv * t * item.cpy + t * t * item.y1;
+              for (const noff of normalOffsets) {
+                const px = bx + nx * noff;
+                const py = by + ny * noff;
+                const box: Box = {
+                  x1: px - pw / 2,
+                  y1: py - ph / 2,
+                  x2: px + pw / 2,
+                  y2: py + ph / 2,
+                };
+                if (chainObstacleBoxes.some((cb) => boxesOverlap(box, cb, 5))) {
+                  continue;
+                }
+                if (placedEdgeLabels.some((lb) => boxesOverlap(box, lb, 5))) {
+                  continue;
+                }
+                chosen = box;
+                chosenText = ell.text;
+                chosenPw = pw;
+                break outer;
+              }
+            }
+          }
+
+          if (!chosen) continue;
+          placedEdgeLabels.push(chosen);
+
+          ctx.save();
+          drawRoundedRect(ctx, chosen.x1, chosen.y1, chosenPw, ph, ph / 2);
+          ctx.fillStyle = th.chainLabelBg;
+          ctx.fill();
+          ctx.strokeStyle = th.panelBorder;
+          ctx.lineWidth = 0.85;
+          ctx.stroke();
+
+          const rg = ctx.createLinearGradient(chosen.x1, 0, chosen.x2, 0);
+          rg.addColorStop(0, item.color);
+          rg.addColorStop(1, hexA(item.color, 0.3));
+          ctx.fillStyle = rg;
+          drawRoundedRect(
+            ctx,
+            chosen.x1 + chosenPw * 0.24,
+            chosen.y2 - 2.0,
+            chosenPw * 0.52,
+            1.5,
+            0.75
+          );
+          ctx.fill();
+
+          ctx.font = font;
+          ctx.fillStyle = item.isHover ? th.chainText : th.text2;
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(
+            chosenText,
+            chosen.x1 + chosenPw / 2,
+            chosen.y1 + ph / 2 - 0.5
+          );
+          ctx.restore();
+        }
+      }
+
+      // 8. Chain Pills (drawn LAST so pills are NEVER covered by nodes or edges!)
+      let hoveredTruncatedNode: SimNode | null = null;
+      if (hasChain) {
+        for (const n of orderedChainNodes) {
+          const { hop, localT, ease } = chainReveal(n);
           if (ease <= 0.01) continue;
 
-          const scale = 0.88 + 0.12 * ease * (isHovered || isSelected ? 1.03 : 1);
+          const isSelected = selected === n.id;
+          const isHovered = hoverId === n.id;
+          if (isHovered && n.pillTruncated) hoveredTruncatedNode = n;
+
+          const scale =
+            0.9 + 0.1 * ease * (isHovered || isSelected ? 1.03 : 1);
           const w = n.pillW;
           const h = n.pillH;
           const x = -w / 2;
           const y = -h / 2;
           const radius = h / 2;
+          const kg = th.kinds[n.kind];
+          const order = chainOrder.get(n.id) ?? 0;
 
           ctx.save();
           ctx.translate(n.x, n.y);
           ctx.scale(scale, scale);
-          ctx.globalAlpha = ease * (hop === 2 && !isHovered && !isSelected ? 0.94 : 1);
+          ctx.globalAlpha = ease;
 
-          // Expanding soft ripple on initial primary seed reveal
-          if (hop === 0 && localT < 900) {
-            const prog = localT / 900;
-            const pad = 6 + prog * 22;
-            drawRoundedRect(ctx, x - pad, y - pad * 0.65, w + pad * 2, h + pad * 1.3, radius + pad * 0.65);
-            ctx.strokeStyle = hexA(th.kinds[n.kind].a, (1 - prog) * 0.42);
-            ctx.lineWidth = 2;
+          if (hop === 0 && localT < 800 && !reduceMotion) {
+            const prog = localT / 800;
+            const pad = 4 + prog * 18;
+            drawRoundedRect(
+              ctx,
+              x - pad,
+              y - pad * 0.6,
+              w + pad * 2,
+              h + pad * 1.2,
+              radius + pad * 0.6
+            );
+            ctx.strokeStyle = hexA(kg.a, (1 - prog) * 0.36);
+            ctx.lineWidth = 1.5;
             ctx.stroke();
           }
 
-          // Feather-soft colored outer glow for primary matches & hovered/selected cards (no shadowBlur!)
-          if (hop === 0 || isSelected || isHovered) {
-            const breath = 1 + Math.sin(now / 620 + n.projIndex) * 0.04;
-            const baseR = h * 1.45 * breath;
-            const stretchX = (w * 0.68) / baseR;
-            ctx.save();
-            ctx.scale(Math.max(stretchX, 1), 1);
-            const g = ctx.createRadialGradient(0, 0, h * 0.25, 0, 0, baseR);
-            g.addColorStop(0, hexA(th.kinds[n.kind].a, hop === 0 || isSelected ? 0.20 : 0.13));
-            g.addColorStop(0.45, hexA(th.kinds[n.kind].a, hop === 0 || isSelected ? 0.08 : 0.04));
-            g.addColorStop(1, hexA(th.kinds[n.kind].a, 0));
-            ctx.fillStyle = g;
-            ctx.beginPath();
-            ctx.arc(0, 0, baseR, 0, Math.PI * 2);
+          if (!th.dark) {
+            drawRoundedRect(ctx, x, y + 2, w, h, radius);
+            ctx.fillStyle = th.shadow;
             ctx.fill();
-            ctx.restore();
           }
 
-          // V3 chain label: pill with gradient border + numbered gradient badge
-          const kg = th.kinds[n.kind];
-          const order = chainOrder.get(n.id) ?? 0;
           const borderGrad = ctx.createLinearGradient(x, y, x + w, y + h);
           borderGrad.addColorStop(0, kg.a);
           borderGrad.addColorStop(1, kg.b);
-
-          if (!th.dark) {
-            drawRoundedRect(ctx, x, y + 2.5, w, h, radius);
-            ctx.fillStyle = 'rgba(20, 20, 40, 0.07)';
-            ctx.fill();
-          }
 
           drawRoundedRect(ctx, x, y, w, h, radius);
           ctx.fillStyle = th.chainLabelBg;
           ctx.fill();
 
-          const bw = hop === 0 || isSelected ? 1.8 : isHovered ? 1.5 : 1.2;
-          ctx.lineWidth = bw;
+          ctx.lineWidth = hop === 0 || isSelected ? 1.5 : isHovered ? 1.35 : 1.05;
           ctx.strokeStyle = borderGrad;
-          ctx.globalAlpha *= hop === 2 && !isHovered && !isSelected ? 0.8 : 1;
           ctx.stroke();
 
-          // Numbered gradient badge
-          const badgeR = h * 0.34;
+          const badgeR = h * 0.33;
           const badgeX = x + h * 0.5;
           ctx.beginPath();
           ctx.arc(badgeX, 0, badgeR, 0, Math.PI * 2);
           ctx.fillStyle = borderGrad;
           ctx.fill();
-          ctx.font = `700 ${Math.round(badgeR * 1.15)}px ${FONT_FAMILY}`;
+          ctx.font = '700 ' + Math.round(badgeR * 1.15) + 'px ' + FONT_FAMILY;
           ctx.fillStyle = '#FFFFFF';
           ctx.textAlign = 'center';
           ctx.textBaseline = 'middle';
           ctx.fillText(String(order), badgeX, 0.5);
 
-          // Title text
-          const fontSize = hop === 0 ? 13 : hop === 1 ? 12 : 11.5;
-          ctx.font = `${hop === 0 ? 650 : 550} ${fontSize}px ${FONT_FAMILY}`;
+          const textX = x + n.pillLeftPad;
+          const availW = w - n.pillLeftPad - 10;
+          ctx.save();
+          ctx.beginPath();
+          ctx.rect(textX - 1, y + 1, Math.max(10, availW), h - 2);
+          ctx.clip();
+          ctx.font = n.pillFont;
           ctx.fillStyle = th.chainText;
           ctx.textAlign = 'left';
           ctx.textBaseline = 'middle';
-          ctx.fillText(n.pillTitle, badgeX + badgeR + 8, 0.5);
-
-          // Filled gradient shaped node with white centre dot and outer rings
-          {
-            const kg0 = th.kinds[n.kind];
-            const nr = hop === 0 ? 15 : hop === 1 ? 12.5 : 10.5;
-            const nx = -w / 2 - nr - 12;
-            ctx.save();
-            ctx.globalAlpha = ease;
-            const rings = hop === 0 ? 2 : 1;
-            for (let ri = rings; ri >= 1; ri--) {
-              traceShape(ctx, n.kind, nx, 0, nr + 5 + ri * 5.5);
-              ctx.strokeStyle = hexA(kg0.a, ri === 1 ? 0.32 : 0.16);
-              ctx.lineWidth = 1.2;
-              ctx.stroke();
-            }
-            if (th.dark) {
-              ctx.save();
-              ctx.shadowColor = hexA(kg0.b, 0.85);
-              ctx.shadowBlur = 18;
-              traceShape(ctx, n.kind, nx, 0, nr);
-              ctx.fillStyle = kg0.a;
-              ctx.fill();
-              ctx.restore();
-            }
-            traceShape(ctx, n.kind, nx, 0, nr);
-            ctx.fillStyle = kindGradient(ctx, th, n.kind, nx, 0, nr);
-            ctx.fill();
-            ctx.beginPath();
-            ctx.arc(nx, n.kind === 'pitfall' ? nr * 0.18 : 0, Math.max(2.6, nr * 0.26), 0, Math.PI * 2);
-            ctx.fillStyle = '#FFFFFF';
-            ctx.fill();
-            ctx.restore();
-          }
-
+          ctx.fillText(n.pillTitle, textX, 0.5);
+          ctx.restore();
 
           ctx.restore();
         }
       }
 
-      // 6. Overview Key Labels (non-overlapping, zoom-progressive + hover)
+      // 8b. Full-text hover tooltip when hovering a truncated chain pill
+      if (hoveredTruncatedNode) {
+        const n = hoveredTruncatedNode;
+        const tipFont = '500 12px ' + FONT_FAMILY;
+        ctx.font = tipFont;
+        const tw = ctx.measureText(n.title).width;
+        const pw = Math.ceil(tw + 22);
+        const ph = 28;
+        const tx = n.x - pw / 2;
+        const ty = n.y - n.pillH / 2 - ph - 8;
+
+        ctx.save();
+        drawRoundedRect(ctx, tx, ty, pw, ph, 10);
+        ctx.fillStyle = th.chainLabelBg;
+        ctx.fill();
+        ctx.strokeStyle = hexA(th.kinds[n.kind].a, 0.55);
+        ctx.lineWidth = 1.1;
+        ctx.stroke();
+
+        ctx.font = tipFont;
+        ctx.fillStyle = th.chainText;
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillText(n.title, tx + pw / 2, ty + ph / 2 + 0.5);
+        ctx.restore();
+      }
+
+      // 9. Overview Key Labels
       if (!hasChain) {
         const labelCandidates: Array<{ node: SimNode; priority: number }> = [];
         for (const n of nodes) {
@@ -1650,7 +1989,6 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
 
         labelCandidates.sort((a, b) => b.priority - a.priority);
 
-        // Add node circle footprints so labels don't sit on top of other circles
         const nodeObstacleBoxes: Box[] = nodes.map((n) => ({
           x1: n.x - n.radius - 2,
           y1: n.y - n.radius - 2,
@@ -1658,7 +1996,7 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
           y2: n.y + n.radius + 2,
         }));
 
-        const fontSize = Math.max(10.5, Math.min(12, 11.2 / Math.sqrt(cam.zoom)));
+        const fontSize = Math.max(10.5, Math.min(11.8, 11 / Math.sqrt(cam.zoom)));
         const placedCountPerProj = new Map<number, number>();
         const maxPerProj = cam.zoom > 1.25 ? 8 : cam.zoom > 0.95 ? 4 : 3;
 
@@ -1668,13 +2006,16 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
           const pCnt = placedCountPerProj.get(n.projIndex) || 0;
           if (!isForced && pCnt >= maxPerProj) continue;
 
-          const text = truncateLabel(n.title, isForced ? 20 : 15);
-          ctx.font = `${isForced ? 600 : 500} ${fontSize}px ${FONT_FAMILY}`;
-          const tw = ctx.measureText(text).width;
-          const pw = tw + 14;
-          const ph = fontSize + 8;
+          const font = (isForced ? 600 : 500) + ' ' + fontSize + 'px ' + FONT_FAMILY;
+          const ell = ellipsizeToWidth(
+            ctx,
+            n.title,
+            font,
+            isForced ? 220 : 152
+          );
+          const pw = Math.ceil(ell.width + 16);
+          const ph = Math.ceil(fontSize + 8);
 
-          // Try below, above, right, left
           const offsets = [
             { x: n.x - pw / 2, y: n.y + n.radius + 6 },
             { x: n.x - pw / 2, y: n.y - n.radius - ph - 6 },
@@ -1684,20 +2025,35 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
 
           let chosen: Box | null = null;
           for (const pos of offsets) {
-            const box: Box = { x1: pos.x, y1: pos.y, x2: pos.x + pw, y2: pos.y + ph };
-            const hitsLabel = placedOverviewBoxes.some((b) => boxesOverlap(box, b, 5));
-            if (hitsLabel) continue;
-            const hitsNode =
+            const box: Box = {
+              x1: pos.x,
+              y1: pos.y,
+              x2: pos.x + pw,
+              y2: pos.y + ph,
+            };
+            if (placedOverviewBoxes.some((b) => boxesOverlap(box, b, 5))) {
+              continue;
+            }
+            if (
               !isForced &&
-              nodeObstacleBoxes.some((b, idx) => nodes[idx].id !== n.id && boxesOverlap(box, b, 2));
-            if (hitsNode) continue;
+              nodeObstacleBoxes.some(
+                (b, idx) => nodes[idx].id !== n.id && boxesOverlap(box, b, 2)
+              )
+            ) {
+              continue;
+            }
             chosen = box;
             break;
           }
 
           if (!chosen && isForced) {
             const pos = offsets[0];
-            chosen = { x1: pos.x, y1: pos.y, x2: pos.x + pw, y2: pos.y + ph };
+            chosen = {
+              x1: pos.x,
+              y1: pos.y,
+              x2: pos.x + pw,
+              y2: pos.y + ph,
+            };
           }
           if (!chosen) continue;
 
@@ -1709,81 +2065,31 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
           ctx.fillStyle = isForced ? th.chainLabelBg : th.labelBg;
           ctx.fill();
           if (isForced) {
-            const lg = ctx.createLinearGradient(chosen.x1, chosen.y1, chosen.x2, chosen.y2);
+            const lg = ctx.createLinearGradient(
+              chosen.x1,
+              chosen.y1,
+              chosen.x2,
+              chosen.y2
+            );
             lg.addColorStop(0, th.kinds[n.kind].a);
             lg.addColorStop(1, th.kinds[n.kind].b);
             ctx.strokeStyle = lg;
-            ctx.lineWidth = 1.3 / cam.zoom;
+            ctx.lineWidth = 1.2 / cam.zoom;
           } else {
             ctx.strokeStyle = th.panelBorder;
-            ctx.lineWidth = 0.9 / cam.zoom;
+            ctx.lineWidth = 0.85 / cam.zoom;
           }
           ctx.stroke();
 
+          ctx.font = font;
           ctx.fillStyle = isForced ? th.chainText : th.labelText;
           ctx.textAlign = 'center';
           ctx.textBaseline = 'middle';
-          ctx.fillText(text, chosen.x1 + pw / 2, chosen.y1 + ph / 2 + 0.5);
-          ctx.restore();
-        }
-      }
-
-      // 7. Edge Reason Labels (small, light, collision-free against pill cards & each other)
-      if (edgeLabelCandidates.length > 0) {
-        edgeLabelCandidates.sort((a, b) => b.priority - a.priority);
-        const placedEdgeLabels: Box[] = [];
-        const tSamples = [0.5, 0.42, 0.58, 0.35, 0.65];
-
-        for (const item of edgeLabelCandidates) {
-          if (!item.isHover && placedEdgeLabels.length >= 9) break;
-          const fontSize = 10.5;
-          ctx.font = `500 ${fontSize}px ${FONT_FAMILY}`;
-          const text = truncateLabel(item.text, 15);
-          const tw = ctx.measureText(text).width;
-          const pw = tw + 14;
-          const ph = 19;
-
-          let chosen: Box | null = null;
-          for (const t of tSamples) {
-            const inv = 1 - t;
-            const px = inv * inv * item.from.x + 2 * inv * t * item.cpx + t * t * item.to.x;
-            const py = inv * inv * item.from.y + 2 * inv * t * item.cpy + t * t * item.to.y;
-            const box: Box = {
-              x1: px - pw / 2,
-              y1: py - ph / 2,
-              x2: px + pw / 2,
-              y2: py + ph / 2,
-            };
-            const hitsCard = cardBoxes.some((cb) => boxesOverlap(box, cb, 4));
-            if (hitsCard) continue;
-            const hitsLabel = placedEdgeLabels.some((lb) => boxesOverlap(box, lb, 5));
-            if (hitsLabel) continue;
-            chosen = box;
-            break;
-          }
-
-          if (!chosen) continue;
-          placedEdgeLabels.push(chosen);
-
-          ctx.save();
-          drawRoundedRect(ctx, chosen.x1, chosen.y1, pw, ph, ph / 2);
-          ctx.fillStyle = th.chainLabelBg;
-          ctx.fill();
-          ctx.strokeStyle = th.panelBorder;
-          ctx.lineWidth = 0.9;
-          ctx.stroke();
-          // gradient underline accent
-          const rg = ctx.createLinearGradient(chosen.x1, 0, chosen.x2, 0);
-          rg.addColorStop(0, item.color);
-          rg.addColorStop(1, hexA(item.color, 0.35));
-          ctx.fillStyle = rg;
-          drawRoundedRect(ctx, chosen.x1 + pw * 0.22, chosen.y2 - 2.2, pw * 0.56, 1.8, 0.9);
-          ctx.fill();
-
-          ctx.fillStyle = item.isHover ? th.chainText : th.text2;
-          ctx.textAlign = 'center';
-          ctx.textBaseline = 'middle';
-          ctx.fillText(text, chosen.x1 + pw / 2, chosen.y1 + ph / 2 - 0.5);
+          ctx.fillText(
+            ell.text,
+            chosen.x1 + pw / 2,
+            chosen.y1 + ph / 2 + 0.5
+          );
           ctx.restore();
         }
       }
@@ -1801,7 +2107,7 @@ export const GraphCanvas: React.FC<GraphCanvasProps> = ({
       canvas.removeEventListener('pointerup', onPointerUp);
       canvas.removeEventListener('wheel', onWheel);
     };
-  }, [onSelectNode]);
+  }, []);
 
   return (
     <canvas

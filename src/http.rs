@@ -42,6 +42,10 @@ pub fn build_router(state: AppState) -> Router {
         .route("/settings/llm", put(update_llm_settings))
         .route("/settings/llm/test", post(test_llm_settings))
         .route("/settings/theme", get(get_theme).put(update_theme))
+        .route("/update/status", get(update_status))
+        .route("/update/check", post(update_check))
+        .route("/update/prefs", put(update_prefs))
+        .route("/update/install", post(update_install))
         .route("/import/scan", get(import_scan))
         .route("/import/start", post(import_start))
         .route("/import/status", get(import_status))
@@ -1151,6 +1155,7 @@ mod tests {
             events,
             worker_notify: Arc::new(Notify::new()),
             import_manager: Arc::new(ImportManager::new()),
+            update_state: Arc::new(std::sync::RwLock::new(crate::updater::UpdateState::new(true, None))),
         }
     }
 
@@ -1508,4 +1513,76 @@ async fn update_theme(
             .into_response();
     }
     Json(serde_json::json!({ "theme": req.theme, "resolved": resolved })).into_response()
+}
+
+
+#[derive(Deserialize)]
+struct UpdateCheckQuery {
+    #[serde(default)]
+    force: Option<bool>,
+}
+
+#[derive(Deserialize)]
+struct UpdatePrefsRequest {
+    auto_check: bool,
+}
+
+async fn update_status(State(state): State<AppState>) -> impl IntoResponse {
+    let s = state.update_state.read().unwrap().clone();
+    Json(s)
+}
+
+async fn update_check(
+    State(state): State<AppState>,
+    Query(q): Query<UpdateCheckQuery>,
+) -> impl IntoResponse {
+    let force = q.force.unwrap_or(true);
+    let s = crate::updater::check_for_updates(
+        state.update_state.clone(),
+        state.data_dir.clone(),
+        force,
+    )
+    .await;
+    Json(s)
+}
+
+async fn update_prefs(
+    State(state): State<AppState>,
+    Json(req): Json<UpdatePrefsRequest>,
+) -> impl IntoResponse {
+    {
+        let mut cfg = state.config.write().unwrap();
+        cfg.auto_check_updates = req.auto_check;
+        if let Err(e) = cfg.save(&state.data_dir) {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": e })),
+            )
+                .into_response();
+        }
+    }
+    let mut s = state.update_state.write().unwrap();
+    s.auto_check = req.auto_check;
+    Json(s.clone()).into_response()
+}
+
+async fn update_install(State(state): State<AppState>) -> impl IntoResponse {
+    {
+        let s = state.update_state.read().unwrap();
+        if s.asset_url.is_none() {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "当前没有可下载的新版本，请先检查更新" })),
+            )
+                .into_response();
+        }
+    }
+    let us = state.update_state.clone();
+    let cfg = state.config.clone();
+    let dd = state.data_dir.clone();
+    tokio::spawn(async move {
+        let _ = crate::updater::download_and_install_update(us, cfg, dd).await;
+    });
+    let s = state.update_state.read().unwrap().clone();
+    Json(s).into_response()
 }

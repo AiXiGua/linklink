@@ -1,7 +1,11 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { QueueProgressCard, useQueueProgress, refreshQueueProgress } from './QueueProgress';
 import {
+  ArrowUpCircle,
   CheckCircle2,
+  Download,
+  ExternalLink,
+  RefreshCw,
   KeyRound,
   Loader2,
   Server,
@@ -9,7 +13,7 @@ import {
   X,
   XCircle,
 } from 'lucide-react';
-import { HealthResponse, SettingsResponse } from '../types';
+import { HealthResponse, SettingsResponse, UpdateState } from '../types';
 
 interface SettingsModalProps {
   open: boolean;
@@ -18,6 +22,7 @@ interface SettingsModalProps {
   onToggleDemo: (next: boolean) => void;
   onClose: () => void;
   onSaved: () => void;
+  onUpdateChanged?: (u: UpdateState) => void;
 }
 
 export const SettingsModal: React.FC<SettingsModalProps> = ({
@@ -27,6 +32,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onToggleDemo,
   onClose,
   onSaved,
+  onUpdateChanged,
 }) => {
   const [settings, setSettings] = useState<SettingsResponse | null>(null);
   const [baseUrl, setBaseUrl] = useState('');
@@ -36,6 +42,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
   const formRevision = useRef(0);
+  const [updateState, setUpdateState] = useState<UpdateState | null>(null);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
+  const [installingUpdate, setInstallingUpdate] = useState(false);
   const isOpen = useRef(open);
   isOpen.current = open;
   const progress = useQueueProgress();
@@ -57,12 +66,93 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         setMaxTokens(String(data.llm.max_tokens || 8192));
       })
       .catch(() => {});
+    fetch('/api/update/status')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((u: UpdateState | null) => {
+        if (!cancelled && u) {
+          setUpdateState(u);
+          onUpdateChanged?.(u);
+        }
+      })
+      .catch(() => {});
     return () => {
       cancelled = true;
     };
   }, [open]);
 
+  useEffect(() => {
+    if (!open || !updateState) return;
+    const busy =
+      updateState.status === 'downloading' ||
+      updateState.status === 'verifying' ||
+      updateState.status === 'applying' ||
+      updateState.status === 'restarting';
+    if (!busy) return;
+    const id = window.setInterval(async () => {
+      try {
+        const r = await fetch('/api/update/status', { cache: 'no-store' });
+        if (r.ok) {
+          const u: UpdateState = await r.json();
+          setUpdateState(u);
+          onUpdateChanged?.(u);
+        }
+      } catch {
+        // server restarting
+      }
+    }, 400);
+    return () => window.clearInterval(id);
+  }, [open, updateState?.status, onUpdateChanged]);
+
   if (!open) return null;
+
+  const handleCheckUpdate = async () => {
+    setCheckingUpdate(true);
+    try {
+      const r = await fetch('/api/update/check?force=true', { method: 'POST' });
+      if (r.ok) {
+        const u: UpdateState = await r.json();
+        setUpdateState(u);
+        onUpdateChanged?.(u);
+      }
+    } catch {
+      // ignore
+    } finally {
+      setCheckingUpdate(false);
+    }
+  };
+
+  const handleToggleAutoCheck = async (next: boolean) => {
+    try {
+      const r = await fetch('/api/update/prefs', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ auto_check: next }),
+      });
+      if (r.ok) {
+        const u: UpdateState = await r.json();
+        setUpdateState(u);
+        onUpdateChanged?.(u);
+      }
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleInstallUpdate = async () => {
+    setInstallingUpdate(true);
+    try {
+      const r = await fetch('/api/update/install', { method: 'POST' });
+      if (r.ok) {
+        const u: UpdateState = await r.json();
+        setUpdateState(u);
+        onUpdateChanged?.(u);
+      }
+    } catch {
+      // ignore
+    } finally {
+      setInstallingUpdate(false);
+    }
+  };
 
   const handleSave = async () => {
     setSaving(true);
@@ -315,6 +405,139 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 }`}
               />
             </button>
+          </div>
+
+          {/* App Version & GitHub Releases Auto-Update */}
+          <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200/70 space-y-2.5">
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2 min-w-0">
+                <ArrowUpCircle className="w-4 h-4 text-indigo-600 shrink-0" />
+                <span className="text-xs font-semibold text-slate-900">版本与更新</span>
+                <span className="px-2 py-0.5 rounded-full text-[10.5px] font-mono bg-slate-100 text-slate-600">
+                  v{updateState?.current_version || health?.version || '0.4.0'}
+                </span>
+                {updateState?.status === 'available' && updateState.latest_version && (
+                  <span className="v3-count-chip">
+                    新版本 v{updateState.latest_version}
+                  </span>
+                )}
+              </div>
+              <button
+                onClick={handleCheckUpdate}
+                disabled={checkingUpdate || updateState?.status === 'checking' || updateState?.status === 'downloading'}
+                className="px-2.5 py-1.5 rounded-lg text-[11px] font-medium bg-white border border-slate-200 text-slate-700 hover:border-indigo-300 disabled:opacity-50 cursor-pointer inline-flex items-center gap-1.5 shrink-0"
+              >
+                <RefreshCw className={"w-3 h-3" + (checkingUpdate || updateState?.status === 'checking' ? " animate-spin" : "")} />
+                检查更新
+              </button>
+            </div>
+
+            <div className="flex items-center justify-between text-[11px] text-slate-500">
+              <span>启动时自动检查更新（每天最多一次）</span>
+              <button
+                onClick={() => handleToggleAutoCheck(!(updateState?.auto_check ?? true))}
+                className={"relative inline-flex h-5 w-9 shrink-0 rounded-full transition-colors cursor-pointer " + ((updateState?.auto_check ?? true) ? "bg-indigo-600" : "bg-slate-300")}
+                role="switch"
+                aria-checked={updateState?.auto_check ?? true}
+              >
+                <span
+                  className={"inline-block h-4 w-4 transform rounded-full bg-white shadow transition-transform mt-0.5 " + ((updateState?.auto_check ?? true) ? "translate-x-4.5" : "translate-x-0.5")}
+                />
+              </button>
+            </div>
+
+            {updateState?.status === 'up_to_date' && (
+              <div className="text-[11px] text-emerald-700 flex items-center gap-1.5">
+                <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                已是最新版本（v{updateState.latest_version || updateState.current_version}）
+              </div>
+            )}
+
+            {updateState?.status === 'error' && updateState.error && (
+              <div className="p-2.5 rounded-lg text-[11px] bg-rose-50 border border-rose-200 text-rose-700 flex items-start gap-1.5">
+                <XCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                <span className="break-all">{updateState.error}</span>
+              </div>
+            )}
+
+            {(updateState?.status === 'available' ||
+              updateState?.status === 'downloading' ||
+              updateState?.status === 'verifying' ||
+              updateState?.status === 'applying' ||
+              updateState?.status === 'restarting') && (
+              <div className="p-3 rounded-lg bg-white border border-slate-200 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-semibold text-slate-800">
+                    连连看 v{updateState.latest_version} 已发布
+                  </span>
+                  {updateState.release_url && (
+                    <a
+                      href={updateState.release_url}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="text-[11px] text-indigo-600 hover:underline inline-flex items-center gap-1"
+                    >
+                      GitHub 发布页
+                      <ExternalLink className="w-3 h-3" />
+                    </a>
+                  )}
+                </div>
+                {updateState.release_notes && (
+                  <pre className="text-[11px] text-slate-600 whitespace-pre-wrap font-sans max-h-28 overflow-y-auto leading-relaxed bg-slate-50 rounded-lg p-2 border border-slate-200/70">
+                    {updateState.release_notes}
+                  </pre>
+                )}
+                {(updateState.status === 'downloading' ||
+                  updateState.status === 'verifying' ||
+                  updateState.status === 'applying' ||
+                  updateState.status === 'restarting') ? (
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between text-[11px] text-slate-600">
+                      <span className="inline-flex items-center gap-1.5">
+                        <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-600" />
+                        {updateState.status === 'downloading'
+                          ? '正在下载安装包…'
+                          : updateState.status === 'verifying'
+                          ? '正在校验 SHA-256…'
+                          : updateState.status === 'applying'
+                          ? '正在保存配置并替换程序…'
+                          : '正在重启连连看…'}
+                      </span>
+                      {updateState.total_bytes && updateState.total_bytes > 0 && (
+                        <span className="font-mono tabular-nums">
+                          {Math.min(100, Math.round((updateState.downloaded_bytes / updateState.total_bytes) * 100))}%
+                        </span>
+                      )}
+                    </div>
+                    <div className="queue-track queue-track-slim">
+                      <div
+                        className="queue-fill"
+                        style={{
+                          width:
+                            updateState.status === 'downloading' && updateState.total_bytes
+                              ? Math.min(100, Math.round((updateState.downloaded_bytes / updateState.total_bytes) * 100)) + '%'
+                              : '100%',
+                        }}
+                      />
+                    </div>
+                  </div>
+                ) : (
+                  <div className="flex items-center justify-between gap-2 pt-0.5">
+                    <span className="text-[11px] text-slate-400">
+                      自动校验 SHA-256，更新前保留本机模型配置
+                    </span>
+                    <button
+                      onClick={handleInstallUpdate}
+                      disabled={installingUpdate}
+                      className="px-3.5 py-1.5 rounded-lg text-xs font-semibold bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-50 cursor-pointer inline-flex items-center gap-1.5 shrink-0"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      下载并更新
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
           </div>
 
           {/* Local Service Info */}

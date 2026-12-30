@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowUpCircle,
   Database,
   LayoutGrid,
   LocateFixed,
@@ -20,7 +21,7 @@ import { ImportModal } from './components/ImportModal';
 import { ListView } from './components/ListView';
 import { SettingsModal } from './components/SettingsModal';
 import { QueueProgressPill, useQueueSync } from './components/QueueProgress';
-import { cycleThemePref, useTheme, CANVAS_THEMES } from './theme';
+import { cycleThemePref, getCanvasTheme, PaletteId, useTheme } from './theme';
 import {
   GraphData,
   GraphEdge,
@@ -30,6 +31,7 @@ import {
   KIND_META,
   MemoryDetailResponse,
   MemoryKind,
+  UpdateState,
 } from './types';
 
 const DEMO_SAMPLE_QUERIES = [
@@ -62,6 +64,7 @@ export default function App() {
   const [kindFilter, setKindFilter] = useState<MemoryKind | null>(null);
   const [projectFilter, setProjectFilter] = useState<string | null>(null);
   const [health, setHealth] = useState<HealthResponse | null>(null);
+  const [updateInfo, setUpdateInfo] = useState<UpdateState | null>(null);
   const [importOpen, setImportOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [cameraAction, setCameraAction] = useState<{
@@ -112,6 +115,21 @@ export default function App() {
       // ignore
     }
   }, []);
+
+  const fetchUpdateStatus = useCallback(async () => {
+    try {
+      const res = await fetch('/api/update/status');
+      if (res.ok) setUpdateInfo(await res.json());
+    } catch {
+      // ignore
+    }
+  }, []);
+
+  useEffect(() => {
+    fetchUpdateStatus();
+    const timer = window.setTimeout(fetchUpdateStatus, 4500);
+    return () => window.clearTimeout(timer);
+  }, [fetchUpdateStatus]);
 
   const fetchGraph = useCallback(async () => {
     try {
@@ -185,7 +203,7 @@ export default function App() {
       }
     }, 160);
     return () => window.clearTimeout(timer);
-  }, [query, demoMode, projectFilter, selectedNodeId]);
+  }, [query, demoMode, projectFilter]);
 
   // Keyboard shortcut: Ctrl+K focuses search, Esc clears
   useEffect(() => {
@@ -277,7 +295,7 @@ export default function App() {
   };
 
   const isEmptyReal = !demoMode && graph.nodes.length === 0;
-  const { pref: themePref, mode: themeMode } = useTheme();
+  const { pref: themePref, mode: themeMode, palette } = useTheme();
   const themeTitle =
     themePref === 'light'
       ? '当前：浅色主题，点击切换为深色'
@@ -367,6 +385,16 @@ export default function App() {
         {/* Right Controls */}
         <div className="app-controls flex flex-col items-end gap-2">
         <div ref={toolbarRef} className="pointer-events-auto flex items-center gap-2">
+        {updateInfo?.status === 'available' && updateInfo.latest_version && (
+          <button
+            onClick={() => setSettingsOpen(true)}
+            className="v3-update-chip px-2.5 py-1 rounded-full text-[11px] font-semibold inline-flex items-center gap-1 whitespace-nowrap transition-all cursor-pointer"
+            title="点击查看更新日志并下载新版本"
+          >
+            <ArrowUpCircle className="w-3.5 h-3.5" />
+            有新版本 v{updateInfo.latest_version}
+          </button>
+        )}
         {demoMode && (
           <span
             className="glass-pill px-2.5 py-1 rounded-full text-[11px] font-semibold text-amber-700 whitespace-nowrap"
@@ -504,7 +532,7 @@ export default function App() {
                       : 'v3-btn'
                   }`}
                 >
-                  <KindGlyph kind={k} mode={themeMode} />
+                  <KindGlyph kind={k} mode={themeMode} palette={palette} />
                   {m.label}
                 </button>
               );
@@ -610,14 +638,15 @@ export default function App() {
         onToggleDemo={toggleDemo}
         onClose={() => setSettingsOpen(false)}
         onSaved={fetchHealth}
+        onUpdateChanged={(u) => setUpdateInfo(u)}
       />
     </div>
   );
 }
 
-function KindGlyph({ kind, mode }: { kind: MemoryKind; mode: 'light' | 'dark' }) {
-  const g = CANVAS_THEMES[mode].kinds[kind];
-  const id = `lg-${kind}-${mode}`;
+function KindGlyph({ kind, mode, palette }: { kind: MemoryKind; mode: 'light' | 'dark'; palette: PaletteId }) {
+  const g = getCanvasTheme(mode, palette).kinds[kind];
+  const id = `lg-${palette}-${kind}-${mode}`;
   const stroke = `url(#${id})`;
   const sw = 2.2;
   let shape: React.ReactNode;

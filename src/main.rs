@@ -16,6 +16,7 @@ mod model;
 mod redact;
 mod search;
 mod store;
+mod updater;
 
 use clap::{Parser, Subcommand};
 use config::Config;
@@ -93,6 +94,7 @@ fn attach_parent_console_if_cli() {
 }
 
 fn main() {
+    updater::cleanup_old_exe();
     #[cfg(windows)]
     attach_parent_console_if_cli();
 
@@ -187,6 +189,11 @@ pub async fn run_serve_internal(port_override: Option<u16>, init_tracing: bool) 
     let (events, _) = broadcast::channel(256);
     let worker_notify = Arc::new(Notify::new());
     let import_manager = Arc::new(ImportManager::new());
+    let last_checked = updater::load_last_checked_at(&data_dir);
+    let update_state = Arc::new(RwLock::new(updater::UpdateState::new(
+        config.auto_check_updates,
+        last_checked,
+    )));
 
     let addr = format!("{}:{}", config.host, config.port);
     let state = AppState {
@@ -197,7 +204,17 @@ pub async fn run_serve_internal(port_override: Option<u16>, init_tracing: bool) 
         events,
         worker_notify,
         import_manager,
+        update_state: update_state.clone(),
     };
+
+    {
+        let us = update_state.clone();
+        let dd = data_dir.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            let _ = updater::check_for_updates(us, dd, false).await;
+        });
+    }
 
     extractor::spawn_worker(state.clone());
 

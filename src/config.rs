@@ -9,6 +9,8 @@ pub struct Config {
     pub port: u16,
     #[serde(default = "default_debounce_secs")]
     pub extract_debounce_secs: u64,
+    #[serde(default = "default_auto_check_updates")]
+    pub auto_check_updates: bool,
     #[serde(default)]
     pub llm: LlmConfig,
 }
@@ -35,6 +37,10 @@ fn default_port() -> u16 {
 
 fn default_debounce_secs() -> u64 {
     6
+}
+
+fn default_auto_check_updates() -> bool {
+    true
 }
 
 fn default_llm_base_url() -> String {
@@ -80,6 +86,7 @@ impl Default for Config {
             host: default_host(),
             port: default_port(),
             extract_debounce_secs: default_debounce_secs(),
+            auto_check_updates: default_auto_check_updates(),
             llm: LlmConfig::default(),
         }
     }
@@ -166,6 +173,7 @@ impl Config {
 host = {:?}
 port = {}
 extract_debounce_secs = {}
+auto_check_updates = {}
 
 [llm]
 base_url = {:?}
@@ -176,6 +184,7 @@ max_tokens = {}
             self.host,
             self.port,
             self.extract_debounce_secs,
+            self.auto_check_updates,
             self.llm.base_url,
             self.llm.model,
             self.llm.api_key,

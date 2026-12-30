@@ -2,6 +2,7 @@
 
 use crate::config::Config;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::time::Duration;
 use tao::event::{Event, StartCause, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
@@ -16,6 +17,7 @@ use windows_sys::Win32::System::Threading::{
 use wry::{WebContext, WebViewBuilder};
 
 const MUTEX_NAME: &str = "Local\\LinkLinkDesktopWindowMutex\0";
+static SINGLETON_HANDLE: AtomicIsize = AtomicIsize::new(0);
 const FOCUS_EVENT_NAME: &str = "Local\\LinkLinkFocusWindowEvent\0";
 
 #[derive(Debug)]
@@ -46,7 +48,17 @@ fn acquire_window_singleton() -> Option<isize> {
             CloseHandle(handle);
             return None;
         }
+        SINGLETON_HANDLE.store(handle as isize, Ordering::SeqCst);
         Some(handle as isize)
+    }
+}
+
+pub fn release_window_singleton() {
+    let h = SINGLETON_HANDLE.swap(0, Ordering::SeqCst);
+    if h != 0 {
+        unsafe {
+            CloseHandle(h as _);
+        }
     }
 }
 

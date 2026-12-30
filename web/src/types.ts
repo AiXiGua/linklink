@@ -241,3 +241,28 @@ export const PROJECT_PALETTE = [
   { fill: 'rgba(225, 29, 72, 0.068)', stroke: 'rgba(225, 29, 72, 0.16)', text: '#BE123C' },
   { fill: 'rgba(124, 58, 237, 0.075)', stroke: 'rgba(124, 58, 237, 0.18)', text: '#6D28D9' },
 ];
+
+export interface UpdateState {
+  status:
+    | 'idle'
+    | 'checking'
+    | 'available'
+    | 'up_to_date'
+    | 'downloading'
+    | 'verifying'
+    | 'applying'
+    | 'restarting'
+    | 'error';
+  current_version: string;
+  latest_version: string | null;
+  release_notes: string | null;
+  release_url: string | null;
+  asset_name: string | null;
+  asset_url: string | null;
+  sha256_url: string | null;
+  downloaded_bytes: number;
+  total_bytes: number | null;
+  error: string | null;
+  last_checked_at: number | null;
+  auto_check: boolean;
+}

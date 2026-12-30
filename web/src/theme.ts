@@ -3,8 +3,10 @@ import type { MemoryKind } from './types';
 
 export type ThemePref = 'light' | 'dark' | 'system';
 export type ThemeMode = 'light' | 'dark';
+export type PaletteId = 'a' | 'b' | 'c';
 
-const KEY = 'linklink_theme';
+const THEME_KEY = 'linklink_theme';
+const PALETTE_KEY = 'linklink_palette';
 
 export interface KindGradient {
   a: string;
@@ -20,6 +22,8 @@ export interface CanvasTheme {
   text: string;
   text2: string;
   text3: string;
+  accentA: string;
+  accentB: string;
   kinds: Record<MemoryKind, KindGradient>;
   edge: string;
   edgeCross: string;
@@ -36,80 +40,248 @@ export interface CanvasTheme {
   shadow: string;
 }
 
-export const CANVAS_THEMES: Record<ThemeMode, CanvasTheme> = {
-  light: {
-    dark: false,
-    base: '#F6F5F2',
-    wash: [
-      ['#CFC4FF', 0.2, 0.16, 0.4],
-      ['#BFEAF2', 0.84, 0.82, 0.4],
-      ['#FFD1E6', 0.62, 0.3, 0.3],
-    ],
-    washAlpha: 0.55,
-    contour: 'rgba(20,20,40,.045)',
-    text: '#111116',
-    text2: 'rgba(24,24,34,.72)',
-    text3: 'rgba(24,24,34,.46)',
-    kinds: {
-      decision: { a: '#3D6BFF', b: '#8A4DFF' },
-      pitfall: { a: '#F23D66', b: '#FF7A3D' },
-      convention: { a: '#00A88E', b: '#5CB82E' },
-      preference: { a: '#F0A000', b: '#F25C3D' },
-      todo: { a: '#A43DF2', b: '#F23DB8' },
+export const PALETTE_META: Record<PaletteId, { name: string; tagline: string }> = {
+  a: { name: '极简电光', tagline: 'Linear/Vercel 风格 · 克制冷灰底配单一电光靛蓝主色' },
+  b: { name: '雾光虹彩', tagline: 'Arc/Raycast 风格 · 暖炭/柔白底配低饱和柔和粉彩' },
+  c: { name: '深海珊瑚', tagline: '墨蓝海雾底配海玻青与暖珊瑚点缀，层次沉稳' },
+};
+
+export const PALETTES: Record<PaletteId, Record<ThemeMode, CanvasTheme>> = {
+  // Palette A: Monochrome-cool with a single electric indigo accent (Linear/Vercel)
+  a: {
+    light: {
+      dark: false,
+      base: '#F6F7FA',
+      wash: [
+        ['#DDE1FA', 0.18, 0.16, 0.42],
+        ['#DCEBF5', 0.84, 0.82, 0.40],
+        ['#E8E3F8', 0.60, 0.28, 0.30],
+      ],
+      washAlpha: 0.42,
+      contour: 'rgba(18, 22, 38, 0.038)',
+      text: '#101218',
+      text2: 'rgba(22, 26, 40, 0.72)',
+      text3: 'rgba(22, 26, 40, 0.45)',
+      accentA: '#4F5AE6',
+      accentB: '#7A6FF0',
+      kinds: {
+        decision: { a: '#4F5AE6', b: '#6E79F5' },
+        pitfall: { a: '#C94A6A', b: '#DF6E7E' },
+        convention: { a: '#2F878B', b: '#52A4A6' },
+        preference: { a: '#B5833B', b: '#CE9F58' },
+        todo: { a: '#735FD4', b: '#9482E6' },
+      },
+      edge: 'rgba(30, 36, 58, 0.13)',
+      edgeCross: 'rgba(30, 36, 58, 0.065)',
+      edgeFaded: 'rgba(30, 36, 58, 0.038)',
+      panel: 'rgba(255, 255, 255, 0.88)',
+      panelBorder: 'rgba(18, 22, 38, 0.08)',
+      labelBg: 'rgba(248, 249, 252, 0.86)',
+      labelText: 'rgba(22, 26, 40, 0.82)',
+      chainLabelBg: 'rgba(255, 255, 255, 0.95)',
+      chainText: '#101218',
+      ringCore: '#FFFFFF',
+      clusterText: '#141722',
+      clusterCount: 'rgba(22, 26, 40, 0.44)',
+      shadow: 'rgba(16, 20, 36, 0.09)',
     },
-    edge: 'rgba(30,30,50,.15)',
-    edgeCross: 'rgba(30,30,50,.08)',
-    edgeFaded: 'rgba(30,30,50,.05)',
-    panel: 'rgba(255,255,255,.86)',
-    panelBorder: 'rgba(20,20,30,.08)',
-    labelBg: 'rgba(246,245,242,.78)',
-    labelText: 'rgba(30,30,44,.80)',
-    chainLabelBg: 'rgba(255,255,255,.92)',
-    chainText: '#0C0C12',
-    ringCore: '#FFFFFF',
-    clusterText: '#111116',
-    clusterCount: 'rgba(24,24,34,.46)',
-    shadow: 'rgba(20,20,40,.10)',
+    dark: {
+      dark: true,
+      base: '#090A0F',
+      wash: [
+        ['#1E244D', 0.20, 0.16, 0.44],
+        ['#12243A', 0.84, 0.82, 0.42],
+        ['#231B42', 0.62, 0.28, 0.30],
+      ],
+      washAlpha: 0.50,
+      contour: 'rgba(255, 255, 255, 0.028)',
+      text: '#F2F4F8',
+      text2: 'rgba(218, 222, 236, 0.74)',
+      text3: 'rgba(182, 188, 208, 0.46)',
+      accentA: '#6E7BFF',
+      accentB: '#9B8CFF',
+      kinds: {
+        decision: { a: '#7B8BFF', b: '#9DA9FF' },
+        pitfall: { a: '#E06E86', b: '#EE8F9B' },
+        convention: { a: '#52B4B8', b: '#78CED0' },
+        preference: { a: '#D6AA68', b: '#E6C38A' },
+        todo: { a: '#9D89F5', b: '#BCAEFF' },
+      },
+      edge: 'rgba(196, 204, 230, 0.12)',
+      edgeCross: 'rgba(196, 204, 230, 0.055)',
+      edgeFaded: 'rgba(196, 204, 230, 0.032)',
+      panel: 'rgba(17, 19, 27, 0.84)',
+      panelBorder: 'rgba(255, 255, 255, 0.09)',
+      labelBg: 'rgba(13, 15, 22, 0.74)',
+      labelText: 'rgba(218, 222, 236, 0.82)',
+      chainLabelBg: 'rgba(17, 19, 28, 0.94)',
+      chainText: '#F5F7FB',
+      ringCore: '#0D0E15',
+      clusterText: 'rgba(242, 244, 248, 0.90)',
+      clusterCount: 'rgba(182, 188, 208, 0.46)',
+      shadow: 'rgba(0, 0, 0, 0.55)',
+    },
   },
-  dark: {
-    dark: true,
-    base: '#08080C',
-    wash: [
-      ['#3B1E78', 0.22, 0.18, 0.42],
-      ['#0E4E6E', 0.82, 0.8, 0.4],
-      ['#6E1E5A', 0.62, 0.3, 0.3],
-    ],
-    washAlpha: 0.55,
-    contour: 'rgba(255,255,255,.035)',
-    text: '#F6F5FA',
-    text2: 'rgba(226,224,240,.72)',
-    text3: 'rgba(190,188,210,.46)',
-    kinds: {
-      decision: { a: '#5B8CFF', b: '#9B6BFF' },
-      pitfall: { a: '#FF5E7E', b: '#FF9A5A' },
-      convention: { a: '#1FD1B0', b: '#7BE07A' },
-      preference: { a: '#FFC24D', b: '#FF7E6B' },
-      todo: { a: '#C46BFF', b: '#FF6BD6' },
+
+  // Palette B: Soft iridescent pastel on warm charcoal / alabaster (Arc/Raycast)
+  b: {
+    light: {
+      dark: false,
+      base: '#F8F7F4',
+      wash: [
+        ['#DCD9FC', 0.18, 0.18, 0.42],
+        ['#D7EFEA', 0.84, 0.82, 0.40],
+        ['#F7DCE6', 0.64, 0.30, 0.32],
+      ],
+      washAlpha: 0.48,
+      contour: 'rgba(30, 26, 40, 0.038)',
+      text: '#16141C',
+      text2: 'rgba(30, 26, 40, 0.72)',
+      text3: 'rgba(30, 26, 40, 0.46)',
+      accentA: '#6874EE',
+      accentB: '#C87CB6',
+      kinds: {
+        decision: { a: '#5A73E8', b: '#8698F5' },
+        pitfall: { a: '#D46B84', b: '#E68E98' },
+        convention: { a: '#3E9A8C', b: '#68B8A7' },
+        preference: { a: '#CA8B52', b: '#DFA870' },
+        todo: { a: '#8E6BD8', b: '#B390E8' },
+      },
+      edge: 'rgba(38, 34, 52, 0.13)',
+      edgeCross: 'rgba(38, 34, 52, 0.065)',
+      edgeFaded: 'rgba(38, 34, 52, 0.038)',
+      panel: 'rgba(255, 255, 255, 0.86)',
+      panelBorder: 'rgba(30, 26, 40, 0.08)',
+      labelBg: 'rgba(250, 249, 246, 0.86)',
+      labelText: 'rgba(30, 26, 40, 0.82)',
+      chainLabelBg: 'rgba(255, 255, 255, 0.94)',
+      chainText: '#16141C',
+      ringCore: '#FFFFFF',
+      clusterText: '#1A1822',
+      clusterCount: 'rgba(30, 26, 40, 0.46)',
+      shadow: 'rgba(30, 24, 44, 0.09)',
     },
-    edge: 'rgba(200,198,225,.14)',
-    edgeCross: 'rgba(200,198,225,.07)',
-    edgeFaded: 'rgba(200,198,225,.04)',
-    panel: 'rgba(18,18,26,.78)',
-    panelBorder: 'rgba(255,255,255,.10)',
-    labelBg: 'rgba(8,8,12,.55)',
-    labelText: 'rgba(214,212,230,.80)',
-    chainLabelBg: 'rgba(18,18,26,.90)',
-    chainText: '#FFFFFF',
-    ringCore: '#0C0C12',
-    clusterText: 'rgba(246,245,250,.92)',
-    clusterCount: 'rgba(190,188,210,.5)',
-    shadow: 'rgba(0,0,0,.6)',
+    dark: {
+      dark: true,
+      base: '#111116',
+      wash: [
+        ['#2D2554', 0.22, 0.18, 0.44],
+        ['#19393E', 0.82, 0.80, 0.42],
+        ['#45233E', 0.62, 0.30, 0.32],
+      ],
+      washAlpha: 0.48,
+      contour: 'rgba(255, 255, 255, 0.030)',
+      text: '#F5F3F8',
+      text2: 'rgba(226, 222, 236, 0.74)',
+      text3: 'rgba(190, 184, 206, 0.48)',
+      accentA: '#8697FF',
+      accentB: '#E296B8',
+      kinds: {
+        decision: { a: '#859CFF', b: '#A8B8FF' },
+        pitfall: { a: '#EB8FA3', b: '#F4AEA8' },
+        convention: { a: '#6FCBB8', b: '#94DFCE' },
+        preference: { a: '#E6B37C', b: '#F2CB9E' },
+        todo: { a: '#B896F5', b: '#D2B7FF' },
+      },
+      edge: 'rgba(210, 204, 228, 0.12)',
+      edgeCross: 'rgba(210, 204, 228, 0.055)',
+      edgeFaded: 'rgba(210, 204, 228, 0.032)',
+      panel: 'rgba(24, 23, 32, 0.84)',
+      panelBorder: 'rgba(255, 255, 255, 0.095)',
+      labelBg: 'rgba(18, 17, 24, 0.74)',
+      labelText: 'rgba(226, 222, 236, 0.84)',
+      chainLabelBg: 'rgba(24, 23, 33, 0.94)',
+      chainText: '#F8F6FB',
+      ringCore: '#15141C',
+      clusterText: 'rgba(245, 243, 248, 0.90)',
+      clusterCount: 'rgba(190, 184, 206, 0.48)',
+      shadow: 'rgba(0, 0, 0, 0.55)',
+    },
+  },
+
+  // Palette C: Deep ocean / teal-ink with warm coral accent
+  c: {
+    light: {
+      dark: false,
+      base: '#F2F6F8',
+      wash: [
+        ['#CBE8EE', 0.18, 0.16, 0.44],
+        ['#D2E6F2', 0.84, 0.82, 0.42],
+        ['#F6DDD7', 0.66, 0.30, 0.30],
+      ],
+      washAlpha: 0.46,
+      contour: 'rgba(12, 36, 48, 0.040)',
+      text: '#0E1C24',
+      text2: 'rgba(14, 34, 44, 0.72)',
+      text3: 'rgba(14, 34, 44, 0.46)',
+      accentA: '#0E7490',
+      accentB: '#16989D',
+      kinds: {
+        decision: { a: '#246B9C', b: '#4090C2' },
+        pitfall: { a: '#D95D52', b: '#EA806B' },
+        convention: { a: '#15808A', b: '#30A8A8' },
+        preference: { a: '#B88B44', b: '#D3AA64' },
+        todo: { a: '#586A9C', b: '#798CBF' },
+      },
+      edge: 'rgba(16, 46, 62, 0.13)',
+      edgeCross: 'rgba(16, 46, 62, 0.065)',
+      edgeFaded: 'rgba(16, 46, 62, 0.038)',
+      panel: 'rgba(255, 255, 255, 0.88)',
+      panelBorder: 'rgba(14, 36, 48, 0.09)',
+      labelBg: 'rgba(244, 248, 250, 0.86)',
+      labelText: 'rgba(14, 34, 44, 0.82)',
+      chainLabelBg: 'rgba(255, 255, 255, 0.95)',
+      chainText: '#0E1C24',
+      ringCore: '#FFFFFF',
+      clusterText: '#10222C',
+      clusterCount: 'rgba(14, 34, 44, 0.46)',
+      shadow: 'rgba(12, 34, 46, 0.09)',
+    },
+    dark: {
+      dark: true,
+      base: '#071117',
+      wash: [
+        ['#0C3848', 0.20, 0.18, 0.44],
+        ['#0B2C42', 0.84, 0.80, 0.42],
+        ['#3D1E24', 0.66, 0.28, 0.30],
+      ],
+      washAlpha: 0.52,
+      contour: 'rgba(200, 235, 245, 0.032)',
+      text: '#EEF5F8',
+      text2: 'rgba(206, 224, 234, 0.74)',
+      text3: 'rgba(164, 192, 206, 0.48)',
+      accentA: '#22B8CF',
+      accentB: '#38D9A9',
+      kinds: {
+        decision: { a: '#52A6DB', b: '#7AC2EE' },
+        pitfall: { a: '#F0786B', b: '#F79A85' },
+        convention: { a: '#36C2C4', b: '#62DED8' },
+        preference: { a: '#DFB572', b: '#EED09B' },
+        todo: { a: '#8496CC', b: '#A4B4E4' },
+      },
+      edge: 'rgba(176, 214, 230, 0.12)',
+      edgeCross: 'rgba(176, 214, 230, 0.055)',
+      edgeFaded: 'rgba(176, 214, 230, 0.032)',
+      panel: 'rgba(11, 23, 31, 0.84)',
+      panelBorder: 'rgba(190, 230, 245, 0.10)',
+      labelBg: 'rgba(9, 20, 27, 0.76)',
+      labelText: 'rgba(206, 224, 234, 0.84)',
+      chainLabelBg: 'rgba(11, 24, 33, 0.94)',
+      chainText: '#F0F7FA',
+      ringCore: '#0A1720',
+      clusterText: 'rgba(238, 245, 248, 0.90)',
+      clusterCount: 'rgba(164, 192, 206, 0.48)',
+      shadow: 'rgba(0, 0, 0, 0.58)',
+    },
   },
 };
 
 function readPref(): ThemePref {
   try {
-    const v = localStorage.getItem(KEY);
+    const params = new URLSearchParams(window.location.search);
+    const q = params.get('theme');
+    if (q === 'dark' || q === 'light' || q === 'system') return q;
+    const v = localStorage.getItem(THEME_KEY);
     if (v === 'dark' || v === 'system' || v === 'light') return v;
   } catch {
     /* ignore */
@@ -117,11 +289,29 @@ function readPref(): ThemePref {
   return 'light';
 }
 
+function readPalette(): PaletteId {
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const q = params.get('palette');
+    if (q === 'a' || q === 'b' || q === 'c') return q;
+    const v = localStorage.getItem(PALETTE_KEY);
+    if (v === 'a' || v === 'b' || v === 'c') return v;
+  } catch {
+    /* ignore */
+  }
+  return 'a';
+}
+
 let pref: ThemePref = readPref();
+let palette: PaletteId = readPalette();
 const listeners = new Set<() => void>();
 
 function systemDark(): boolean {
-  return typeof window !== 'undefined' && !!window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+  return (
+    typeof window !== 'undefined' &&
+    !!window.matchMedia &&
+    window.matchMedia('(prefers-color-scheme: dark)').matches
+  );
 }
 
 export function resolveMode(p: ThemePref): ThemeMode {
@@ -137,13 +327,26 @@ export function getThemeMode(): ThemeMode {
   return resolveMode(pref);
 }
 
+export function getPaletteId(): PaletteId {
+  return palette;
+}
+
+export function getCanvasTheme(mode: ThemeMode = getThemeMode(), pal: PaletteId = palette): CanvasTheme {
+  return PALETTES[pal][mode];
+}
+
+// Legacy alias kept for compatibility
+export const CANVAS_THEMES = PALETTES.a;
+
 function applyDom() {
   const mode = getThemeMode();
+  const th = PALETTES[palette][mode];
   const root = document.documentElement;
   root.dataset.theme = mode;
+  root.dataset.palette = palette;
   root.style.colorScheme = mode;
-  root.style.backgroundColor = CANVAS_THEMES[mode].base;
-  if (document.body) document.body.style.backgroundColor = CANVAS_THEMES[mode].base;
+  root.style.backgroundColor = th.base;
+  if (document.body) document.body.style.backgroundColor = th.base;
 }
 
 function emit() {
@@ -154,18 +357,26 @@ function emit() {
 export function setThemePref(next: ThemePref) {
   pref = next;
   try {
-    localStorage.setItem(KEY, next);
+    localStorage.setItem(THEME_KEY, next);
   } catch {
     /* ignore */
   }
   emit();
-  // Mirror to the local backend so the native window can pick the right
-  // background colour before the page paints on the next launch.
   fetch('/api/settings/theme', {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ theme: next, resolved: getThemeMode() }),
   }).catch(() => {});
+}
+
+export function setPaletteId(next: PaletteId) {
+  palette = next;
+  try {
+    localStorage.setItem(PALETTE_KEY, next);
+  } catch {
+    /* ignore */
+  }
+  emit();
 }
 
 export function cycleThemePref() {
@@ -180,7 +391,6 @@ if (typeof window !== 'undefined' && window.matchMedia) {
     if (pref === 'system') emit();
   };
   if (mq.addEventListener) mq.addEventListener('change', onChange);
-  // Sync with backend copy (covers cleared localStorage).
   fetch('/api/settings/theme')
     .then((r) => (r.ok ? r.json() : null))
     .then((d: { theme?: string } | null) => {
@@ -188,14 +398,15 @@ if (typeof window !== 'undefined' && window.matchMedia) {
       const t = d.theme as ThemePref;
       let stored: string | null = null;
       try {
-        stored = localStorage.getItem(KEY);
+        const q = new URLSearchParams(window.location.search).get('theme');
+        stored = q || localStorage.getItem(THEME_KEY);
       } catch {
         /* ignore */
       }
       if (!stored && (t === 'dark' || t === 'light' || t === 'system') && t !== pref) {
         pref = t;
         try {
-          localStorage.setItem(KEY, t);
+          localStorage.setItem(THEME_KEY, t);
         } catch {
           /* ignore */
         }
@@ -213,10 +424,11 @@ function subscribe(cb: () => void) {
   };
 }
 
-export function useTheme(): { pref: ThemePref; mode: ThemeMode } {
+export function useTheme(): { pref: ThemePref; mode: ThemeMode; palette: PaletteId } {
   const p = useSyncExternalStore(subscribe, getThemePref, () => 'light' as ThemePref);
   const m = useSyncExternalStore(subscribe, getThemeMode, () => 'light' as ThemeMode);
-  return { pref: p, mode: m };
+  const pal = useSyncExternalStore(subscribe, getPaletteId, () => 'a' as PaletteId);
+  return { pref: p, mode: m, palette: pal };
 }
 
 export function rgba(hex: string, alpha: number): string {

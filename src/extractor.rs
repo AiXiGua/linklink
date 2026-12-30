@@ -20,6 +20,7 @@ pub struct AppState {
     pub events: broadcast::Sender<LiveEvent>,
     pub worker_notify: Arc<Notify>,
     pub import_manager: Arc<ImportManager>,
+    pub update_state: Arc<RwLock<crate::updater::UpdateState>>,
 }
 
 #[derive(Debug, Deserialize)]

@@ -349,3 +349,38 @@ mod tests {
         assert_eq!(loaded.session_id, sid);
     }
 }
+
+// Derived data only. Old databases acquire this table on first opt-in.
+const VECTOR_CACHE: TableDefinition<&str, &[u8]> = TableDefinition::new("vector_cache_v1");
+
+impl Store {
+    pub(crate) fn cached_vectors(&self) -> Result<Vec<(String, Vec<u8>)>, redb::Error> {
+        let tx = self.db.begin_write()?;
+        let mut rows = Vec::new();
+        {
+            let table = tx.open_table(VECTOR_CACHE)?;
+            for item in table.iter()? {
+                let (key, value) = item?;
+                rows.push((key.value().to_owned(), value.value().to_vec()));
+            }
+        }
+        tx.commit()?;
+        Ok(rows)
+    }
+
+    pub(crate) fn update_vectors(&self, changes: &[(String, Option<Vec<u8>>)]) -> Result<(), redb::Error> {
+        let tx = self.db.begin_write()?;
+        {
+            let mut table = tx.open_table(VECTOR_CACHE)?;
+            for (id, value) in changes {
+                if let Some(bytes) = value {
+                    table.insert(id.as_str(), bytes.as_slice())?;
+                } else {
+                    table.remove(id.as_str())?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+}

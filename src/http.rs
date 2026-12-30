@@ -105,6 +105,7 @@ async fn health(State(state): State<AppState>) -> impl IntoResponse {
         "port": cfg.port,
         "search_mode": "bm25_jieba_graph",
         "semantic_mode": "local_tech_v1",
+        "embedding": state.vectors.status(),
         "llm": {
             "base_url": cfg.llm.base_url,
             "model": cfg.llm.model,
@@ -1172,6 +1173,7 @@ mod tests {
         config.save(dir).unwrap();
         let (events, _) = broadcast::channel(64);
         AppState {
+            vectors: Arc::new(crate::vectors::Runtime::disabled()),
             config: Arc::new(RwLock::new(config)),
             data_dir: dir.to_path_buf(),
             store: Arc::new(Store::open(&dir.join("data.redb")).unwrap()),

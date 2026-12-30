@@ -13,6 +13,7 @@ use tokio::sync::{broadcast, Notify};
 
 #[derive(Clone)]
 pub struct AppState {
+    pub vectors: Arc<crate::vectors::Runtime>,
     pub config: Arc<RwLock<Config>>,
     pub data_dir: PathBuf,
     pub store: Arc<Store>,

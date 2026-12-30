@@ -124,6 +124,8 @@ pub struct Concepts(Vec<(usize, String)>);
 
 #[derive(Clone, Debug, Serialize)]
 pub struct Match {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub relation: Option<crate::vectors::Relation>,
     pub concept: &'static str,
     pub evidence: [String; 2],
     pub similarity: f64,
@@ -183,6 +185,7 @@ impl Concepts {
         });
         let (i, a, b) = common.next()?;
         Some(Match {
+            relation: None,
             concept: RULES[i].0,
             evidence: [a.clone(), b.clone()],
             similarity,

@@ -21,6 +21,7 @@ mod semantic;
 mod semantic_tests;
 mod store;
 mod updater;
+mod vectors;
 
 use clap::{Parser, Subcommand};
 use config::Config;
@@ -238,6 +239,7 @@ pub async fn run_serve_fallible(
 
     let addr = format!("{}:{}", config.host, config.port);
     let state = AppState {
+        vectors: Arc::new(vectors::Runtime::from_env()),
         config: Arc::new(RwLock::new(config)),
         data_dir: data_dir.clone(),
         store,
@@ -279,6 +281,7 @@ pub async fn run_serve_fallible(
         data_dir.display()
     );
 
+    vectors::spawn(state.vectors.clone(), state.store.clone(), state.events.clone());
     let app = http::build_router(state);
     if let Err(e) = axum::serve(listener, app).await {
         tracing::error!("HTTP 服务异常退出: {}", e);

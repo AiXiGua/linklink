@@ -210,7 +210,7 @@ pub async fn process_job(
         } else {
             Some(session.project.as_str())
         };
-        idx.search_memories(&query_seed, None, proj, false, 6)
+        idx.rank_memories(&query_seed, None, proj, false, 6, false)
     };
 
     let related_text = if related.is_empty() {

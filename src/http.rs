@@ -104,6 +104,7 @@ async fn health(State(state): State<AppState>) -> impl IntoResponse {
         "version": env!("CARGO_PKG_VERSION"),
         "port": cfg.port,
         "search_mode": "bm25_jieba_graph",
+        "semantic_mode": "local_tech_v1",
         "llm": {
             "base_url": cfg.llm.base_url,
             "model": cfg.llm.model,
@@ -592,6 +593,8 @@ struct ListMemoriesQuery {
 
 #[derive(Serialize)]
 struct MemoryItemResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    semantic: Option<crate::semantic::Match>,
     #[serde(flatten)]
     memory: Memory,
     score: f64,
@@ -624,6 +627,7 @@ async fn list_memories(
     let items: Vec<MemoryItemResponse> = hits
         .into_iter()
         .map(|h| MemoryItemResponse {
+            semantic: h.semantic,
             memory: h.memory,
             score: h.score,
         })
@@ -698,6 +702,20 @@ struct DemoFlagQuery {
     demo: bool,
 }
 
+// Only annotate IDs already included by the existing detail endpoint.
+fn related_evidence(mem: &Memory, related: &[Memory]) -> serde_json::Value {
+    use crate::semantic::Concepts;
+    let source = Concepts::memory(mem);
+    let hits: Vec<_> = related.iter()
+        .filter(|m| !mem.project.is_empty() && mem.project == m.project)
+        .filter_map(|m| {
+            let hit = source.compare(&Concepts::memory(m))?;
+            Some(serde_json::json!({"source": mem.id, "target": m.id, "semantic": hit}))
+        })
+        .collect();
+    serde_json::Value::Array(hits)
+}
+
 async fn get_memory(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -716,6 +734,7 @@ async fn get_memory(
         return Ok(Json(serde_json::json!({
             "memory": mem,
             "related": related,
+            "semantic_related": related_evidence(&mem, &related),
             "source_session": source_session,
             "source_messages": [],
             "demo": true,
@@ -743,6 +762,7 @@ async fn get_memory(
     Ok(Json(serde_json::json!({
         "memory": mem,
         "related": related,
+        "semantic_related": related_evidence(&mem, &related),
         "source_session": source_session,
         "source_messages": source_messages,
         "demo": false,
@@ -873,6 +893,8 @@ async fn list_projects(
 #[derive(Deserialize)]
 struct GraphParams {
     #[serde(default)]
+    semantic_only: bool,
+    #[serde(default)]
     project: Option<String>,
     #[serde(default = "default_true")]
     include_superseded: bool,
@@ -895,7 +917,7 @@ async fn get_graph(
             params.include_superseded,
             true,
         );
-        return Json(g);
+        return Json(g.filter_semantic(params.semantic_only));
     }
     let mems = state.store.list_memories().unwrap_or_default();
     let g = build_graph(
@@ -904,11 +926,13 @@ async fn get_graph(
         params.include_superseded,
         false,
     );
-    Json(g)
+    Json(g.filter_semantic(params.semantic_only))
 }
 
 #[derive(Deserialize)]
 struct GraphQueryParams {
+    #[serde(default)]
+    semantic_only: bool,
     #[serde(default)]
     q: String,
     #[serde(default)]
@@ -928,7 +952,7 @@ async fn query_graph(
     let max_hops = params.hops.unwrap_or(2).clamp(1, 3);
     if params.demo {
         let ds = demo_dataset();
-        let g = build_graph(&ds.memories, params.project.as_deref(), true, true);
+        let g = build_graph(&ds.memories, params.project.as_deref(), true, true).filter_semantic(params.semantic_only);
         let res = expand_graph_query(
             &g,
             &ds.search,
@@ -940,7 +964,7 @@ async fn query_graph(
         return Json(res);
     }
     let mems = state.store.list_memories().unwrap_or_default();
-    let g = build_graph(&mems, params.project.as_deref(), true, false);
+    let g = build_graph(&mems, params.project.as_deref(), true, false).filter_semantic(params.semantic_only);
     let idx = state.search.read().unwrap();
     let res = expand_graph_query(
         &g,

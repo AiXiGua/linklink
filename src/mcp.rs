@@ -201,10 +201,20 @@ async fn handle_tool_call(
                 out.push_str(&format!("找到 {} 条相关记忆：
 ", items.len()));
                 for item in &items {
-                    let m = &item["memory"];
+                    // /api/memories flattens Memory. Also accept older nested responses.
+                    let nested = item.get("memory");
+                    let m = nested.unwrap_or(item);
+                    if let Some(topic) = item["semantic"]["concept"].as_str() {
+                        out.push_str(&format!("\n[语义推断 · {}]", topic));
+                    }
                     let id = m["id"].as_str().unwrap_or("");
                     let k = m["kind"].as_str().unwrap_or("");
                     let title = m["title"].as_str().unwrap_or("");
+                    // Flat search hits are previews. Read the full body only via memory_get.
+                    if nested.is_none() {
+                        out.push_str(&format!("\n- [{k}] {title} (id: {id})\n"));
+                        continue;
+                    }
                     let content = m["content"].as_str().unwrap_or("");
                     let proj = m["project"].as_str().unwrap_or("");
                     let sid = m["source_session_id"].as_str().unwrap_or("");

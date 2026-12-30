@@ -16,6 +16,7 @@ mod mcp;
 mod model;
 mod redact;
 mod search;
+mod semantic;
 mod store;
 mod updater;
 

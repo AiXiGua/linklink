@@ -1,4 +1,5 @@
 use crate::model::{Memory, MemoryKind, MemoryStatus, Session};
+use crate::semantic::{Concepts, Match};
 use jieba_rs::Jieba;
 use std::collections::{HashMap, HashSet};
 use std::sync::OnceLock;
@@ -152,6 +153,7 @@ pub fn split_code_identifier(ident: &str) -> Vec<String> {
 
 #[derive(Debug, Clone)]
 struct IndexedDoc {
+    concepts: Concepts,
     term_weights: HashMap<String, f64>,
     title_terms: HashSet<String>,
     tag_terms: HashSet<String>,
@@ -197,6 +199,7 @@ impl IndexedDoc {
             m.content.to_lowercase()
         );
         Self {
+            concepts: Concepts::memory(m),
             term_weights: tw,
             title_terms,
             tag_terms,
@@ -233,6 +236,7 @@ impl IndexedDoc {
         );
         Self {
             term_weights: tw,
+            concepts: Concepts::default(),
             title_terms,
             tag_terms: HashSet::new(),
             doc_len: len.max(1.0),
@@ -245,6 +249,7 @@ impl IndexedDoc {
 
 #[derive(Debug, Clone)]
 pub struct ScoredMemory {
+    pub semantic: Option<Match>,
     pub memory: Memory,
     pub score: f64,
 }
@@ -336,6 +341,19 @@ impl SearchIndex {
         include_superseded: bool,
         limit: usize,
     ) -> Vec<ScoredMemory> {
+        self.rank_memories(query, kind, project, include_superseded, limit, true)
+    }
+
+    // Extraction candidates may be sent to the existing LLM. Keep that boundary unchanged.
+    pub fn rank_memories(
+        &self,
+        query: &str,
+        kind: Option<MemoryKind>,
+        project: Option<&str>,
+        include_superseded: bool,
+        limit: usize,
+        semantic: bool,
+    ) -> Vec<ScoredMemory> {
         let q_trim = query.trim();
         let proj_filter = project.map(|p| p.trim().to_lowercase()).filter(|p| !p.is_empty());
 
@@ -354,6 +372,7 @@ impl SearchIndex {
                 .map(|(m, _)| ScoredMemory {
                     memory: m.clone(),
                     score: 0.0,
+                    semantic: None,
                 })
                 .collect();
             list.sort_by(|a, b| b.memory.updated_at.cmp(&a.memory.updated_at));
@@ -361,6 +380,7 @@ impl SearchIndex {
             return list;
         }
 
+        let concepts = semantic.then(|| Concepts::parse(q_trim));
         let q_terms: HashSet<String> = tokenize_query(q_trim).into_iter().collect();
         let q_lower = q_trim.to_lowercase();
         let n = self.memories.len().max(1) as f64;
@@ -470,8 +490,14 @@ impl SearchIndex {
                     // Only matched generic terms when the user asked about something specific
                     score *= 0.45;
                 }
-
+            }
+            let evidence = concepts.as_ref().and_then(|q| q.compare(&doc.concepts));
+            if let Some(hit) = &evidence {
+                score += 5.0 * hit.similarity;
+            }
+            if score > 0.0 {
                 results.push(ScoredMemory {
+                    semantic: evidence,
                     memory: mem.clone(),
                     score,
                 });
@@ -563,17 +589,21 @@ impl SearchIndex {
     }
 
     pub fn related_memories(&self, target: &Memory, limit: usize) -> Vec<Memory> {
+        let concepts = Concepts::memory(target);
         let target_tags: HashSet<String> =
             target.tags.iter().map(|t| t.to_lowercase()).collect();
         let mut scored: Vec<(f64, Memory)> = Vec::new();
 
-        for (m, _) in self.memories.values() {
+        for (m, doc) in self.memories.values() {
             if m.id == target.id || m.status != MemoryStatus::Active {
                 continue;
             }
             let mut score = 0.0;
             if !target.project.is_empty() && m.project == target.project {
                 score += 1.0;
+                if let Some(score_match) = concepts.similarity(&doc.concepts) {
+                    score += 4.0 * score_match;
+                }
             }
             if target.source_session_id.is_some() && m.source_session_id == target.source_session_id
             {

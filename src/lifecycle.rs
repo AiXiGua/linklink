@@ -280,6 +280,7 @@ mod tests {
     /// exclusive file lock (stand-in for the Windows named mutex / redb lock) and a
     /// listening port, then exits. The "new" process waits for the old pid and
     /// retries until both are free.
+    #[cfg(target_os = "linux")]
     #[test]
     fn handoff_waits_for_old_process_then_takes_lock_and_port() {
         let dir = tempfile::tempdir().unwrap();

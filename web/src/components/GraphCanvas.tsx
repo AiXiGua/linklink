@@ -159,8 +159,10 @@ function computePillMetrics(
     Math.max(minW, Math.min(maxW, leftPad + measured.width + rightPad))
   );
 
-  const glyphRadius = hop === 0 ? 10.5 : hop === 1 ? 8.8 : 7.5;
-  const glyphReserve = Math.ceil(glyphRadius * 2 + 16);
+  // The type glyph is drawn inside the pill (where the old number badge was),
+  // so the pill itself is the node and nothing extends beyond its bounds.
+  const glyphRadius = hop === 0 ? 8.6 : hop === 1 ? 7.6 : 6.9;
+  const glyphReserve = 0;
 
   n.pillFont = font;
   n.pillTitle = measured.text;
@@ -1838,8 +1840,8 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
         const sameCol = Boolean(ae && isHorizontal && Math.abs(toNode.x - fromNode.x) <= 20);
         if (ae) {
           if (sameCol) {
-            x0 = fromNode.x - fromNode.pillW / 2 - fromNode.glyphRadius - 12;
-            x1 = toNode.x - toNode.pillW / 2 - toNode.glyphRadius - 12;
+            x0 = fromNode.x - fromNode.pillW / 2;
+            x1 = toNode.x - toNode.pillW / 2;
           } else if (!isHorizontal && Math.abs(toNode.x - fromNode.x) < 90) {
             // Vertical connection in radial layout: attach cleanly to top/bottom of pills
             const goingDown = toNode.y > fromNode.y;
@@ -1849,9 +1851,9 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
             y1 = toNode.y + (goingDown ? -toNode.pillH / 2 : toNode.pillH / 2);
           } else if (toNode.x > fromNode.x + 20) {
             x0 = fromNode.x + fromNode.pillW / 2;
-            x1 = toNode.x - toNode.pillW / 2 - toNode.glyphRadius - 10;
+            x1 = toNode.x - toNode.pillW / 2;
           } else if (fromNode.x > toNode.x + 20) {
-            x0 = fromNode.x - fromNode.pillW / 2 - fromNode.glyphRadius - 10;
+            x0 = fromNode.x - fromNode.pillW / 2;
             x1 = toNode.x + toNode.pillW / 2;
           }
         }
@@ -1982,56 +1984,6 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
         };
       };
 
-      // 6. Chain Shaped Nodes (drawn AFTER edges, BEFORE edge labels & pills)
-      if (hasChain) {
-        for (const n of orderedChainNodes) {
-          const { hop, ease } = chainReveal(n);
-          if (ease <= 0.01) continue;
-          const isSelected = selected === n.id;
-          const isHovered = hoverId === n.id;
-          const scale =
-            0.9 + 0.1 * ease * (isHovered || isSelected ? 1.04 : 1);
-          const kg = th.kinds[n.kind];
-          const nr = n.glyphRadius;
-          const nx = -n.pillW / 2 - nr - 10;
-
-          ctx.save();
-          ctx.translate(n.x, n.y);
-          ctx.scale(scale, scale);
-          ctx.globalAlpha = ease;
-
-          const rings = hop === 0 ? 2 : 1;
-          for (let ri = rings; ri >= 1; ri--) {
-            traceShape(ctx, n.kind, nx, 0, nr + 3.5 + ri * 4.0);
-            ctx.strokeStyle = hexA(kg.a, ri === 1 ? 0.30 : 0.14);
-            ctx.lineWidth = 1.0;
-            ctx.stroke();
-          }
-
-          if (th.dark) {
-            traceShape(ctx, n.kind, nx, 0, nr + 3.5);
-            ctx.fillStyle = hexA(kg.b, 0.22);
-            ctx.fill();
-          }
-
-          traceShape(ctx, n.kind, nx, 0, nr);
-          ctx.fillStyle = kindGradient(ctx, th, n.kind, nx, 0, nr);
-          ctx.fill();
-
-          ctx.beginPath();
-          ctx.arc(
-            nx,
-            n.kind === 'pitfall' ? nr * 0.18 : 0,
-            Math.max(2.0, nr * 0.25),
-            0,
-            Math.PI * 2
-          );
-          ctx.fillStyle = '#FFFFFF';
-          ctx.fill();
-          ctx.restore();
-        }
-      }
-
       // 7. Edge Reason Labels (midpoint offset along normal; collision-checked against all pills/nodes)
       if (edgeLabelCandidates.length > 0) {
         edgeLabelCandidates.sort((a, b) => b.priority - a.priority);
@@ -2146,7 +2098,6 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
           const y = -h / 2;
           const radius = h / 2;
           const kg = th.kinds[n.kind];
-          const order = chainOrder.get(n.id) ?? 0;
 
           ctx.save();
           ctx.translate(n.x, n.y);
@@ -2183,21 +2134,43 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
           ctx.fillStyle = th.chainLabelBg;
           ctx.fill();
 
-          ctx.lineWidth = hop === 0 || isSelected ? 1.5 : isHovered ? 1.35 : 1.05;
+          if (hop === 0) {
+            // Primary match: outer accent ring + faint tinted fill so it reads as the anchor.
+            drawRoundedRect(ctx, x, y, w, h, radius);
+            ctx.fillStyle = hexA(kg.a, th.dark ? 0.16 : 0.08);
+            ctx.fill();
+            drawRoundedRect(ctx, x - 3.5, y - 3.5, w + 7, h + 7, radius + 3.5);
+            ctx.strokeStyle = hexA(kg.a, th.dark ? 0.42 : 0.30);
+            ctx.lineWidth = 2.2;
+            ctx.stroke();
+          }
+          ctx.lineWidth = hop === 0 ? 2.2 : isSelected ? 1.6 : isHovered ? 1.35 : 1.05;
           ctx.strokeStyle = borderGrad;
           ctx.stroke();
 
-          const badgeR = h * 0.33;
-          const badgeX = x + h * 0.5;
-          ctx.beginPath();
-          ctx.arc(badgeX, 0, badgeR, 0, Math.PI * 2);
-          ctx.fillStyle = borderGrad;
+          // Type glyph inside the pill, in the slot previously used by the number badge.
+          const gx = x + h * 0.5;
+          const nr = n.glyphRadius;
+          if (hop === 0) {
+            // Primary match: soft halo ring around the glyph.
+            ctx.beginPath();
+            ctx.arc(gx, 0, nr + 4.2, 0, Math.PI * 2);
+            ctx.fillStyle = hexA(kg.a, th.dark ? 0.26 : 0.16);
+            ctx.fill();
+          }
+          traceShape(ctx, n.kind, gx, 0, nr);
+          ctx.fillStyle = kindGradient(ctx, th, n.kind, gx, 0, nr);
           ctx.fill();
-          ctx.font = '700 ' + Math.round(badgeR * 1.15) + 'px ' + FONT_FAMILY;
+          ctx.beginPath();
+          ctx.arc(
+            gx,
+            n.kind === 'pitfall' ? nr * 0.18 : 0,
+            Math.max(1.8, nr * 0.25),
+            0,
+            Math.PI * 2
+          );
           ctx.fillStyle = '#FFFFFF';
-          ctx.textAlign = 'center';
-          ctx.textBaseline = 'middle';
-          ctx.fillText(String(order), badgeX, 0.5);
+          ctx.fill();
 
           const textX = x + n.pillLeftPad;
           const availW = w - n.pillLeftPad - 10;

@@ -38,6 +38,10 @@ struct ExtractionOp {
     #[serde(default)]
     target_id: Option<String>,
     #[serde(default)]
+    replaces: Option<String>,
+    #[serde(default)]
+    replacement: Option<String>,
+    #[serde(default)]
     kind: String,
     #[serde(default)]
     title: String,
@@ -249,7 +253,7 @@ pub async fn process_job(
 对比下方“已有相关记忆”，决定每条操作：
 - "add": 全新记忆
 - "merge": 补充或完善已有记忆（必须提供 target_id，输出合并后的完整 title 和 content）
-- "supersede": 新结论推翻了旧记忆（必须提供 target_id，输出新记忆的完整 title 和 content）
+- "supersede": 只在本轮用户明确说将旧值改为新值时使用。提供 target_id 与完整的新标题和正文。replaces 和 replacement 分别逐字摘录用户同一句话中的旧值和新值（例如“7天”和“14天”），旧值须出现在旧记忆，新值须出现在新记忆。没有明确替换证据时用 add。
 
 必须严格输出纯 JSON（不要额外解释）：
 {
@@ -258,6 +262,8 @@ pub async fn process_job(
     {
       "action": "add",
       "target_id": null,
+      "replaces": null,
+      "replacement": null,
       "kind": "decision",
       "title": "简短标题（10~25字）",
       "content": "清晰完整的中文记忆内容，保留关键文件名、模块名或命令",
@@ -373,7 +379,16 @@ pub async fn process_job(
                 let mut old_id_used = None;
                 if let Some(target_id) = target {
                     if let Some(mut old) = state.store.get_memory(target_id)? {
-                        if can_revise(&state.store, &session, &old) {
+                        if can_revise(&state.store, &session, &old)
+                            && explicit_change(
+                                op.replaces.as_deref().unwrap_or_default(),
+                                op.replacement.as_deref().unwrap_or_default(),
+                                &format!("{}\n{}", old.title, old.content),
+                                &format!("{title}\n{content}"),
+                                &transcript,
+                                &messages[start_idx..],
+                            )
+                        {
                             let new_mem = create_memory(
                                 state,
                                 kind,
@@ -405,6 +420,36 @@ pub async fn process_job(
     }
 
     Ok(())
+}
+
+// The embedding judge never enters this path. Only the existing extractor can
+// record a replacement, with ordered values in an explicit user statement.
+fn explicit_change(
+    before: &str,
+    after: &str,
+    previous: &str,
+    next: &str,
+    transcript: &str,
+    messages: &[crate::model::Message],
+) -> bool {
+    if before == after || !previous.contains(before) || !next.contains(after)
+        || [before, after].iter().any(|s| !(2..=100).contains(&s.trim().chars().count()))
+    {
+        return false;
+    }
+    messages.iter().filter(|m| m.role == "user").any(|m| {
+        m.content.split(['。', '\n', '！', '!']).any(|line| {
+            let line = line.trim();
+            if !transcript.contains(line) { return false; }
+            let Some((_, tail)) = line.split_once(before) else { return false };
+            let Some((verb, _)) = tail.split_once(after) else { return false };
+            let lower = line.to_lowercase();
+            let denied = ["不", "没", "未", "回滚", "是否", "?", "？", "don't", "not ", "rollback", "rolled back"];
+            !denied.iter().any(|w| lower.contains(w))
+                && matches!(verb.trim().to_lowercase().as_str(),
+                    "改为" | "调整为" | "替换为" | "改成" | "变更为" | "→" | "->" | "changed to" | "replaced by")
+        })
+    })
 }
 
 pub(crate) fn can_revise(store: &Store, session: &crate::model::Session, old: &Memory) -> bool {
@@ -474,6 +519,22 @@ fn parse_extraction_json(raw: &str) -> Result<ExtractionOutput, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn require_explicit_replacement() {
+        let check = |text: &str, role: &str| {
+            let message = crate::model::Message {
+                id: "1".into(), session_id: "s".into(), role: role.into(),
+                content: text.into(), external_id: None, created_at: 1,
+            };
+            explicit_change("7天", "14天", "保留7天", "保留14天", text, &[message])
+        };
+        assert!(check("将保留期从7天替换为14天", "user"));
+        assert!(!check("将保留期从7天替换为14天", "assistant"));
+        assert!(!check("7天改为14天后已回滚", "user"));
+        assert!(!check("是否把7天改为14天？", "user"));
+        assert!(!check("7天与14天", "user"));
+    }
 
     #[test]
     fn parses_fenced_json() {

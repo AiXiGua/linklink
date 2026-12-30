@@ -28,3 +28,9 @@
 * Rust 43 项通过，包括 6 组反例、同分上限、重复 upsert、合并后的同 ID 覆盖、演进方向、临时 redb 重开与直接删除表内记录后重建。HTTP mock 验证模型不可用或未配置时搜索仍工作且聊天端点零调用。未用真实模型，未执行真实导入。Windows 的两项生命周期测试单独改用 Python sleep 和 msvcrt 文件锁。
 * Vite 构建和 TypeScript 无输出检查通过。使用 Windows GNU 便携 Rust、LLVM MinGW 编译 C，默认 GNU 链接的程序在 tao 初始化失败。最终以 cargo rustc --locked --bin linklink -- -C linker=rust-lld -C linker-flavor=ld.lld 构建，测试增加 --profile test 并运行生成的测试程序。运行时 PATH 包含依赖提供的 x64 WebView2Loader.dll。未验证 MSVC 发布包、单文件分发或原生托盘窗口。
 * 用独立 LINKLINK_DATA_DIR、关闭自动更新的临时配置和回环地址运行 serve。Chrome 无头浏览器检查查询、项目切换、空状态、列表详情及双向跳转。合成数据「端口被占用」与 EADDRINUSE 跨项目命中，重启后边与依据一致。stdio MCP 限定 beta 项目只返回 beta 的命中预览。
+
+## 第二阶段设计（359490e 之后）
+
+加入可选 OpenAI 兼容 embeddings，独立进程环境开启，不从聊天配置继承 URL 或密钥。语义索引、查询文本外发、关系判定分别授权。仅发送活动记忆标题和正文，演示、会话、历史修订和抽取候选隔离。对小库以归一化向量精确点积、阈值、双向前三近邻生成无向推断。索引延续 redb，本地词表供未配置和失败时回退。
+
+后台按快照差量处理并限制并发，缓存身份绑定端点、模型、维度、输入格式和内容哈希，消费时再次核对。第二道可选判定仅对同项目近邻发出严格 JSON 请求，要求两端引用及方向。机器只能核对结构、分数和引用是否存在，无法证明逻辑蕴含。所有结果保持未核实，不自动合并、替代或改写记忆。

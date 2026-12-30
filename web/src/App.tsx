@@ -1,1164 +1,562 @@
-import React, { useEffect, useState, useCallback, useRef } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Sparkles,
+  Database,
+  LayoutGrid,
+  Maximize2,
+  Network,
   Search,
-  MessageSquare,
-  Folder,
-  Sun,
-  Moon,
+  Settings,
+  Sparkles,
   X,
-  Clock,
-  ArrowRight,
-  GitBranch,
-  History,
-  Tag,
-  Layers,
-  Command,
-  Activity,
-  ChevronRight,
-  BookOpen,
-  User,
-  Bot,
-} from "lucide-react";
-import type {
-  HealthInfo,
-  Memory,
-  MemoryDetail,
-  MemoryHit,
+  ZoomIn,
+  ZoomOut,
+} from 'lucide-react';
+import { DetailCard } from './components/DetailCard';
+import { GraphCanvas } from './components/GraphCanvas';
+import { ImportModal } from './components/ImportModal';
+import { ListView } from './components/ListView';
+import { SettingsModal } from './components/SettingsModal';
+import {
+  GraphData,
+  GraphEdge,
+  GraphNode,
+  GraphQueryResult,
+  HealthResponse,
+  KIND_META,
+  MemoryDetailResponse,
   MemoryKind,
-  ProjectItem,
-  SessionDetail,
-  SessionHit,
-} from "./types";
+} from './types';
 
-const KIND_META: Record<
-  MemoryKind,
-  { label: string; dot: string; badge: string; desc: string }
-> = {
-  preference: {
-    label: "偏好",
-    dot: "bg-violet-500",
-    badge:
-      "bg-violet-50 text-violet-700 ring-violet-200/80 dark:bg-violet-500/15 dark:text-violet-300 dark:ring-violet-500/30",
-    desc: "开发习惯与个人偏好",
-  },
-  decision: {
-    label: "决策",
-    dot: "bg-indigo-500",
-    badge:
-      "bg-indigo-50 text-indigo-700 ring-indigo-200/80 dark:bg-indigo-500/15 dark:text-indigo-300 dark:ring-indigo-500/30",
-    desc: "技术选型与产品决定",
-  },
-  convention: {
-    label: "约定",
-    dot: "bg-emerald-500",
-    badge:
-      "bg-emerald-50 text-emerald-700 ring-emerald-200/80 dark:bg-emerald-500/15 dark:text-emerald-300 dark:ring-emerald-500/30",
-    desc: "项目规范与接口约定",
-  },
-  pitfall: {
-    label: "踩坑",
-    dot: "bg-rose-500",
-    badge:
-      "bg-rose-50 text-rose-700 ring-rose-200/80 dark:bg-rose-500/15 dark:text-rose-300 dark:ring-rose-500/30",
-    desc: "问题根因与避坑指南",
-  },
-  todo: {
-    label: "待办",
-    dot: "bg-amber-500",
-    badge:
-      "bg-amber-50 text-amber-700 ring-amber-200/80 dark:bg-amber-500/15 dark:text-amber-300 dark:ring-amber-500/30",
-    desc: "后续计划与遗留事项",
-  },
-};
-
-const ALL_KINDS: MemoryKind[] = [
-  "preference",
-  "decision",
-  "convention",
-  "pitfall",
-  "todo",
+const DEMO_SAMPLE_QUERIES = [
+  '构建卡住怎么解决',
+  'WebView2 独立窗口',
+  'SSE 流式解析坑',
 ];
 
-function formatRelativeTime(ms: number): string {
-  if (!ms) return "";
-  const diff = Date.now() - ms;
-  if (diff < 60_000) return "刚刚";
-  if (diff < 3_600_000) return `${Math.floor(diff / 60_000)} 分钟前`;
-  if (diff < 86_400_000) return `${Math.floor(diff / 3_600_000)} 小时前`;
-  const d = new Date(ms);
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return `${d.getMonth() + 1}月${d.getDate()}日 ${pad(d.getHours())}:${pad(d.getMinutes())}`;
-}
-
-function formatFullTime(ms: number): string {
-  if (!ms) return "";
-  const d = new Date(ms);
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
-}
-
 export default function App() {
-  const [dark, setDark] = useState<boolean>(() => {
-    const saved = localStorage.getItem("linklink-theme");
-    if (saved) return saved === "dark";
-    return window.matchMedia?.("(prefers-color-scheme: dark)").matches ?? false;
+  const [viewMode, setViewMode] = useState<'graph' | 'list'>('graph');
+  const [demoMode, setDemoMode] = useState<boolean>(() => {
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('demo') === '1' || params.get('demo') === 'true') return true;
+    return localStorage.getItem('linklink_demo_mode') === '1';
+  });
+  const [query, setQuery] = useState<string>(() => {
+    const params = new URLSearchParams(window.location.search);
+    return params.get('q') || '';
   });
 
-  const [tab, setTab] = useState<"memories" | "sessions">("memories");
-  const [query, setQuery] = useState("");
-  const [selectedKind, setSelectedKind] = useState<MemoryKind | "">("");
-  const [selectedProject, setSelectedProject] = useState("");
-  const [includeSuperseded, setIncludeSuperseded] = useState(false);
+  const [graph, setGraph] = useState<GraphData>({
+    nodes: [],
+    edges: [],
+    projects: [],
+    demo: false,
+  });
+  const [queryResult, setQueryResult] = useState<GraphQueryResult | null>(null);
+  const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
+  const [detail, setDetail] = useState<MemoryDetailResponse | null>(null);
+  const [kindFilter, setKindFilter] = useState<MemoryKind | null>(null);
+  const [projectFilter, setProjectFilter] = useState<string | null>(null);
+  const [health, setHealth] = useState<HealthResponse | null>(null);
+  const [importOpen, setImportOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [cameraAction, setCameraAction] = useState<{
+    type: 'fit' | 'zoom_in' | 'zoom_out';
+    seq: number;
+  } | null>(null);
 
-  const [health, setHealth] = useState<HealthInfo | null>(null);
-  const [projects, setProjects] = useState<ProjectItem[]>([]);
-  const [memories, setMemories] = useState<MemoryHit[]>([]);
-  const [sessions, setSessions] = useState<SessionHit[]>([]);
-  const [loading, setLoading] = useState(false);
-  const [liveConnected, setLiveConnected] = useState(false);
-  const [liveFlash, setLiveFlash] = useState<string | null>(null);
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
 
-  const [drawer, setDrawer] = useState<
-    | { type: "memory"; detail: MemoryDetail }
-    | { type: "session"; detail: SessionDetail }
-    | null
-  >(null);
-  const [drawerLoading, setDrawerLoading] = useState(false);
+  const toggleDemo = useCallback((next: boolean) => {
+    setDemoMode(next);
+    localStorage.setItem('linklink_demo_mode', next ? '1' : '0');
+    setSelectedNodeId(null);
+    setDetail(null);
+    setQueryResult(null);
+    setProjectFilter(null);
+  }, []);
 
-  const [paletteOpen, setPaletteOpen] = useState(false);
-  const [paletteQuery, setPaletteQuery] = useState("");
-  const [paletteMemories, setPaletteMemories] = useState<MemoryHit[]>([]);
-  const [paletteSessions, setPaletteSessions] = useState<SessionHit[]>([]);
-  const searchInputRef = useRef<HTMLInputElement>(null);
-  const paletteInputRef = useRef<HTMLInputElement>(null);
-
-  useEffect(() => {
-    document.documentElement.classList.toggle("dark", dark);
-    localStorage.setItem("linklink-theme", dark ? "dark" : "light");
-  }, [dark]);
-
-  const fetchMeta = useCallback(async () => {
+  const fetchHealth = useCallback(async () => {
     try {
-      const [hRes, pRes] = await Promise.all([
-        fetch("/api/health"),
-        fetch("/api/projects"),
-      ]);
-      if (hRes.ok) setHealth(await hRes.json());
-      if (pRes.ok) {
-        const pj = await pRes.json();
-        setProjects(pj.projects ?? []);
-      }
+      const res = await fetch('/api/health');
+      if (res.ok) setHealth(await res.json());
     } catch {
-      // ignore transient error
+      // ignore
     }
   }, []);
 
-  const fetchMemories = useCallback(async () => {
-    setLoading(true);
+  const fetchGraph = useCallback(async () => {
     try {
-      const params = new URLSearchParams();
-      if (query.trim()) params.set("q", query.trim());
-      if (selectedKind) params.set("kind", selectedKind);
-      if (selectedProject) params.set("project", selectedProject);
-      if (includeSuperseded) params.set("include_superseded", "true");
-      params.set("limit", "80");
-      const res = await fetch(`/api/memories?${params}`);
+      const qs = new URLSearchParams();
+      if (demoMode) qs.set('demo', 'true');
+      const res = await fetch(`/api/graph?${qs.toString()}`);
       if (res.ok) {
-        const data = await res.json();
-        setMemories(data.items ?? []);
+        const data: GraphData = await res.json();
+        setGraph(data);
       }
-    } finally {
-      setLoading(false);
+    } catch {
+      // ignore
     }
-  }, [query, selectedKind, selectedProject, includeSuperseded]);
-
-  const fetchSessions = useCallback(async () => {
-    setLoading(true);
-    try {
-      const params = new URLSearchParams();
-      if (query.trim()) params.set("q", query.trim());
-      if (selectedProject) params.set("project", selectedProject);
-      params.set("limit", "80");
-      const res = await fetch(`/api/sessions?${params}`);
-      if (res.ok) {
-        const data = await res.json();
-        setSessions(data.items ?? []);
-      }
-    } finally {
-      setLoading(false);
-    }
-  }, [query, selectedProject]);
+  }, [demoMode]);
 
   useEffect(() => {
-    void fetchMeta();
-  }, [fetchMeta]);
+    fetchHealth();
+    fetchGraph();
+  }, [fetchHealth, fetchGraph]);
 
+  // Live SSE updates from backend
   useEffect(() => {
-    const timer = setTimeout(() => {
-      if (tab === "memories") {
-        void fetchMemories();
-      } else {
-        void fetchSessions();
-      }
-    }, 120);
-    return () => clearTimeout(timer);
-  }, [tab, fetchMemories, fetchSessions]);
-
-  // Live SSE updates
-  useEffect(() => {
-    const es = new EventSource("/api/events");
-    es.onopen = () => setLiveConnected(true);
-    es.onerror = () => setLiveConnected(false);
+    const es = new EventSource('/api/events');
     es.onmessage = (ev) => {
       try {
-        const data = JSON.parse(ev.data);
-        void fetchMeta();
-        if (data.type === "memory_updated") {
-          void fetchMemories();
-          setLiveFlash("已同步新记忆");
-          setTimeout(() => setLiveFlash(null), 2400);
-        } else if (data.type === "session_updated") {
-          void fetchSessions();
+        const payload = JSON.parse(ev.data);
+        if (
+          payload.type === 'memory_updated' ||
+          payload.type === 'session_updated' ||
+          payload.type === 'settings_updated' ||
+          payload.type === 'status_updated'
+        ) {
+          fetchHealth();
+          if (!demoMode && payload.type === 'memory_updated') {
+            fetchGraph();
+          }
         }
       } catch {
         // ignore
       }
     };
     return () => es.close();
-  }, [fetchMeta, fetchMemories, fetchSessions]);
+  }, [demoMode, fetchGraph, fetchHealth]);
 
-  // Global keyboard shortcuts: Ctrl+K / Cmd+K and Esc
+  // Debounced natural-language query expansion
   useEffect(() => {
-    const onKeyDown = (e: KeyboardEvent) => {
-      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
+    const trimmed = query.trim();
+    if (!trimmed) {
+      if (!selectedNodeId) {
+        setQueryResult(null);
+      }
+      return;
+    }
+    const timer = window.setTimeout(async () => {
+      const qs = new URLSearchParams({ q: trimmed });
+      if (demoMode) qs.set('demo', 'true');
+      if (projectFilter) qs.set('project', projectFilter);
+      try {
+        const res = await fetch(`/api/graph/query?${qs.toString()}`);
+        if (res.ok) {
+          const data: GraphQueryResult = await res.json();
+          setQueryResult(data);
+        }
+      } catch {
+        // ignore
+      }
+    }, 160);
+    return () => window.clearTimeout(timer);
+  }, [query, demoMode, projectFilter, selectedNodeId]);
+
+  // Keyboard shortcut: Ctrl+K focuses search, Esc clears
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
-        setPaletteOpen((prev) => !prev);
-      } else if (e.key === "Escape") {
-        if (paletteOpen) {
-          setPaletteOpen(false);
-        } else if (drawer) {
-          setDrawer(null);
+        searchInputRef.current?.focus();
+      } else if (e.key === 'Escape') {
+        if (importOpen) setImportOpen(false);
+        else if (settingsOpen) setSettingsOpen(false);
+        else if (selectedNodeId) {
+          setSelectedNodeId(null);
+          setDetail(null);
+          if (!query.trim()) setQueryResult(null);
+        } else if (query) {
+          setQuery('');
+          setQueryResult(null);
         }
       }
     };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [paletteOpen, drawer]);
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [importOpen, settingsOpen, selectedNodeId, query]);
 
-  useEffect(() => {
-    if (paletteOpen) {
-      setTimeout(() => paletteInputRef.current?.focus(), 30);
-    } else {
-      setPaletteQuery("");
+  // Select a node -> re-center chain on it & open floating detail card
+  const handleSelectNode = useCallback(
+    async (node: GraphNode | null) => {
+      if (!node) {
+        setSelectedNodeId(null);
+        setDetail(null);
+        if (!query.trim()) {
+          setQueryResult(null);
+        }
+        return;
+      }
+      setSelectedNodeId(node.id);
+
+      // Expand chain centered on clicked node
+      const qs = new URLSearchParams({ focus_id: node.id });
+      if (demoMode) qs.set('demo', 'true');
+      fetch(`/api/graph/query?${qs.toString()}`)
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data) => {
+          if (data) setQueryResult(data);
+        })
+        .catch(() => {});
+
+      // Fetch full detail
+      const dqs = demoMode ? '?demo=true' : '';
+      fetch(`/api/memories/${encodeURIComponent(node.id)}${dqs}`)
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data) => {
+          if (data) setDetail(data);
+        })
+        .catch(() => {});
+    },
+    [demoMode, query]
+  );
+
+  const selectedNode = useMemo(
+    () => graph.nodes.find((n) => n.id === selectedNodeId) || null,
+    [graph.nodes, selectedNodeId]
+  );
+
+  const connectedEdges = useMemo(() => {
+    if (!selectedNodeId) return [];
+    const nodeMap = new Map(graph.nodes.map((n) => [n.id, n]));
+    const list: Array<{ edge: GraphEdge; neighbor: GraphNode }> = [];
+    for (const e of graph.edges) {
+      if (e.source === selectedNodeId) {
+        const nb = nodeMap.get(e.target);
+        if (nb) list.push({ edge: e, neighbor: nb });
+      } else if (e.target === selectedNodeId) {
+        const nb = nodeMap.get(e.source);
+        if (nb) list.push({ edge: e, neighbor: nb });
+      }
     }
-  }, [paletteOpen]);
+    list.sort((a, b) => b.edge.weight - a.edge.weight);
+    return list;
+  }, [graph, selectedNodeId]);
 
-  // Palette search
-  useEffect(() => {
-    if (!paletteOpen) return;
-    const t = setTimeout(async () => {
-      const q = paletteQuery.trim();
-      const [mRes, sRes] = await Promise.all([
-        fetch(`/api/memories?q=${encodeURIComponent(q)}&limit=6`),
-        fetch(`/api/sessions?q=${encodeURIComponent(q)}&limit=4`),
-      ]);
-      if (mRes.ok) {
-        const mj = await mRes.json();
-        setPaletteMemories(mj.items ?? []);
-      }
-      if (sRes.ok) {
-        const sj = await sRes.json();
-        setPaletteSessions(sj.items ?? []);
-      }
-    }, 100);
-    return () => clearTimeout(t);
-  }, [paletteOpen, paletteQuery]);
+  const matchedIds = useMemo(
+    () => new Set(queryResult?.nodes.map((n) => n.id) || []),
+    [queryResult]
+  );
 
-  const openMemory = async (id: string) => {
-    setDrawerLoading(true);
-    try {
-      const res = await fetch(`/api/memories/${encodeURIComponent(id)}`);
-      if (res.ok) {
-        const detail: MemoryDetail = await res.json();
-        setDrawer({ type: "memory", detail });
-      }
-    } finally {
-      setDrawerLoading(false);
-    }
+  const triggerCamera = (type: 'fit' | 'zoom_in' | 'zoom_out') => {
+    setCameraAction((prev) => ({ type, seq: (prev?.seq ?? 0) + 1 }));
   };
 
-  const openSession = async (id: string) => {
-    setDrawerLoading(true);
-    try {
-      const res = await fetch(`/api/sessions/${encodeURIComponent(id)}`);
-      if (res.ok) {
-        const detail: SessionDetail = await res.json();
-        setDrawer({ type: "session", detail });
-      }
-    } finally {
-      setDrawerLoading(false);
-    }
-  };
-
-  const activeMemoryId = drawer?.type === "memory" ? drawer.detail.memory.id : null;
-  const activeSessionId = drawer?.type === "session" ? drawer.detail.session.id : null;
+  const isEmptyReal = !demoMode && graph.nodes.length === 0;
 
   return (
-    <div className="flex h-screen w-screen overflow-hidden bg-slate-50 text-slate-900 transition-colors duration-200 dark:bg-[#0b0f17] dark:text-slate-100">
-      {/* Left Sidebar */}
-      <aside className="flex w-64 shrink-0 flex-col border-r border-slate-200/80 bg-white/80 backdrop-blur-sm dark:border-slate-800/80 dark:bg-[#0f1522]/90">
+    <div className="relative h-screen w-screen overflow-hidden bg-[#F7F9FC] text-slate-800 select-none">
+      {/* Main Full-Bleed Canvas or List View */}
+      {viewMode === 'graph' ? (
+        <GraphCanvas
+          graph={graph}
+          queryResult={queryResult}
+          selectedId={selectedNodeId}
+          kindFilter={kindFilter}
+          projectFilter={projectFilter}
+          onSelectNode={handleSelectNode}
+          cameraAction={cameraAction}
+        />
+      ) : (
+        <ListView
+          nodes={graph.nodes}
+          query={query}
+          matchedIds={matchedIds}
+          kindFilter={kindFilter}
+          projectFilter={projectFilter}
+          selectedId={selectedNodeId}
+          onSelect={handleSelectNode}
+        />
+      )}
+
+      {/* Floating Frosted-Glass Top Bar */}
+      <header className="fixed top-4 left-4 right-4 z-30 pointer-events-none flex items-center justify-between gap-3">
         {/* Brand */}
-        <div className="flex items-center justify-between px-4 py-4">
-          <div className="flex items-center gap-2.5">
-            <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-gradient-to-br from-indigo-500 to-violet-600 text-white shadow-sm shadow-indigo-500/25">
-              <Sparkles className="h-4 w-4" />
-            </div>
-            <div>
-              <div className="flex items-center gap-1.5 text-sm font-semibold tracking-tight">
-                <span>连连看</span>
-                <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-500 dark:bg-slate-800 dark:text-slate-400">
-                  v{health?.version ?? "0.1.0"}
-                </span>
-              </div>
-              <div className="text-[11px] text-slate-400 dark:text-slate-500">
-                linklink · 本地记忆库
-              </div>
+        <div className="pointer-events-auto glass-panel rounded-2xl px-3.5 py-2 flex items-center gap-2.5 shrink-0">
+          <div className="w-7 h-7 rounded-xl bg-gradient-to-br from-indigo-600 to-teal-500 flex items-center justify-center text-white shadow-xs">
+            <Sparkles className="w-4 h-4" />
+          </div>
+          <div className="leading-tight">
+            <div className="text-[14px] font-bold tracking-tight text-slate-900 flex items-center gap-1.5">
+              连连看
+              <span className="text-[11px] font-medium text-slate-400">linklink</span>
             </div>
           </div>
-
-          <button
-            onClick={() => setDark((d) => !d)}
-            title={dark ? "切换浅色主题" : "切换深色主题"}
-            className="flex h-8 w-8 items-center justify-center rounded-lg text-slate-500 transition hover:bg-slate-100 hover:text-slate-900 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
-          >
-            {dark ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
-          </button>
-        </div>
-
-        {/* Nav */}
-        <nav className="space-y-1 px-3">
-          <button
-            onClick={() => setTab("memories")}
-            className={`flex w-full items-center justify-between rounded-lg px-3 py-2 text-sm font-medium transition ${
-              tab === "memories"
-                ? "bg-indigo-50 text-indigo-700 dark:bg-indigo-500/15 dark:text-indigo-300"
-                : "text-slate-600 hover:bg-slate-100/80 dark:text-slate-400 dark:hover:bg-slate-800/60"
-            }`}
-          >
-            <span className="flex items-center gap-2.5">
-              <Layers className="h-4 w-4" />
-              记忆库
+          {demoMode && (
+            <span className="ml-1 px-2 py-0.5 rounded-full text-[11px] font-semibold bg-amber-50 text-amber-700 border border-amber-200">
+              演示模式
             </span>
-            <span className="rounded-full bg-white/80 px-2 py-0.5 text-xs tabular-nums text-slate-500 shadow-2xs dark:bg-slate-800 dark:text-slate-400">
-              {health?.counts.memories_active ?? 0}
-            </span>
-          </button>
-
-          <button
-            onClick={() => setTab("sessions")}
-            className={`flex w-full items-center justify-between rounded-lg px-3 py-2 text-sm font-medium transition ${
-              tab === "sessions"
-                ? "bg-indigo-50 text-indigo-700 dark:bg-indigo-500/15 dark:text-indigo-300"
-                : "text-slate-600 hover:bg-slate-100/80 dark:text-slate-400 dark:hover:bg-slate-800/60"
-            }`}
-          >
-            <span className="flex items-center gap-2.5">
-              <MessageSquare className="h-4 w-4" />
-              会话记录
-            </span>
-            <span className="rounded-full bg-white/80 px-2 py-0.5 text-xs tabular-nums text-slate-500 shadow-2xs dark:bg-slate-800 dark:text-slate-400">
-              {health?.counts.sessions ?? 0}
-            </span>
-          </button>
-        </nav>
-
-        {/* Scrollable Filters */}
-        <div className="mt-5 flex-1 space-y-5 overflow-y-auto px-3 pb-4">
-          {tab === "memories" && (
-            <div>
-              <div className="mb-2 px-2 text-[11px] font-semibold tracking-wider text-slate-400 uppercase dark:text-slate-500">
-                记忆类型
-              </div>
-              <div className="space-y-0.5">
-                <button
-                  onClick={() => setSelectedKind("")}
-                  className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition ${
-                    selectedKind === ""
-                      ? "bg-slate-100 text-slate-900 dark:bg-slate-800 dark:text-slate-100"
-                      : "text-slate-600 hover:bg-slate-100/60 dark:text-slate-400 dark:hover:bg-slate-800/40"
-                  }`}
-                >
-                  <span className="h-2 w-2 rounded-full bg-slate-400" />
-                  全部类型
-                </button>
-                {ALL_KINDS.map((k) => (
-                  <button
-                    key={k}
-                    onClick={() => setSelectedKind(selectedKind === k ? "" : k)}
-                    className={`flex w-full items-center gap-2.5 rounded-lg px-2.5 py-1.5 text-xs font-medium transition ${
-                      selectedKind === k
-                        ? "bg-slate-100 text-slate-900 dark:bg-slate-800 dark:text-slate-100"
-                        : "text-slate-600 hover:bg-slate-100/60 dark:text-slate-400 dark:hover:bg-slate-800/40"
-                    }`}
-                  >
-                    <span className={`h-2 w-2 rounded-full ${KIND_META[k].dot}`} />
-                    <span>{KIND_META[k].label}</span>
-                  </button>
-                ))}
-              </div>
-            </div>
           )}
-
-          <div>
-            <div className="mb-2 px-2 text-[11px] font-semibold tracking-wider text-slate-400 uppercase dark:text-slate-500">
-              项目
-            </div>
-            <div className="space-y-0.5">
-              <button
-                onClick={() => setSelectedProject("")}
-                className={`flex w-full items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs font-medium transition ${
-                  selectedProject === ""
-                    ? "bg-slate-100 text-slate-900 dark:bg-slate-800 dark:text-slate-100"
-                    : "text-slate-600 hover:bg-slate-100/60 dark:text-slate-400 dark:hover:bg-slate-800/40"
-                }`}
-              >
-                <Folder className="h-3.5 w-3.5 text-slate-400" />
-                <span className="truncate">全部项目</span>
-              </button>
-              {projects.map((p) => (
-                <button
-                  key={p.name}
-                  onClick={() =>
-                    setSelectedProject(selectedProject === p.name ? "" : p.name)
-                  }
-                  className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs font-medium transition ${
-                    selectedProject === p.name
-                      ? "bg-slate-100 text-slate-900 dark:bg-slate-800 dark:text-slate-100"
-                      : "text-slate-600 hover:bg-slate-100/60 dark:text-slate-400 dark:hover:bg-slate-800/40"
-                  }`}
-                >
-                  <span className="flex items-center gap-2 truncate">
-                    <Folder className="h-3.5 w-3.5 shrink-0 text-slate-400" />
-                    <span className="truncate">{p.name}</span>
-                  </span>
-                  <span className="text-[11px] tabular-nums text-slate-400">
-                    {p.count}
-                  </span>
-                </button>
-              ))}
-            </div>
-          </div>
         </div>
 
-        {/* Status Footer */}
-        <div className="border-t border-slate-200/80 p-3 dark:border-slate-800/80">
-          <div className="rounded-xl bg-slate-50/90 p-2.5 ring-1 ring-slate-200/70 dark:bg-slate-900/70 dark:ring-slate-800">
-            <div className="flex items-center justify-between text-xs">
-              <span className="flex items-center gap-2 font-medium text-slate-700 dark:text-slate-200">
-                <span className="relative flex h-2 w-2">
-                  <span
-                    className={`absolute inline-flex h-full w-full rounded-full opacity-75 ${
-                      liveConnected ? "animate-ping bg-emerald-400" : "bg-amber-400"
-                    }`}
-                  />
-                  <span
-                    className={`relative inline-flex h-2 w-2 rounded-full ${
-                      liveConnected ? "bg-emerald-500" : "bg-amber-500"
-                    }`}
-                  />
-                </span>
-                {health?.counts.pending_jobs
-                  ? `整理中 (${health.counts.pending_jobs})`
-                  : liveConnected
-                  ? "服务在线"
-                  : "重连中..."}
-              </span>
-              <span className="text-[10px] text-slate-400">BM25 中文</span>
-            </div>
-            <div
-              className="mt-1.5 truncate text-[11px] text-slate-400 dark:text-slate-500"
-              title={health?.llm.model ?? ""}
-            >
-              模型: {health?.llm.model ?? "—"}
-            </div>
-          </div>
-        </div>
-      </aside>
-
-      {/* Main Content */}
-      <main className="flex min-w-0 flex-1 flex-col overflow-hidden">
-        {/* Top Search Bar */}
-        <header className="flex shrink-0 items-center justify-between gap-4 border-b border-slate-200/80 bg-white/75 px-6 py-3.5 backdrop-blur-md dark:border-slate-800/80 dark:bg-[#0f1522]/75">
-          <div className="relative flex max-w-xl flex-1 items-center">
-            <Search className="pointer-events-none absolute left-3.5 h-4 w-4 text-slate-400" />
+        {/* Center Floating Natural-Language Search Box */}
+        <div className="pointer-events-auto flex-1 max-w-xl">
+          <div className="glass-panel rounded-2xl px-3.5 py-2 flex items-center gap-2.5 focus-within:border-indigo-400 focus-within:ring-4 focus-within:ring-indigo-100/80 transition-all">
+            <Search className="w-4 h-4 text-indigo-500 shrink-0" />
             <input
               ref={searchInputRef}
               type="text"
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder={
-                tab === "memories"
-                  ? "搜索记忆、偏好、踩坑记录或代码标识符..."
-                  : "搜索历史会话标题或摘要..."
-              }
-              className="w-full rounded-xl border border-slate-200/90 bg-slate-50/80 py-2 pl-10 pr-20 text-sm text-slate-900 placeholder:text-slate-400 transition focus:border-indigo-400 focus:bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500/15 dark:border-slate-700/80 dark:bg-slate-900/70 dark:text-slate-100 dark:focus:border-indigo-500 dark:focus:bg-slate-900"
+              placeholder="输入一句话找相关记忆，例如：构建卡住怎么解决…（Ctrl+K）"
+              className="w-full bg-transparent text-[13.5px] text-slate-800 placeholder:text-slate-400 focus:outline-none"
             />
-            {query ? (
-              <button
-                onClick={() => setQuery("")}
-                className="absolute right-3 rounded p-0.5 text-slate-400 hover:bg-slate-200/60 hover:text-slate-600 dark:hover:bg-slate-700"
-              >
-                <X className="h-3.5 w-3.5" />
-              </button>
-            ) : (
-              <button
-                onClick={() => setPaletteOpen(true)}
-                className="absolute right-2.5 flex items-center gap-0.5 rounded-md border border-slate-200 bg-white px-1.5 py-0.5 text-[11px] font-medium text-slate-400 shadow-2xs transition hover:border-slate-300 hover:text-slate-600 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-400"
-              >
-                <Command className="h-3 w-3" />K
-              </button>
-            )}
-          </div>
-
-          <div className="flex items-center gap-3">
-            {liveFlash && (
-              <span className="inline-flex items-center gap-1.5 rounded-full bg-emerald-50 px-2.5 py-1 text-xs font-medium text-emerald-700 ring-1 ring-emerald-200 dark:bg-emerald-500/15 dark:text-emerald-300 dark:ring-emerald-500/30">
-                <Activity className="h-3.5 w-3.5" />
-                {liveFlash}
+            {queryResult && queryResult.nodes.length > 0 && (
+              <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-indigo-50 text-indigo-700 border border-indigo-100 shrink-0">
+                串出 {queryResult.nodes.length} 条
               </span>
             )}
-            {tab === "memories" && (
-              <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-500 select-none dark:text-slate-400">
-                <input
-                  type="checkbox"
-                  checked={includeSuperseded}
-                  onChange={(e) => setIncludeSuperseded(e.target.checked)}
-                  className="h-3.5 w-3.5 rounded border-slate-300 accent-indigo-600"
-                />
-                显示已替代历史
-              </label>
+            {query && (
+              <button
+                onClick={() => {
+                  setQuery('');
+                  setSelectedNodeId(null);
+                  setDetail(null);
+                  setQueryResult(null);
+                }}
+                className="p-1 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-100 cursor-pointer"
+                aria-label="清空搜索"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
             )}
           </div>
-        </header>
 
-        {/* List Body */}
-        <div className="flex-1 overflow-y-auto px-6 py-5">
-          {tab === "memories" ? (
-            <div className="mx-auto max-w-4xl">
-              <div className="mb-4 flex items-center justify-between">
-                <div className="text-xs text-slate-500 dark:text-slate-400">
-                  {loading
-                    ? "检索中..."
-                    : `共 ${memories.length} 条记忆${selectedProject ? ` · 项目 ${selectedProject}` : ""}${
-                        selectedKind ? ` · ${KIND_META[selectedKind].label}` : ""
-                      }`}
-                </div>
-              </div>
-
-              {memories.length === 0 && !loading ? (
-                <EmptyState
-                  title={query ? "没有找到匹配的记忆" : "记忆库还是空的"}
-                  desc={
-                    query
-                      ? "试试换个关键词，或清空左侧的类型/项目筛选条件。"
-                      : "在 OpenCode 中正常对话，每轮结束后连连看会自动整理高价值记忆并实时出现在这里。"
-                  }
-                />
-              ) : (
-                <div className="grid gap-3">
-                  {memories.map(({ memory }) => {
-                    const meta = KIND_META[memory.kind] ?? KIND_META.decision;
-                    const isSelected = activeMemoryId === memory.id;
-                    const isSuperseded = memory.status === "superseded";
-                    return (
-                      <button
-                        key={memory.id}
-                        onClick={() => void openMemory(memory.id)}
-                        className={`animate-card-in group w-full rounded-2xl border p-4 text-left transition-all duration-150 ${
-                          isSelected
-                            ? "border-indigo-400 bg-indigo-50/40 shadow-sm ring-1 ring-indigo-400/30 dark:border-indigo-500/70 dark:bg-indigo-500/10"
-                            : "border-slate-200/80 bg-white hover:-translate-y-0.5 hover:border-slate-300 hover:shadow-md hover:shadow-slate-200/40 dark:border-slate-800/90 dark:bg-[#111827] dark:hover:border-slate-700 dark:hover:shadow-black/30"
-                        } ${isSuperseded ? "opacity-65" : ""}`}
-                      >
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div className="flex flex-wrap items-center gap-2">
-                            <span
-                              className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-[11px] font-medium ring-1 ${meta.badge}`}
-                            >
-                              <span className={`h-1.5 w-1.5 rounded-full ${meta.dot}`} />
-                              {meta.label}
-                            </span>
-                            {memory.project && (
-                              <span className="inline-flex items-center gap-1 rounded-md bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-300">
-                                <Folder className="h-3 w-3 text-slate-400" />
-                                {memory.project}
-                              </span>
-                            )}
-                            {isSuperseded && (
-                              <span className="rounded-md bg-slate-200/80 px-2 py-0.5 text-[11px] font-medium text-slate-600 dark:bg-slate-700 dark:text-slate-300">
-                                已被新结论替代
-                              </span>
-                            )}
-                            {(memory.history.length > 0 || memory.supersedes) && (
-                              <span className="inline-flex items-center gap-1 text-[11px] text-slate-400">
-                                <GitBranch className="h-3 w-3" />
-                                有演变记录
-                              </span>
-                            )}
-                          </div>
-                          <span className="flex items-center gap-1 text-[11px] text-slate-400">
-                            <Clock className="h-3 w-3" />
-                            {formatRelativeTime(memory.updated_at)}
-                          </span>
-                        </div>
-
-                        <h3 className="mt-2.5 text-[15px] font-semibold tracking-tight text-slate-900 group-hover:text-indigo-600 dark:text-slate-100 dark:group-hover:text-indigo-300">
-                          {memory.title}
-                        </h3>
-                        <p className="mt-1.5 line-clamp-2 text-sm leading-relaxed text-slate-600 dark:text-slate-300/90">
-                          {memory.content}
-                        </p>
-
-                        {memory.tags.length > 0 && (
-                          <div className="mt-3 flex flex-wrap items-center gap-1.5">
-                            {memory.tags.map((t) => (
-                              <span
-                                key={t}
-                                className="inline-flex items-center gap-1 rounded-md bg-slate-100/80 px-2 py-0.5 text-[11px] text-slate-500 dark:bg-slate-800/80 dark:text-slate-400"
-                              >
-                                <Tag className="h-2.5 w-2.5" />
-                                {t}
-                              </span>
-                            ))}
-                          </div>
-                        )}
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
-          ) : (
-            <div className="mx-auto max-w-4xl">
-              <div className="mb-4 text-xs text-slate-500 dark:text-slate-400">
-                {loading ? "加载中..." : `共 ${sessions.length} 条历史会话`}
-              </div>
-
-              {sessions.length === 0 && !loading ? (
-                <EmptyState
-                  title={query ? "没有找到匹配的会话" : "还没有采集到会话"}
-                  desc="运行 linklink install 并重启 OpenCode 后，对话会自动记录到这里。"
-                />
-              ) : (
-                <div className="grid gap-3">
-                  {sessions.map(({ session }) => {
-                    const isSelected = activeSessionId === session.id;
-                    return (
-                      <button
-                        key={session.id}
-                        onClick={() => void openSession(session.id)}
-                        className={`animate-card-in group w-full rounded-2xl border p-4 text-left transition-all duration-150 ${
-                          isSelected
-                            ? "border-indigo-400 bg-indigo-50/40 shadow-sm ring-1 ring-indigo-400/30 dark:border-indigo-500/70 dark:bg-indigo-500/10"
-                            : "border-slate-200/80 bg-white hover:-translate-y-0.5 hover:border-slate-300 hover:shadow-md hover:shadow-slate-200/40 dark:border-slate-800/90 dark:bg-[#111827] dark:hover:border-slate-700 dark:hover:shadow-black/30"
-                        }`}
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <div className="flex items-center gap-2">
-                            <span
-                              className={`h-2 w-2 rounded-full ${
-                                session.status === "active"
-                                  ? "bg-emerald-500"
-                                  : "bg-slate-400"
-                              }`}
-                            />
-                            {session.project && (
-                              <span className="inline-flex items-center gap-1 rounded-md bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-300">
-                                <Folder className="h-3 w-3 text-slate-400" />
-                                {session.project}
-                              </span>
-                            )}
-                            <span className="text-[11px] text-slate-400">
-                              {session.message_count} 条消息
-                            </span>
-                          </div>
-                          <span className="flex items-center gap-1 text-[11px] text-slate-400">
-                            <Clock className="h-3 w-3" />
-                            {formatRelativeTime(session.updated_at)}
-                          </span>
-                        </div>
-                        <h3 className="mt-2 text-[15px] font-semibold text-slate-900 group-hover:text-indigo-600 dark:text-slate-100 dark:group-hover:text-indigo-300">
-                          {session.title || "未命名会话"}
-                        </h3>
-                        <p className="mt-1.5 line-clamp-2 text-sm text-slate-600 dark:text-slate-400">
-                          {session.summary || "等待本轮对话结束后自动生成摘要..."}
-                        </p>
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
-            </div>
-          )}
-        </div>
-      </main>
-
-      {/* Right Slide-in Detail Panel */}
-      {drawer && (
-        <aside className="animate-slide-in flex w-[460px] shrink-0 flex-col border-l border-slate-200/80 bg-white shadow-2xl shadow-slate-900/5 dark:border-slate-800/80 dark:bg-[#0f1522] dark:shadow-black/40">
-          <div className="flex items-center justify-between border-b border-slate-200/80 px-5 py-3.5 dark:border-slate-800/80">
-            <div className="flex items-center gap-2 text-xs font-semibold text-slate-500 dark:text-slate-400">
-              {drawer.type === "memory" ? (
-                <>
-                  <BookOpen className="h-4 w-4 text-indigo-500" />
-                  记忆详情
-                </>
-              ) : (
-                <>
-                  <MessageSquare className="h-4 w-4 text-indigo-500" />
-                  会话详情
-                </>
-              )}
-            </div>
-            <button
-              onClick={() => setDrawer(null)}
-              className="flex h-7 w-7 items-center justify-center rounded-lg text-slate-400 transition hover:bg-slate-100 hover:text-slate-700 dark:hover:bg-slate-800 dark:hover:text-slate-200"
-            >
-              <X className="h-4 w-4" />
-            </button>
-          </div>
-
-          <div className="flex-1 overflow-y-auto px-5 py-5">
-            {drawerLoading ? (
-              <div className="py-12 text-center text-sm text-slate-400">
-                加载中...
-              </div>
-            ) : drawer.type === "memory" ? (
-              <MemoryDetailView
-                detail={drawer.detail}
-                onOpenMemory={(id) => void openMemory(id)}
-                onOpenSession={(id) => void openSession(id)}
-              />
-            ) : (
-              <SessionDetailView
-                detail={drawer.detail}
-                onOpenMemory={(id) => void openMemory(id)}
-              />
-            )}
-          </div>
-        </aside>
-      )}
-
-      {/* Ctrl+K Command Palette */}
-      {paletteOpen && (
-        <div
-          className="fixed inset-0 z-50 flex items-start justify-center bg-slate-950/40 pt-[12vh] backdrop-blur-xs"
-          onClick={() => setPaletteOpen(false)}
-        >
-          <div
-            className="animate-palette-in w-full max-w-xl overflow-hidden rounded-2xl border border-slate-200/80 bg-white shadow-2xl dark:border-slate-700/80 dark:bg-[#111827]"
-            onClick={(e) => e.stopPropagation()}
-          >
-            <div className="flex items-center gap-3 border-b border-slate-200/80 px-4 py-3 dark:border-slate-800">
-              <Search className="h-4 w-4 text-indigo-500" />
-              <input
-                ref={paletteInputRef}
-                type="text"
-                value={paletteQuery}
-                onChange={(e) => setPaletteQuery(e.target.value)}
-                placeholder="快速跳转记忆、会话或切换视图..."
-                className="flex-1 bg-transparent text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none dark:text-slate-100"
-              />
-              <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] text-slate-400 dark:bg-slate-800">
-                ESC
-              </span>
-            </div>
-
-            <div className="max-h-96 overflow-y-auto p-2">
-              {paletteMemories.length > 0 && (
-                <div className="mb-2">
-                  <div className="px-2.5 py-1 text-[11px] font-medium text-slate-400">
-                    记忆
-                  </div>
-                  {paletteMemories.map(({ memory }) => (
-                    <button
-                      key={memory.id}
-                      onClick={() => {
-                        setPaletteOpen(false);
-                        void openMemory(memory.id);
-                      }}
-                      className="flex w-full items-center justify-between rounded-xl px-3 py-2 text-left text-sm transition hover:bg-indigo-50 dark:hover:bg-indigo-500/15"
-                    >
-                      <div className="flex items-center gap-2.5 truncate">
-                        <span
-                          className={`h-2 w-2 shrink-0 rounded-full ${
-                            KIND_META[memory.kind]?.dot ?? "bg-indigo-500"
-                          }`}
-                        />
-                        <span className="truncate font-medium">
-                          {memory.title}
-                        </span>
-                      </div>
-                      <ChevronRight className="h-4 w-4 shrink-0 text-slate-400" />
-                    </button>
-                  ))}
-                </div>
-              )}
-
-              {paletteSessions.length > 0 && (
-                <div className="mb-2">
-                  <div className="px-2.5 py-1 text-[11px] font-medium text-slate-400">
-                    会话
-                  </div>
-                  {paletteSessions.map(({ session }) => (
-                    <button
-                      key={session.id}
-                      onClick={() => {
-                        setPaletteOpen(false);
-                        void openSession(session.id);
-                      }}
-                      className="flex w-full items-center justify-between rounded-xl px-3 py-2 text-left text-sm transition hover:bg-indigo-50 dark:hover:bg-indigo-500/15"
-                    >
-                      <div className="flex items-center gap-2.5 truncate">
-                        <MessageSquare className="h-3.5 w-3.5 shrink-0 text-slate-400" />
-                        <span className="truncate">
-                          {session.title || "未命名会话"}
-                        </span>
-                      </div>
-                      <ChevronRight className="h-4 w-4 shrink-0 text-slate-400" />
-                    </button>
-                  ))}
-                </div>
-              )}
-
-              <div className="border-t border-slate-100 pt-2 dark:border-slate-800">
-                <div className="px-2.5 py-1 text-[11px] font-medium text-slate-400">
-                  快捷操作
-                </div>
+          {/* Quick sample query chips in demo mode when search is empty */}
+          {demoMode && !query && !selectedNodeId && viewMode === 'graph' && (
+            <div className="mt-2 flex items-center justify-center gap-1.5 flex-wrap">
+              {DEMO_SAMPLE_QUERIES.map((sq) => (
                 <button
-                  onClick={() => {
-                    setDark((d) => !d);
-                    setPaletteOpen(false);
-                  }}
-                  className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-sm transition hover:bg-slate-100 dark:hover:bg-slate-800"
+                  key={sq}
+                  onClick={() => setQuery(sq)}
+                  className="glass-pill px-2.5 py-1 rounded-full text-[11px] font-medium text-slate-600 hover:text-indigo-700 hover:border-indigo-300 transition-colors cursor-pointer"
                 >
-                  {dark ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
-                  切换为{dark ? "浅色" : "深色"}主题
+                  试试：{sq}
                 </button>
-                <button
-                  onClick={() => {
-                    setTab(tab === "memories" ? "sessions" : "memories");
-                    setPaletteOpen(false);
-                  }}
-                  className="flex w-full items-center gap-2.5 rounded-xl px-3 py-2 text-left text-sm transition hover:bg-slate-100 dark:hover:bg-slate-800"
-                >
-                  <ArrowRight className="h-4 w-4" />
-                  切换到{tab === "memories" ? "会话记录" : "记忆库"}
-                </button>
-              </div>
-            </div>
-          </div>
-        </div>
-      )}
-    </div>
-  );
-}
-
-function EmptyState({ title, desc }: { title: string; desc: string }) {
-  return (
-    <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-slate-200 bg-white/60 px-6 py-16 text-center dark:border-slate-800 dark:bg-slate-900/40">
-      <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-indigo-50 text-indigo-500 dark:bg-indigo-500/15 dark:text-indigo-300">
-        <Sparkles className="h-6 w-6" />
-      </div>
-      <h3 className="mt-4 text-sm font-semibold text-slate-800 dark:text-slate-100">
-        {title}
-      </h3>
-      <p className="mt-1.5 max-w-sm text-xs leading-relaxed text-slate-500 dark:text-slate-400">
-        {desc}
-      </p>
-    </div>
-  );
-}
-
-function MemoryDetailView({
-  detail,
-  onOpenMemory,
-  onOpenSession,
-}: {
-  detail: MemoryDetail;
-  onOpenMemory: (id: string) => void;
-  onOpenSession: (id: string) => void;
-}) {
-  const { memory, source_session, source_messages, superseded_by_memory, supersedes_memory } =
-    detail;
-  const meta = KIND_META[memory.kind] ?? KIND_META.decision;
-
-  return (
-    <div className="space-y-5">
-      <div>
-        <div className="flex flex-wrap items-center gap-2">
-          <span
-            className={`inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-xs font-medium ring-1 ${meta.badge}`}
-          >
-            <span className={`h-1.5 w-1.5 rounded-full ${meta.dot}`} />
-            {meta.label}
-          </span>
-          {memory.project && (
-            <span className="inline-flex items-center gap-1 rounded-md bg-slate-100 px-2 py-0.5 text-xs font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-300">
-              <Folder className="h-3 w-3 text-slate-400" />
-              {memory.project}
-            </span>
-          )}
-          {memory.status === "superseded" && (
-            <span className="rounded-md bg-amber-100 px-2 py-0.5 text-xs font-medium text-amber-800 dark:bg-amber-500/20 dark:text-amber-300">
-              已替代
-            </span>
-          )}
-        </div>
-
-        <h2 className="mt-3 text-lg font-semibold leading-snug text-slate-900 dark:text-slate-50">
-          {memory.title}
-        </h2>
-        <div className="mt-1.5 text-xs text-slate-400">
-          更新于 {formatFullTime(memory.updated_at)}
-        </div>
-      </div>
-
-      <div className="rounded-xl bg-slate-50 p-4 text-sm leading-relaxed whitespace-pre-wrap text-slate-700 ring-1 ring-slate-200/70 dark:bg-slate-900/70 dark:text-slate-200 dark:ring-slate-800">
-        {memory.content}
-      </div>
-
-      {memory.tags.length > 0 && (
-        <div className="flex flex-wrap gap-1.5">
-          {memory.tags.map((t) => (
-            <span
-              key={t}
-              className="inline-flex items-center gap-1 rounded-md bg-slate-100 px-2 py-0.5 text-xs text-slate-600 dark:bg-slate-800 dark:text-slate-300"
-            >
-              <Tag className="h-3 w-3 text-slate-400" />
-              {t}
-            </span>
-          ))}
-        </div>
-      )}
-
-      {/* Supersede / Evolution Links */}
-      {(superseded_by_memory || supersedes_memory || memory.history.length > 0) && (
-        <div className="space-y-2.5 border-t border-slate-200/80 pt-4 dark:border-slate-800">
-          <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-500 dark:text-slate-400">
-            <History className="h-3.5 w-3.5" />
-            演变历史
-          </div>
-
-          {superseded_by_memory && (
-            <button
-              onClick={() => onOpenMemory(superseded_by_memory.id)}
-              className="flex w-full items-center justify-between rounded-xl border border-amber-200 bg-amber-50/70 px-3.5 py-2.5 text-left text-xs transition hover:bg-amber-50 dark:border-amber-500/30 dark:bg-amber-500/10"
-            >
-              <div>
-                <div className="font-medium text-amber-800 dark:text-amber-300">
-                  已被更新的结论替代 →
-                </div>
-                <div className="mt-0.5 text-slate-700 dark:text-slate-200">
-                  {superseded_by_memory.title}
-                </div>
-              </div>
-              <ChevronRight className="h-4 w-4 text-amber-500" />
-            </button>
-          )}
-
-          {supersedes_memory && (
-            <button
-              onClick={() => onOpenMemory(supersedes_memory.id)}
-              className="flex w-full items-center justify-between rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-left text-xs transition hover:bg-slate-100 dark:border-slate-800 dark:bg-slate-900/60 dark:hover:bg-slate-800/80"
-            >
-              <div>
-                <div className="font-medium text-slate-500 dark:text-slate-400">
-                  替代了旧记忆
-                </div>
-                <div className="mt-0.5 text-slate-700 dark:text-slate-200">
-                  {supersedes_memory.title}
-                </div>
-              </div>
-              <ChevronRight className="h-4 w-4 text-slate-400" />
-            </button>
-          )}
-
-          {memory.history.map((rev, i) => (
-            <div
-              key={i}
-              className="rounded-xl border border-slate-200/70 bg-slate-50/60 p-3 text-xs dark:border-slate-800 dark:bg-slate-900/40"
-            >
-              <div className="flex items-center justify-between text-slate-400">
-                <span>合并前版本</span>
-                <span>{formatFullTime(rev.timestamp)}</span>
-              </div>
-              <div className="mt-1 font-medium text-slate-700 dark:text-slate-200">
-                {rev.previous_title}
-              </div>
-              <div className="mt-1 text-slate-500 dark:text-slate-400">
-                {rev.previous_content}
-              </div>
-            </div>
-          ))}
-        </div>
-      )}
-
-      {/* Source Session */}
-      {source_session && (
-        <div className="space-y-3 border-t border-slate-200/80 pt-4 dark:border-slate-800">
-          <div className="flex items-center justify-between">
-            <span className="flex items-center gap-1.5 text-xs font-semibold text-slate-500 dark:text-slate-400">
-              <MessageSquare className="h-3.5 w-3.5" />
-              来源会话
-            </span>
-            <button
-              onClick={() => onOpenSession(source_session.id)}
-              className="inline-flex items-center gap-1 text-xs font-medium text-indigo-600 hover:text-indigo-700 dark:text-indigo-400"
-            >
-              查看完整会话
-              <ArrowRight className="h-3 w-3" />
-            </button>
-          </div>
-
-          <div className="rounded-xl border border-slate-200/80 bg-slate-50/70 p-3 dark:border-slate-800 dark:bg-slate-900/50">
-            <div className="text-xs font-semibold text-slate-800 dark:text-slate-100">
-              {source_session.title || "未命名会话"}
-            </div>
-            {source_session.summary && (
-              <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                {source_session.summary}
-              </p>
-            )}
-          </div>
-
-          {source_messages.length > 0 && (
-            <div className="space-y-2">
-              {source_messages.slice(-4).map((m) => (
-                <div
-                  key={m.id}
-                  className={`rounded-xl px-3 py-2 text-xs leading-relaxed ${
-                    m.role === "user"
-                      ? "bg-indigo-50/70 text-slate-800 dark:bg-indigo-500/15 dark:text-slate-100"
-                      : "bg-slate-100/80 text-slate-600 dark:bg-slate-800/70 dark:text-slate-300"
-                  }`}
-                >
-                  <div className="mb-1 flex items-center gap-1 text-[10px] font-medium text-slate-400">
-                    {m.role === "user" ? (
-                      <>
-                        <User className="h-3 w-3" /> 用户
-                      </>
-                    ) : (
-                      <>
-                        <Bot className="h-3 w-3" /> 助手
-                      </>
-                    )}
-                  </div>
-                  <div className="line-clamp-4 whitespace-pre-wrap">{m.content}</div>
-                </div>
               ))}
             </div>
           )}
         </div>
-      )}
-    </div>
-  );
-}
 
-function SessionDetailView({
-  detail,
-  onOpenMemory,
-}: {
-  detail: SessionDetail;
-  onOpenMemory: (id: string) => void;
-}) {
-  const { session, messages, memories } = detail;
-
-  return (
-    <div className="space-y-5">
-      <div>
-        <div className="flex items-center gap-2">
-          {session.project && (
-            <span className="inline-flex items-center gap-1 rounded-md bg-slate-100 px-2 py-0.5 text-xs font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-300">
-              <Folder className="h-3 w-3 text-slate-400" />
-              {session.project}
-            </span>
-          )}
-          <span className="text-xs text-slate-400">
-            {formatFullTime(session.started_at)}
-          </span>
-        </div>
-        <h2 className="mt-2.5 text-lg font-semibold text-slate-900 dark:text-slate-50">
-          {session.title || "未命名会话"}
-        </h2>
-        {session.summary && (
-          <p className="mt-2 rounded-xl bg-indigo-50/70 p-3 text-xs leading-relaxed text-indigo-900 dark:bg-indigo-500/10 dark:text-indigo-200">
-            {session.summary}
-          </p>
-        )}
-      </div>
-
-      {memories.length > 0 && (
-        <div className="space-y-2 border-t border-slate-200/80 pt-4 dark:border-slate-800">
-          <div className="text-xs font-semibold text-slate-500 dark:text-slate-400">
-            本次会话提炼的记忆 ({memories.length})
-          </div>
-          <div className="space-y-1.5">
-            {memories.map((m: Memory) => (
-              <button
-                key={m.id}
-                onClick={() => onOpenMemory(m.id)}
-                className="flex w-full items-center justify-between rounded-xl border border-slate-200/80 bg-slate-50/80 px-3 py-2 text-left text-xs transition hover:border-indigo-300 hover:bg-indigo-50/40 dark:border-slate-800 dark:bg-slate-900/60 dark:hover:border-indigo-500/50"
-              >
-                <div className="flex items-center gap-2 truncate">
-                  <span
-                    className={`h-2 w-2 shrink-0 rounded-full ${
-                      KIND_META[m.kind]?.dot ?? "bg-indigo-500"
-                    }`}
-                  />
-                  <span className="truncate font-medium text-slate-800 dark:text-slate-100">
-                    {m.title}
-                  </span>
-                </div>
-                <ChevronRight className="h-3.5 w-3.5 shrink-0 text-slate-400" />
-              </button>
-            ))}
-          </div>
-        </div>
-      )}
-
-      <div className="space-y-2.5 border-t border-slate-200/80 pt-4 dark:border-slate-800">
-        <div className="text-xs font-semibold text-slate-500 dark:text-slate-400">
-          对话记录 ({messages.length})
-        </div>
-        {messages.map((m) => (
-          <div
-            key={m.id}
-            className={`rounded-xl px-3.5 py-2.5 text-xs leading-relaxed ${
-              m.role === "user"
-                ? "bg-indigo-50/80 text-slate-900 dark:bg-indigo-500/15 dark:text-slate-100"
-                : "bg-slate-100/80 text-slate-700 dark:bg-slate-800/70 dark:text-slate-200"
+        {/* Right Controls */}
+        <div className="pointer-events-auto glass-panel rounded-2xl p-1.5 flex items-center gap-1 shrink-0">
+          <button
+            onClick={() => setViewMode('graph')}
+            className={`px-2.5 py-1.5 rounded-xl text-xs font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
+              viewMode === 'graph'
+                ? 'bg-indigo-600 text-white shadow-xs'
+                : 'text-slate-600 hover:bg-slate-100'
             }`}
           >
-            <div className="mb-1 flex items-center justify-between text-[10px] text-slate-400">
-              <span className="flex items-center gap-1 font-medium">
-                {m.role === "user" ? (
-                  <>
-                    <User className="h-3 w-3" /> 用户
-                  </>
-                ) : (
-                  <>
-                    <Bot className="h-3 w-3" /> 助手
-                  </>
-                )}
-              </span>
-              <span>{formatRelativeTime(m.created_at)}</span>
+            <Network className="w-3.5 h-3.5" />
+            图谱
+          </button>
+          <button
+            onClick={() => setViewMode('list')}
+            className={`px-2.5 py-1.5 rounded-xl text-xs font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
+              viewMode === 'list'
+                ? 'bg-indigo-600 text-white shadow-xs'
+                : 'text-slate-600 hover:bg-slate-100'
+            }`}
+          >
+            <LayoutGrid className="w-3.5 h-3.5" />
+            列表
+          </button>
+
+          <div className="w-px h-5 bg-slate-200 mx-0.5" />
+
+          <button
+            onClick={() => setImportOpen(true)}
+            className="px-2.5 py-1.5 rounded-xl text-xs font-medium text-slate-700 hover:bg-indigo-50 hover:text-indigo-700 inline-flex items-center gap-1.5 transition-colors cursor-pointer"
+          >
+            <Database className="w-3.5 h-3.5 text-teal-600" />
+            导入历史
+          </button>
+
+          <button
+            onClick={() => toggleDemo(!demoMode)}
+            className={`px-2.5 py-1.5 rounded-xl text-xs font-medium inline-flex items-center gap-1.5 transition-colors cursor-pointer ${
+              demoMode
+                ? 'bg-amber-50 text-amber-800 border border-amber-200'
+                : 'text-slate-600 hover:bg-slate-100'
+            }`}
+            title="一键切换内置中文演示数据（不混入真实记忆）"
+          >
+            <Sparkles className="w-3.5 h-3.5 text-amber-500" />
+            演示
+          </button>
+
+          <button
+            onClick={() => setSettingsOpen(true)}
+            className="relative p-1.5 rounded-xl text-slate-600 hover:bg-slate-100 hover:text-slate-900 transition-colors cursor-pointer"
+            title="模型配置与状态"
+          >
+            <Settings className="w-4 h-4" />
+            {health && !health.llm.configured && (
+              <span className="absolute top-1 right-1 w-2 h-2 rounded-full bg-amber-500 ring-2 ring-white" />
+            )}
+          </button>
+        </div>
+      </header>
+
+      {/* Bottom-Left Floating Legend & Project Filters */}
+      {!isEmptyReal && (
+        <div className="fixed bottom-4 left-4 z-20 flex flex-col gap-2 max-w-[calc(100vw-8rem)]">
+          {/* Project filter pills */}
+          {graph.projects.length > 0 && (
+            <div className="glass-pill rounded-2xl px-2.5 py-1.5 flex items-center gap-1 flex-wrap">
+              <button
+                onClick={() => setProjectFilter(null)}
+                className={`px-2.5 py-0.5 rounded-full text-[11px] font-medium transition-colors cursor-pointer ${
+                  projectFilter === null
+                    ? 'bg-slate-800 text-white'
+                    : 'text-slate-600 hover:bg-slate-100'
+                }`}
+              >
+                全部项目 ({graph.nodes.length})
+              </button>
+              {graph.projects.map((p) => (
+                <button
+                  key={p}
+                  onClick={() => setProjectFilter(projectFilter === p ? null : p)}
+                  className={`px-2.5 py-0.5 rounded-full text-[11px] font-medium transition-colors cursor-pointer ${
+                    projectFilter === p
+                      ? 'bg-indigo-600 text-white'
+                      : 'text-slate-600 hover:bg-slate-100'
+                  }`}
+                >
+                  {p}
+                </button>
+              ))}
             </div>
-            <div className="whitespace-pre-wrap">{m.content}</div>
+          )}
+
+          {/* Memory type legend */}
+          <div className="glass-pill rounded-2xl px-3 py-1.5 flex items-center gap-2.5 flex-wrap w-fit">
+            {(Object.keys(KIND_META) as MemoryKind[]).map((k) => {
+              const m = KIND_META[k];
+              const active = kindFilter === k;
+              return (
+                <button
+                  key={k}
+                  onClick={() => setKindFilter(active ? null : k)}
+                  className={`inline-flex items-center gap-1.5 text-[11px] font-medium px-2 py-0.5 rounded-full transition-all cursor-pointer ${
+                    active
+                      ? 'bg-slate-800 text-white'
+                      : kindFilter
+                      ? 'opacity-45 hover:opacity-80 text-slate-600'
+                      : 'text-slate-600 hover:bg-slate-100'
+                  }`}
+                >
+                  <span
+                    className="w-2.5 h-2.5 rounded-full shrink-0"
+                    style={{ backgroundColor: m.color }}
+                  />
+                  {m.label}
+                </button>
+              );
+            })}
           </div>
-        ))}
-      </div>
+        </div>
+      )}
+
+      {/* Bottom-Right Zoom & Fit Controls */}
+      {viewMode === 'graph' && !isEmptyReal && (
+        <div
+          className={`fixed bottom-4 z-20 glass-pill rounded-2xl p-1 flex items-center gap-0.5 transition-all ${
+            selectedNode ? 'right-[418px]' : 'right-4'
+          }`}
+        >
+          <button
+            onClick={() => triggerCamera('zoom_in')}
+            className="p-2 rounded-xl text-slate-600 hover:text-slate-900 hover:bg-slate-100 cursor-pointer"
+            title="放大"
+          >
+            <ZoomIn className="w-4 h-4" />
+          </button>
+          <button
+            onClick={() => triggerCamera('zoom_out')}
+            className="p-2 rounded-xl text-slate-600 hover:text-slate-900 hover:bg-slate-100 cursor-pointer"
+            title="缩小"
+          >
+            <ZoomOut className="w-4 h-4" />
+          </button>
+          <button
+            onClick={() => triggerCamera('fit')}
+            className="p-2 rounded-xl text-slate-600 hover:text-slate-900 hover:bg-slate-100 cursor-pointer"
+            title="重置全景视角"
+          >
+            <Maximize2 className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
+      {/* Empty State Onboarding Card */}
+      {isEmptyReal && (
+        <div className="fixed inset-0 z-20 pointer-events-none flex items-center justify-center p-6">
+          <div className="pointer-events-auto max-w-md w-full glass-panel rounded-3xl p-7 text-center animate-modal-in">
+            <div className="w-14 h-14 rounded-2xl bg-gradient-to-br from-indigo-500 to-teal-500 text-white flex items-center justify-center mx-auto mb-4 shadow-md">
+              <Sparkles className="w-7 h-7" />
+            </div>
+            <h1 className="text-lg font-bold text-slate-900 mb-2">
+              欢迎使用连连看 · linklink
+            </h1>
+            <p className="text-sm text-slate-500 leading-relaxed mb-6">
+              你的本地记忆库目前还是空的。你可以导入本机 OpenCode / Grok Build 的历史会话，或先开启内置演示数据体验关系图谱的连线高亮效果。
+            </p>
+            <div className="flex flex-col sm:flex-row items-center justify-center gap-2.5">
+              <button
+                onClick={() => toggleDemo(true)}
+                className="w-full sm:w-auto px-5 py-2.5 rounded-xl text-xs font-semibold bg-indigo-600 text-white hover:bg-indigo-700 shadow-xs inline-flex items-center justify-center gap-1.5 cursor-pointer"
+              >
+                <Sparkles className="w-4 h-4" />
+                开启演示数据体验图谱
+              </button>
+              <button
+                onClick={() => setImportOpen(true)}
+                className="w-full sm:w-auto px-5 py-2.5 rounded-xl text-xs font-semibold bg-white text-slate-700 border border-slate-200 hover:border-indigo-300 inline-flex items-center justify-center gap-1.5 cursor-pointer"
+              >
+                <Database className="w-4 h-4 text-teal-600" />
+                导入历史会话
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Floating Translucent Detail Card */}
+      {selectedNode && (
+        <DetailCard
+          node={selectedNode}
+          detail={detail}
+          connectedEdges={connectedEdges}
+          onClose={() => handleSelectNode(null)}
+          onJumpToNode={(id) => {
+            const target = graph.nodes.find((n) => n.id === id);
+            if (target) handleSelectNode(target);
+          }}
+        />
+      )}
+
+      {/* History Import Modal */}
+      <ImportModal
+        open={importOpen}
+        onClose={() => setImportOpen(false)}
+        onImportDone={() => {
+          fetchHealth();
+          if (!demoMode) fetchGraph();
+        }}
+      />
+
+      {/* Settings Modal */}
+      <SettingsModal
+        open={settingsOpen}
+        demoMode={demoMode}
+        health={health}
+        onToggleDemo={toggleDemo}
+        onClose={() => setSettingsOpen(false)}
+        onSaved={fetchHealth}
+      />
     </div>
   );
 }

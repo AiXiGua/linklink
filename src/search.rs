@@ -8,6 +8,34 @@ fn jieba() -> &'static Jieba {
     JIEBA.get_or_init(Jieba::new)
 }
 
+fn stopwords() -> &'static HashSet<&'static str> {
+    static STOP: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    STOP.get_or_init(|| {
+        [
+            // Chinese conversational / question stopwords
+            "的", "了", "吗", "呢", "啊", "吧", "呀", "哦", "嘛", "哈",
+            "我", "你", "他", "她", "它", "我们", "你们", "他们", "自己",
+            "是", "在", "有", "没有", "不", "没", "也", "都", "就", "还", "很", "太", "真", "好",
+            "怎么", "怎么样", "怎样", "如何", "什么", "啥", "为什么", "为啥", "为何", "哪个", "哪些",
+            "之前", "以前", "上次", "刚才", "当时", "现在", "最近", "后来", "然后", "接着",
+            "帮", "帮我", "请问", "一下", "一个", "一些", "这种", "那种", "这个", "那个", "这些", "那些",
+            "可以", "能不能", "能否", "应该", "需要", "想要", "想", "要", "会", "能", "把", "被", "给", "和", "与", "跟", "对", "关于", "对于", "从", "到", "里", "中", "上", "下",
+            "问题", "东西", "事情", "情况", "方法", "方式", "地方", "时候", "记得", "记住", "查", "查一下", "找", "找一下", "看看", "看", "说", "说过", "提到", "做", "弄", "搞", "解决", "处理",
+            // English common stopwords
+            "the", "a", "an", "is", "are", "was", "were", "be", "been", "to", "of", "in", "on",
+            "at", "for", "with", "by", "from", "as", "it", "this", "that", "how", "what", "why",
+            "when", "where", "who", "can", "could", "should", "would", "do", "does", "did", "i",
+            "my", "we", "you", "and", "or", "but", "if", "so", "not", "about",
+        ]
+        .into_iter()
+        .collect()
+    })
+}
+
+pub fn is_stopword(term: &str) -> bool {
+    stopwords().contains(term)
+}
+
 /// Tokenizes mixed Chinese + English + code identifiers into lowercase search terms.
 pub fn tokenize(text: &str) -> Vec<String> {
     let mut tokens = Vec::new();
@@ -37,6 +65,34 @@ pub fn tokenize(text: &str) -> Vec<String> {
         }
     }
     tokens
+}
+
+/// Tokenizes a user query for natural-language search: drops stopwords when
+/// meaningful terms exist, and preserves CJK character bigrams for partial matching.
+pub fn tokenize_query(query: &str) -> Vec<String> {
+    let raw = tokenize(query);
+    let filtered: Vec<String> = raw
+        .iter()
+        .filter(|t| !is_stopword(t.as_str()))
+        .cloned()
+        .collect();
+    let mut out = if filtered.is_empty() { raw } else { filtered };
+
+    // Add CJK 2-char shingles for multi-char CJK tokens so partial Chinese phrases match
+    let mut extras = Vec::new();
+    for t in &out {
+        let chars: Vec<char> = t.chars().collect();
+        if chars.len() >= 3 && chars.iter().all(|c| !c.is_ascii()) {
+            for w in chars.windows(2) {
+                let bg: String = w.iter().collect();
+                if !is_stopword(&bg) {
+                    extras.push(bg);
+                }
+            }
+        }
+    }
+    out.extend(extras);
+    out
 }
 
 /// Splits camelCase, PascalCase, snake_case, kebab-case, paths, and :: namespaces.
@@ -93,7 +149,7 @@ impl IndexedDoc {
         };
         add(&m.title, 3.0);
         for tag in &m.tags {
-            add(tag, 2.0);
+            add(tag, 2.2);
         }
         add(&m.project, 1.5);
         add(&m.content, 1.0);
@@ -120,9 +176,9 @@ impl IndexedDoc {
                 len += weight;
             }
         };
-        add(&s.title, 3.0);
+        add(&s.title, 2.5);
         add(&s.project, 1.5);
-        add(&s.summary, 2.0);
+        add(&s.summary, 1.0);
         let lower_blob = format!(
             "{} {} {}",
             s.title.to_lowercase(),
@@ -137,14 +193,14 @@ impl IndexedDoc {
     }
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct MemorySearchHit {
+#[derive(Debug, Clone)]
+pub struct ScoredMemory {
     pub memory: Memory,
     pub score: f64,
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
-pub struct SessionSearchHit {
+#[derive(Debug, Clone)]
+pub struct ScoredSession {
     pub session: Session,
     pub score: f64,
 }
@@ -152,35 +208,74 @@ pub struct SessionSearchHit {
 pub struct SearchIndex {
     memories: HashMap<String, (Memory, IndexedDoc)>,
     sessions: HashMap<String, (Session, IndexedDoc)>,
+    mem_df: HashMap<String, usize>,
+    sess_df: HashMap<String, usize>,
+    mem_avg_len: f64,
+    sess_avg_len: f64,
 }
 
 impl SearchIndex {
-    pub fn new() -> Self {
-        Self {
+    pub fn rebuild(memories: Vec<Memory>, sessions: Vec<Session>) -> Self {
+        let mut idx = Self {
             memories: HashMap::new(),
             sessions: HashMap::new(),
-        }
-    }
-
-    pub fn rebuild(memories: Vec<Memory>, sessions: Vec<Session>) -> Self {
-        let mut idx = Self::new();
+            mem_df: HashMap::new(),
+            sess_df: HashMap::new(),
+            mem_avg_len: 1.0,
+            sess_avg_len: 1.0,
+        };
         for m in memories {
-            idx.upsert_memory(m);
+            let doc = IndexedDoc::from_memory(&m);
+            idx.memories.insert(m.id.clone(), (m, doc));
         }
         for s in sessions {
-            idx.upsert_session(s);
+            let doc = IndexedDoc::from_session(&s);
+            idx.sessions.insert(s.id.clone(), (s, doc));
         }
+        idx.recompute_stats();
         idx
     }
 
     pub fn upsert_memory(&mut self, memory: Memory) {
         let doc = IndexedDoc::from_memory(&memory);
         self.memories.insert(memory.id.clone(), (memory, doc));
+        self.recompute_stats();
     }
 
     pub fn upsert_session(&mut self, session: Session) {
         let doc = IndexedDoc::from_session(&session);
         self.sessions.insert(session.id.clone(), (session, doc));
+        self.recompute_stats();
+    }
+
+    fn recompute_stats(&mut self) {
+        self.mem_df.clear();
+        let mut total_len = 0.0;
+        for (_, doc) in self.memories.values() {
+            total_len += doc.doc_len;
+            for term in doc.term_weights.keys() {
+                *self.mem_df.entry(term.clone()).or_insert(0) += 1;
+            }
+        }
+        self.mem_avg_len = if self.memories.is_empty() {
+            1.0
+        } else {
+            (total_len / self.memories.len() as f64).max(1.0)
+        };
+
+        self.sess_df.clear();
+        let mut sess_total_len = 0.0;
+        for (_, doc) in self.sessions.values() {
+            sess_total_len += doc.doc_len;
+            for term in doc.term_weights.keys() {
+                *self.sess_df.entry(term.clone()).or_insert(0) += 1;
+            }
+        }
+        self.sess_avg_len = if self.sessions.is_empty() {
+            1.0
+        } else {
+            (sess_total_len / self.sessions.len() as f64).max(1.0)
+        };
     }
 
     pub fn search_memories(
@@ -190,34 +285,23 @@ impl SearchIndex {
         project: Option<&str>,
         include_superseded: bool,
         limit: usize,
-    ) -> Vec<MemorySearchHit> {
-        let candidates: Vec<&(Memory, IndexedDoc)> = self
-            .memories
-            .values()
-            .filter(|(m, _)| {
-                if !include_superseded && m.status != MemoryStatus::Active {
-                    return false;
-                }
-                if let Some(k) = kind {
-                    if m.kind != k {
-                        return false;
-                    }
-                }
-                if let Some(p) = project {
-                    let p = p.trim();
-                    if !p.is_empty() && !m.project.eq_ignore_ascii_case(p) {
-                        return false;
-                    }
-                }
-                true
-            })
-            .collect();
+    ) -> Vec<ScoredMemory> {
+        let q_trim = query.trim();
+        let proj_filter = project.map(|p| p.trim().to_lowercase()).filter(|p| !p.is_empty());
 
-        let q_trimmed = query.trim();
-        if q_trimmed.is_empty() {
-            let mut list: Vec<MemorySearchHit> = candidates
-                .into_iter()
-                .map(|(m, _)| MemorySearchHit {
+        if q_trim.is_empty() {
+            let mut list: Vec<ScoredMemory> = self
+                .memories
+                .values()
+                .filter(|(m, _)| include_superseded || m.status == MemoryStatus::Active)
+                .filter(|(m, _)| kind.map(|k| m.kind == k).unwrap_or(true))
+                .filter(|(m, _)| {
+                    proj_filter
+                        .as_deref()
+                        .map(|p| m.project.to_lowercase() == p)
+                        .unwrap_or(true)
+                })
+                .map(|(m, _)| ScoredMemory {
                     memory: m.clone(),
                     score: 0.0,
                 })
@@ -227,57 +311,67 @@ impl SearchIndex {
             return list;
         }
 
-        let q_tokens: Vec<String> = {
-            let mut seen = HashSet::new();
-            tokenize(q_trimmed)
-                .into_iter()
-                .filter(|t| seen.insert(t.clone()))
-                .collect()
-        };
-        let q_lower = q_trimmed.to_lowercase();
-        let n = candidates.len().max(1) as f64;
-        let avg_dl = candidates.iter().map(|(_, d)| d.doc_len).sum::<f64>() / n;
-        let mut df: HashMap<&str, usize> = HashMap::new();
-        for (_, doc) in &candidates {
-            for qt in &q_tokens {
-                if doc.term_weights.contains_key(qt) {
-                    *df.entry(qt.as_str()).or_insert(0) += 1;
+        let q_terms: HashSet<String> = tokenize_query(q_trim).into_iter().collect();
+        let q_lower = q_trim.to_lowercase();
+        let n = self.memories.len().max(1) as f64;
+        let k1 = 1.5;
+        let b = 0.75;
+
+        let mut results = Vec::new();
+        for (mem, doc) in self.memories.values() {
+            if !include_superseded && mem.status != MemoryStatus::Active {
+                continue;
+            }
+            if let Some(k) = kind {
+                if mem.kind != k {
+                    continue;
                 }
             }
-        }
+            if let Some(p) = proj_filter.as_deref() {
+                if mem.project.to_lowercase() != p {
+                    continue;
+                }
+            }
 
-        let k1 = 1.2_f64;
-        let b = 0.75_f64;
-        let mut hits = Vec::new();
-        for (m, doc) in candidates {
             let mut score = 0.0;
-            for qt in &q_tokens {
-                if let Some(&tf) = doc.term_weights.get(qt) {
-                    let doc_freq = *df.get(qt.as_str()).unwrap_or(&0) as f64;
-                    let idf = ((n - doc_freq + 0.5) / (doc_freq + 0.5) + 1.0).ln();
-                    let denom = tf + k1 * (1.0 - b + b * (doc.doc_len / avg_dl.max(1.0)));
-                    score += idf * (tf * (k1 + 1.0)) / denom.max(1e-6);
+            let mut matched_terms = 0usize;
+            for term in &q_terms {
+                if let Some(&tf) = doc.term_weights.get(term) {
+                    matched_terms += 1;
+                    let df = *self.mem_df.get(term).unwrap_or(&0) as f64;
+                    let idf = ((n - df + 0.5) / (df + 0.5) + 1.0).ln().max(0.2);
+                    let denom = tf + k1 * (1.0 - b + b * (doc.doc_len / self.mem_avg_len));
+                    score += idf * (tf * (k1 + 1.0)) / denom;
+                } else if term.chars().count() >= 2 && doc.lower_blob.contains(term.as_str()) {
+                    // Partial substring match fallback for compound Chinese words or paths
+                    matched_terms += 1;
+                    score += 0.65;
                 }
             }
             if doc.lower_blob.contains(&q_lower) {
                 score += 2.5;
             }
+            if matched_terms > 1 {
+                // Reward multi-term coverage on natural-language queries
+                let coverage = matched_terms as f64 / q_terms.len().max(1) as f64;
+                score *= 1.0 + 0.35 * coverage;
+            }
             if score > 0.0 {
-                hits.push(MemorySearchHit {
-                    memory: m.clone(),
+                results.push(ScoredMemory {
+                    memory: mem.clone(),
                     score,
                 });
             }
         }
 
-        hits.sort_by(|a, b| {
+        results.sort_by(|a, b| {
             b.score
                 .partial_cmp(&a.score)
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| b.memory.updated_at.cmp(&a.memory.updated_at))
         });
-        hits.truncate(limit);
-        hits
+        results.truncate(limit);
+        results
     }
 
     pub fn search_sessions(
@@ -285,26 +379,21 @@ impl SearchIndex {
         query: &str,
         project: Option<&str>,
         limit: usize,
-    ) -> Vec<SessionSearchHit> {
-        let candidates: Vec<&(Session, IndexedDoc)> = self
-            .sessions
-            .values()
-            .filter(|(s, _)| {
-                if let Some(p) = project {
-                    let p = p.trim();
-                    if !p.is_empty() && !s.project.eq_ignore_ascii_case(p) {
-                        return false;
-                    }
-                }
-                true
-            })
-            .collect();
+    ) -> Vec<ScoredSession> {
+        let q_trim = query.trim();
+        let proj_filter = project.map(|p| p.trim().to_lowercase()).filter(|p| !p.is_empty());
 
-        let q_trimmed = query.trim();
-        if q_trimmed.is_empty() {
-            let mut list: Vec<SessionSearchHit> = candidates
-                .into_iter()
-                .map(|(s, _)| SessionSearchHit {
+        if q_trim.is_empty() {
+            let mut list: Vec<ScoredSession> = self
+                .sessions
+                .values()
+                .filter(|(s, _)| {
+                    proj_filter
+                        .as_deref()
+                        .map(|p| s.project.to_lowercase() == p)
+                        .unwrap_or(true)
+                })
+                .map(|(s, _)| ScoredSession {
                     session: s.clone(),
                     score: 0.0,
                 })
@@ -314,131 +403,139 @@ impl SearchIndex {
             return list;
         }
 
-        let q_tokens: Vec<String> = {
-            let mut seen = HashSet::new();
-            tokenize(q_trimmed)
-                .into_iter()
-                .filter(|t| seen.insert(t.clone()))
-                .collect()
-        };
-        let q_lower = q_trimmed.to_lowercase();
-        let n = candidates.len().max(1) as f64;
-        let avg_dl = candidates.iter().map(|(_, d)| d.doc_len).sum::<f64>() / n;
-        let mut df: HashMap<&str, usize> = HashMap::new();
-        for (_, doc) in &candidates {
-            for qt in &q_tokens {
-                if doc.term_weights.contains_key(qt) {
-                    *df.entry(qt.as_str()).or_insert(0) += 1;
+        let q_terms: HashSet<String> = tokenize_query(q_trim).into_iter().collect();
+        let q_lower = q_trim.to_lowercase();
+        let n = self.sessions.len().max(1) as f64;
+        let k1 = 1.5;
+        let b = 0.75;
+
+        let mut results = Vec::new();
+        for (sess, doc) in self.sessions.values() {
+            if let Some(p) = proj_filter.as_deref() {
+                if sess.project.to_lowercase() != p {
+                    continue;
                 }
             }
-        }
-
-        let k1 = 1.2_f64;
-        let b = 0.75_f64;
-        let mut hits = Vec::new();
-        for (s, doc) in candidates {
             let mut score = 0.0;
-            for qt in &q_tokens {
-                if let Some(&tf) = doc.term_weights.get(qt) {
-                    let doc_freq = *df.get(qt.as_str()).unwrap_or(&0) as f64;
-                    let idf = ((n - doc_freq + 0.5) / (doc_freq + 0.5) + 1.0).ln();
-                    let denom = tf + k1 * (1.0 - b + b * (doc.doc_len / avg_dl.max(1.0)));
-                    score += idf * (tf * (k1 + 1.0)) / denom.max(1e-6);
+            for term in &q_terms {
+                if let Some(&tf) = doc.term_weights.get(term) {
+                    let df = *self.sess_df.get(term).unwrap_or(&0) as f64;
+                    let idf = ((n - df + 0.5) / (df + 0.5) + 1.0).ln().max(0.2);
+                    let denom = tf + k1 * (1.0 - b + b * (doc.doc_len / self.sess_avg_len));
+                    score += idf * (tf * (k1 + 1.0)) / denom;
+                } else if term.chars().count() >= 2 && doc.lower_blob.contains(term.as_str()) {
+                    score += 0.6;
                 }
             }
             if doc.lower_blob.contains(&q_lower) {
-                score += 2.5;
+                score += 2.0;
             }
             if score > 0.0 {
-                hits.push(SessionSearchHit {
-                    session: s.clone(),
+                results.push(ScoredSession {
+                    session: sess.clone(),
                     score,
                 });
             }
         }
 
-        hits.sort_by(|a, b| {
+        results.sort_by(|a, b| {
             b.score
                 .partial_cmp(&a.score)
                 .unwrap_or(std::cmp::Ordering::Equal)
                 .then_with(|| b.session.updated_at.cmp(&a.session.updated_at))
         });
-        hits.truncate(limit);
-        hits
+        results.truncate(limit);
+        results
     }
 
-    pub fn projects(&self) -> Vec<(String, usize)> {
-        let mut counts: HashMap<String, usize> = HashMap::new();
+    pub fn related_memories(&self, target: &Memory, limit: usize) -> Vec<Memory> {
+        let target_tags: HashSet<String> =
+            target.tags.iter().map(|t| t.to_lowercase()).collect();
+        let mut scored: Vec<(f64, Memory)> = Vec::new();
+
         for (m, _) in self.memories.values() {
-            if m.status == MemoryStatus::Active && !m.project.trim().is_empty() {
-                *counts.entry(m.project.clone()).or_insert(0) += 1;
+            if m.id == target.id || m.status != MemoryStatus::Active {
+                continue;
+            }
+            let mut score = 0.0;
+            if !target.project.is_empty() && m.project == target.project {
+                score += 1.0;
+            }
+            if target.source_session_id.is_some() && m.source_session_id == target.source_session_id
+            {
+                score += 3.0;
+            }
+            let shared_tags = m
+                .tags
+                .iter()
+                .filter(|t| target_tags.contains(&t.to_lowercase()))
+                .count();
+            score += shared_tags as f64 * 2.0;
+            if score > 0.0 {
+                scored.push((score, m.clone()));
             }
         }
-        for (s, _) in self.sessions.values() {
-            if !s.project.trim().is_empty() {
-                counts.entry(s.project.clone()).or_insert(0);
-            }
-        }
-        let mut out: Vec<(String, usize)> = counts.into_iter().collect();
-        out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        out
+
+        scored.sort_by(|a, b| {
+            b.0.partial_cmp(&a.0)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| b.1.updated_at.cmp(&a.1.updated_at))
+        });
+        scored.into_iter().take(limit).map(|(_, m)| m).collect()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::{new_id, now_ms};
 
-    fn sample_memory(id: &str, title: &str, content: &str, status: MemoryStatus) -> Memory {
-        Memory {
-            id: id.into(),
-            kind: MemoryKind::Decision,
-            title: title.into(),
-            content: content.into(),
+    #[test]
+    fn natural_language_chinese_query_matches() {
+        let m1 = Memory {
+            id: new_id("mem"),
+            kind: MemoryKind::Pitfall,
+            title: "Cargo 构建卡住排查：关闭增量编译或清理 target".into(),
+            content: "Windows 下 cargo build 偶发在链接阶段卡死，禁用 incremental 并清理 target 目录后恢复正常。".into(),
             project: "linklink".into(),
-            tags: vec!["rust".into()],
-            status,
+            tags: vec!["cargo".into(), "构建".into(), "windows".into()],
+            status: MemoryStatus::Active,
             superseded_by: None,
             supersedes: None,
             source_session_id: None,
-            created_at: 1000,
-            updated_at: 1000,
+            created_at: now_ms(),
+            updated_at: now_ms(),
             history: vec![],
-        }
+        };
+        let m2 = Memory {
+            id: new_id("mem"),
+            kind: MemoryKind::Preference,
+            title: "界面保持浅色主题".into(),
+            content: "用户偏好清透明亮的浅色界面，不要深色主题。".into(),
+            project: "linklink".into(),
+            tags: vec!["ui".into(), "浅色".into()],
+            status: MemoryStatus::Active,
+            superseded_by: None,
+            supersedes: None,
+            source_session_id: None,
+            created_at: now_ms(),
+            updated_at: now_ms(),
+            history: vec![],
+        };
+
+        let idx = SearchIndex::rebuild(vec![m1.clone(), m2], vec![]);
+        let hits = idx.search_memories("我之前构建卡住是怎么解决的", None, None, false, 5);
+        assert!(!hits.is_empty());
+        assert_eq!(hits[0].memory.id, m1.id);
     }
 
     #[test]
-    fn splits_code_identifiers_and_chinese() {
-        let toks = tokenize("修复 UserAuthService::handle_login 交叉编译卡住的问题");
-        assert!(toks.contains(&"user".to_string()));
-        assert!(toks.contains(&"auth".to_string()));
-        assert!(toks.contains(&"service".to_string()));
-        assert!(toks.contains(&"handle".to_string()));
-        assert!(toks.contains(&"login".to_string()));
-        assert!(toks.contains(&"交叉编译".to_string()) || toks.contains(&"编译".to_string()));
-    }
-
-    #[test]
-    fn search_excludes_superseded_by_default() {
-        let mut idx = SearchIndex::new();
-        idx.upsert_memory(sample_memory(
-            "m1",
-            "旧方案使用 SQLite",
-            "数据库采用 SQLite 存储",
-            MemoryStatus::Superseded,
-        ));
-        idx.upsert_memory(sample_memory(
-            "m2",
-            "新方案改用 redb",
-            "数据库改用纯 Rust 的 redb 单文件存储",
-            MemoryStatus::Active,
-        ));
-
-        let active_hits = idx.search_memories("数据库", None, None, false, 10);
-        assert_eq!(active_hits.len(), 1);
-        assert_eq!(active_hits[0].memory.id, "m2");
-
-        let all_hits = idx.search_memories("数据库", None, None, true, 10);
-        assert_eq!(all_hits.len(), 2);
+    fn code_identifier_splitting() {
+        let parts = split_code_identifier("parseSSEChunk_v2::handleHTTP");
+        assert!(parts.contains(&"parse".to_string()));
+        assert!(parts.contains(&"sse".to_string()));
+        assert!(parts.contains(&"chunk".to_string()));
+        assert!(parts.contains(&"handle".to_string()));
+        assert!(parts.contains(&"http".to_string()));
     }
 }

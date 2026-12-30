@@ -1,0 +1,579 @@
+pub mod generic_json;
+pub mod grok_build;
+pub mod opencode;
+
+use crate::model::{new_id, now_ms, LiveEvent, Message, PendingJob, Session};
+use crate::redact::redact;
+use crate::search::SearchIndex;
+use crate::store::{ImportedEntry, Store};
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
+use tokio::sync::{broadcast, Notify};
+
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ScanFilter {
+    pub since_ms: Option<i64>,
+    pub opencode_db_path: Option<String>,
+    pub grok_home: Option<String>,
+    pub opencode_url: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiscoveredSession {
+    pub source: String,
+    pub external_id: String,
+    pub title: String,
+    pub project: String,
+    pub cwd: String,
+    pub started_at: i64,
+    pub updated_at: i64,
+    pub message_count_hint: usize,
+    pub locator: String,
+    pub already_imported: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NormalizedMessage {
+    pub role: String,
+    pub content: String,
+    pub external_id: Option<String>,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NormalizedSession {
+    pub source: String,
+    pub external_id: String,
+    pub project: String,
+    pub cwd: String,
+    pub title: String,
+    pub started_at: i64,
+    pub updated_at: i64,
+    pub messages: Vec<NormalizedMessage>,
+}
+
+pub trait SessionAdapter: Send + Sync {
+    fn source_id(&self) -> &'static str;
+    fn display_name(&self) -> &'static str;
+    fn discover(&self, filter: &ScanFilter) -> Result<Vec<DiscoveredSession>, String>;
+    fn read_session(&self, item: &DiscoveredSession) -> Result<NormalizedSession, String>;
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct SourceScanSummary {
+    pub source: String,
+    pub display_name: String,
+    pub available: bool,
+    pub detected_path: Option<String>,
+    pub total_found: usize,
+    pub new_count: usize,
+    pub already_imported_count: usize,
+    pub note: Option<String>,
+    pub preview: Vec<DiscoveredSession>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ScanResult {
+    pub sources: Vec<SourceScanSummary>,
+    pub total_new: usize,
+    pub total_found: usize,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ImportRunState {
+    pub run_id: String,
+    pub status: String,
+    pub total: usize,
+    pub processed: usize,
+    pub imported: usize,
+    pub skipped: usize,
+    pub failed: usize,
+    pub current_title: String,
+    pub errors: Vec<String>,
+    pub started_at: Option<i64>,
+    pub finished_at: Option<i64>,
+}
+
+impl Default for ImportRunState {
+    fn default() -> Self {
+        Self {
+            run_id: String::new(),
+            status: "idle".to_string(),
+            total: 0,
+            processed: 0,
+            imported: 0,
+            skipped: 0,
+            failed: 0,
+            current_title: String::new(),
+            errors: vec![],
+            started_at: None,
+            finished_at: None,
+        }
+    }
+}
+
+pub struct ImportManager {
+    state: RwLock<ImportRunState>,
+    cancel_flag: AtomicBool,
+}
+
+impl ImportManager {
+    pub fn new() -> Self {
+        Self {
+            state: RwLock::new(ImportRunState::default()),
+            cancel_flag: AtomicBool::new(false),
+        }
+    }
+
+    pub fn status(&self) -> ImportRunState {
+        self.state.read().unwrap().clone()
+    }
+
+    pub fn cancel(&self) -> bool {
+        let st = self.state.read().unwrap();
+        if st.status == "running" {
+            self.cancel_flag.store(true, Ordering::SeqCst);
+            return true;
+        }
+        false
+    }
+
+    pub fn scan(&self, store: &Store, filter: &ScanFilter) -> ScanResult {
+        let oc_adapter = opencode::OpenCodeAdapter::new(
+            filter.opencode_db_path.as_ref().map(PathBuf::from),
+            filter.opencode_url.clone(),
+        );
+        let gb_adapter = grok_build::GrokBuildAdapter::new(
+            filter.grok_home.as_ref().map(PathBuf::from),
+        );
+
+        let mut sources = Vec::new();
+
+        let oc_path = oc_adapter.find_existing_db();
+        let oc_summary = scan_one_adapter(
+            &oc_adapter,
+            store,
+            filter,
+            oc_path.as_ref().map(|p| p.to_string_lossy().to_string()),
+            if oc_path.is_none() {
+                Some("未检测到本地 opencode.db（位于 ~/.local/share/opencode/ 或 %LOCALAPPDATA%\\opencode\\）".to_string())
+            } else {
+                Some("以只读方式扫描本地 opencode.db，不会修改原数据".to_string())
+            },
+        );
+        sources.push(oc_summary);
+
+        let gb_root = gb_adapter.resolve_grok_home().map(|h| h.join("sessions"));
+        let gb_exists = gb_root.as_ref().map(|p| p.is_dir()).unwrap_or(false);
+        let gb_summary = scan_one_adapter(
+            &gb_adapter,
+            store,
+            filter,
+            if gb_exists {
+                gb_root.map(|p| p.to_string_lossy().to_string())
+            } else {
+                None
+            },
+            if !gb_exists {
+                Some("未检测到本地 ~/.grok/sessions 目录（可通过 GROK_HOME 指定）".to_string())
+            } else {
+                Some("以只读方式扫描 summary.json 与 updates.jsonl，不会修改原数据".to_string())
+            },
+        );
+        sources.push(gb_summary);
+
+        let total_new = sources.iter().map(|s| s.new_count).sum();
+        let total_found = sources.iter().map(|s| s.total_found).sum();
+        ScanResult {
+            sources,
+            total_new,
+            total_found,
+        }
+    }
+
+    pub fn ingest_normalized(
+        store: &Store,
+        search: &Arc<RwLock<SearchIndex>>,
+        events: &broadcast::Sender<LiveEvent>,
+        norm: NormalizedSession,
+        job_delay_ms: i64,
+        queue_extraction: bool,
+    ) -> Result<bool, String> {
+        if norm.messages.is_empty() {
+            return Ok(false);
+        }
+
+        if let Some(existing) = store.get_imported_entry(&norm.source, &norm.external_id)? {
+            if existing.updated_at >= norm.updated_at && existing.message_count >= norm.messages.len() {
+                return Ok(false);
+            }
+        }
+
+        let now = now_ms();
+        let session_id = format!(
+            "imp_{}_{}",
+            norm.source.replace(|c: char| !c.is_alphanumeric(), "_"),
+            norm.external_id
+                .chars()
+                .filter(|c| c.is_alphanumeric() || *c == '_' || *c == '-')
+                .take(48)
+                .collect::<String>()
+        );
+
+        let mut stored_count = 0usize;
+        for msg in &norm.messages {
+            let clean = redact(&msg.content);
+            if clean.trim().is_empty() {
+                continue;
+            }
+            let m = Message {
+                id: new_id("msg"),
+                session_id: session_id.clone(),
+                role: msg.role.clone(),
+                content: clean,
+                external_id: msg.external_id.clone(),
+                created_at: msg.created_at,
+            };
+            if store.append_message(&m)? {
+                stored_count += 1;
+            }
+        }
+
+        let total_msgs = store.list_session_messages(&session_id)?.len();
+        let session = Session {
+            id: session_id.clone(),
+            source: norm.source.clone(),
+            external_id: Some(norm.external_id.clone()),
+            project: norm.project.clone(),
+            cwd: norm.cwd.clone(),
+            title: norm.title.clone(),
+            summary: String::new(),
+            status: "ended".to_string(),
+            started_at: norm.started_at,
+            updated_at: norm.updated_at,
+            ended_at: Some(norm.updated_at),
+            message_count: total_msgs,
+        };
+        store.upsert_session(&session)?;
+        {
+            let mut idx = search.write().unwrap();
+            idx.upsert_session(session);
+        }
+
+        store.put_imported_entry(&ImportedEntry {
+            session_id: session_id.clone(),
+            source: norm.source,
+            external_id: norm.external_id,
+            updated_at: norm.updated_at,
+            message_count: norm.messages.len(),
+            imported_at: now,
+        })?;
+
+        if queue_extraction && stored_count > 0 {
+            let job = PendingJob {
+                session_id: session_id.clone(),
+                scheduled_at: now,
+                attempts: 0,
+                next_run_at: now + job_delay_ms,
+                last_error: None,
+                created_at: now,
+            };
+            store.upsert_pending_job(&job)?;
+        }
+
+        let _ = events.send(LiveEvent::SessionUpdated { id: session_id });
+        Ok(stored_count > 0)
+    }
+
+    pub fn start_background_import(
+        self: &Arc<Self>,
+        store: Arc<Store>,
+        search: Arc<RwLock<SearchIndex>>,
+        events: broadcast::Sender<LiveEvent>,
+        worker_notify: Arc<Notify>,
+        selected_sources: Vec<String>,
+        filter: ScanFilter,
+        generic_json_payload: Option<String>,
+    ) -> Result<String, String> {
+        {
+            let st = self.state.read().unwrap();
+            if st.status == "running" {
+                return Err("当前已有正在进行的导入任务，请等待完成或先取消".to_string());
+            }
+        }
+
+        let run_id = new_id("imp");
+        self.cancel_flag.store(false, Ordering::SeqCst);
+        {
+            let mut st = self.state.write().unwrap();
+            *st = ImportRunState {
+                run_id: run_id.clone(),
+                status: "running".to_string(),
+                started_at: Some(now_ms()),
+                ..Default::default()
+            };
+        }
+
+        let mgr = Arc::clone(self);
+        let rid = run_id.clone();
+
+        tokio::spawn(async move {
+            let mut queue_items: Vec<(String, Option<DiscoveredSession>, Option<NormalizedSession>)> =
+                Vec::new();
+
+            if let Some(raw_json) = generic_json_payload {
+                match generic_json::parse_generic_json(&raw_json) {
+                    Ok(list) => {
+                        for norm in list {
+                            queue_items.push((norm.title.clone(), None, Some(norm)));
+                        }
+                    }
+                    Err(e) => {
+                        mgr.fail_run(&events, e);
+                        return;
+                    }
+                }
+            }
+
+            let oc_adapter = opencode::OpenCodeAdapter::new(
+                filter.opencode_db_path.as_ref().map(PathBuf::from),
+                filter.opencode_url.clone(),
+            );
+            let gb_adapter = grok_build::GrokBuildAdapter::new(
+                filter.grok_home.as_ref().map(PathBuf::from),
+            );
+
+            for src in &selected_sources {
+                let items = match src.as_str() {
+                    "opencode" => oc_adapter.discover(&filter).unwrap_or_default(),
+                    "grok_build" => gb_adapter.discover(&filter).unwrap_or_default(),
+                    _ => vec![],
+                };
+                for item in items {
+                    queue_items.push((item.title.clone(), Some(item), None));
+                }
+            }
+
+            let total = queue_items.len();
+            {
+                let mut st = mgr.state.write().unwrap();
+                st.total = total;
+            }
+            mgr.emit_progress(&events);
+
+            let mut imported_index = 0i64;
+            for (title, disc_opt, norm_opt) in queue_items {
+                if mgr.cancel_flag.load(Ordering::SeqCst) {
+                    let mut st = mgr.state.write().unwrap();
+                    st.status = "cancelled".to_string();
+                    st.finished_at = Some(now_ms());
+                    drop(st);
+                    mgr.emit_progress(&events);
+                    return;
+                }
+
+                {
+                    let mut st = mgr.state.write().unwrap();
+                    st.current_title = title;
+                }
+                mgr.emit_progress(&events);
+
+                let norm_res = if let Some(n) = norm_opt {
+                    Ok(n)
+                } else if let Some(disc) = disc_opt {
+                    match disc.source.as_str() {
+                        "opencode" => oc_adapter.read_session(&disc),
+                        "grok_build" => gb_adapter.read_session(&disc),
+                        _ => Err(format!("未知来源: {}", disc.source)),
+                    }
+                } else {
+                    Err("空导入项".to_string())
+                };
+
+                match norm_res {
+                    Ok(norm) => {
+                        let delay_ms = 2_500 * imported_index;
+                        match Self::ingest_normalized(
+                            &store,
+                            &search,
+                            &events,
+                            norm,
+                            delay_ms,
+                            true,
+                        ) {
+                            Ok(true) => {
+                                imported_index += 1;
+                                let mut st = mgr.state.write().unwrap();
+                                st.imported += 1;
+                                st.processed += 1;
+                            }
+                            Ok(false) => {
+                                let mut st = mgr.state.write().unwrap();
+                                st.skipped += 1;
+                                st.processed += 1;
+                            }
+                            Err(e) => {
+                                let mut st = mgr.state.write().unwrap();
+                                st.failed += 1;
+                                st.processed += 1;
+                                if st.errors.len() < 20 {
+                                    st.errors.push(e);
+                                }
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        let mut st = mgr.state.write().unwrap();
+                        st.failed += 1;
+                        st.processed += 1;
+                        if st.errors.len() < 20 {
+                            st.errors.push(e);
+                        }
+                    }
+                }
+                mgr.emit_progress(&events);
+                tokio::task::yield_now().await;
+            }
+
+            {
+                let mut st = mgr.state.write().unwrap();
+                st.status = "completed".to_string();
+                st.current_title.clear();
+                st.finished_at = Some(now_ms());
+            }
+            mgr.emit_progress(&events);
+
+            let pending = store
+                .list_all_pending_jobs()
+                .map(|v| v.len())
+                .unwrap_or(0);
+            let _ = events.send(LiveEvent::StatusUpdated {
+                pending_jobs: pending,
+            });
+            worker_notify.notify_one();
+            let _ = rid;
+        });
+
+        Ok(run_id)
+    }
+
+    fn fail_run(&self, events: &broadcast::Sender<LiveEvent>, err: String) {
+        {
+            let mut st = self.state.write().unwrap();
+            st.status = "failed".to_string();
+            st.errors.push(err);
+            st.finished_at = Some(now_ms());
+        }
+        self.emit_progress(events);
+    }
+
+    fn emit_progress(&self, events: &broadcast::Sender<LiveEvent>) {
+        let st = self.state.read().unwrap().clone();
+        let _ = events.send(LiveEvent::ImportProgress {
+            run_id: st.run_id,
+            status: st.status,
+            total: st.total,
+            processed: st.processed,
+            imported: st.imported,
+            skipped: st.skipped,
+            failed: st.failed,
+            current_title: st.current_title,
+        });
+    }
+}
+
+fn scan_one_adapter(
+    adapter: &dyn SessionAdapter,
+    store: &Store,
+    filter: &ScanFilter,
+    detected_path: Option<String>,
+    default_note: Option<String>,
+) -> SourceScanSummary {
+    match adapter.discover(filter) {
+        Ok(mut items) => {
+            let mut already = 0usize;
+            for item in &mut items {
+                if let Ok(Some(entry)) = store.get_imported_entry(&item.source, &item.external_id) {
+                    if entry.updated_at >= item.updated_at {
+                        item.already_imported = true;
+                        already += 1;
+                    }
+                }
+            }
+            let total = items.len();
+            let new_count = total.saturating_sub(already);
+            let preview = items.into_iter().take(8).collect();
+            SourceScanSummary {
+                source: adapter.source_id().to_string(),
+                display_name: adapter.display_name().to_string(),
+                available: detected_path.is_some() || total > 0,
+                detected_path,
+                total_found: total,
+                new_count,
+                already_imported_count: already,
+                note: default_note,
+                preview,
+            }
+        }
+        Err(err) => SourceScanSummary {
+            source: adapter.source_id().to_string(),
+            display_name: adapter.display_name().to_string(),
+            available: false,
+            detected_path,
+            total_found: 0,
+            new_count: 0,
+            already_imported_count: 0,
+            note: Some(err),
+            preview: vec![],
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn import_pipeline_is_idempotent_and_redacts_secrets() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(&dir.path().join("data.redb")).unwrap();
+        let search = Arc::new(RwLock::new(SearchIndex::rebuild(vec![], vec![])));
+        let (events, _) = broadcast::channel(16);
+
+        let norm = NormalizedSession {
+            source: "grok_build".into(),
+            external_id: "sess_abc".into(),
+            project: "linklink".into(),
+            cwd: "/workspace/repos/linklink".into(),
+            title: "密钥测试".into(),
+            started_at: 1000,
+            updated_at: 2000,
+            messages: vec![
+                NormalizedMessage {
+                    role: "user".into(),
+                    content: "我的 token 是 ghp_1234567890abcdef1234567890abcdef1234".into(),
+                    external_id: Some("m1".into()),
+                    created_at: 1100,
+                },
+                NormalizedMessage {
+                    role: "assistant".into(),
+                    content: "已收到，请不要在日志中明文保存 token。".into(),
+                    external_id: Some("m2".into()),
+                    created_at: 1200,
+                },
+            ],
+        };
+
+        assert!(ImportManager::ingest_normalized(&store, &search, &events, norm.clone(), 0, true).unwrap());
+        assert!(!ImportManager::ingest_normalized(&store, &search, &events, norm, 0, true).unwrap());
+
+        let sessions = store.list_sessions().unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].source, "grok_build");
+        let msgs = store.list_session_messages(&sessions[0].id).unwrap();
+        assert_eq!(msgs.len(), 2);
+        assert!(!msgs[0].content.contains("ghp_1234567890"));
+    }
+}

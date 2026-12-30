@@ -1,4 +1,4 @@
-export type MemoryKind = "preference" | "decision" | "convention" | "pitfall" | "todo";
+export type MemoryKind = 'decision' | 'pitfall' | 'convention' | 'preference' | 'todo';
 
 export interface MemoryRevision {
   timestamp: number;
@@ -15,22 +15,20 @@ export interface Memory {
   content: string;
   project: string;
   tags: string[];
-  status: "active" | "superseded";
+  status: 'active' | 'superseded';
   superseded_by?: string | null;
   supersedes?: string | null;
   source_session_id?: string | null;
   created_at: number;
   updated_at: number;
   history: MemoryRevision[];
-}
-
-export interface MemoryHit {
-  memory: Memory;
-  score: number;
+  score?: number;
 }
 
 export interface Session {
   id: string;
+  source?: string;
+  external_id?: string | null;
   project: string;
   cwd: string;
   title: string;
@@ -42,35 +40,78 @@ export interface Session {
   message_count: number;
 }
 
-export interface SessionHit {
-  session: Session;
+export interface GraphNode {
+  id: string;
+  kind: MemoryKind;
+  title: string;
+  content: string;
+  project: string;
+  tags: string[];
+  status: 'active' | 'superseded';
+  source_session_id?: string | null;
+  supersedes?: string | null;
+  superseded_by?: string | null;
+  created_at: number;
+  updated_at: number;
+  degree: number;
+}
+
+export type EdgeKind = 'supersedes' | 'same_session' | 'shared_tag' | 'similarity';
+
+export interface GraphEdge {
+  id: string;
+  source: string;
+  target: string;
+  kind: EdgeKind;
+  weight: number;
+  label: string;
+}
+
+export interface GraphData {
+  nodes: GraphNode[];
+  edges: GraphEdge[];
+  projects: string[];
+  demo: boolean;
+}
+
+export interface QueryHopNode {
+  id: string;
+  hop: number;
   score: number;
 }
 
-export interface Message {
+export interface QueryActiveEdge {
   id: string;
-  session_id: string;
-  role: "user" | "assistant" | string;
-  content: string;
-  external_id?: string | null;
-  created_at: number;
+  from: string;
+  to: string;
+  hop: number;
+  label: string;
+  kind: EdgeKind;
+  weight: number;
 }
 
-export interface MemoryDetail {
+export interface GraphQueryResult {
+  query: string;
+  focus_id?: string | null;
+  seeds: string[];
+  nodes: QueryHopNode[];
+  edges: QueryActiveEdge[];
+}
+
+export interface MemoryDetailResponse {
   memory: Memory;
+  related: Memory[];
   source_session?: Session | null;
-  source_messages: Message[];
-  superseded_by_memory?: Memory | null;
-  supersedes_memory?: Memory | null;
+  source_messages: Array<{
+    id: string;
+    role: string;
+    content: string;
+    created_at: number;
+  }>;
+  demo: boolean;
 }
 
-export interface SessionDetail {
-  session: Session;
-  messages: Message[];
-  memories: Memory[];
-}
-
-export interface HealthInfo {
+export interface HealthResponse {
   status: string;
   name: string;
   version: string;
@@ -81,6 +122,7 @@ export interface HealthInfo {
     model: string;
     api_key_masked: string;
     max_tokens: number;
+    configured: boolean;
   };
   counts: {
     memories_active: number;
@@ -90,7 +132,112 @@ export interface HealthInfo {
   };
 }
 
-export interface ProjectItem {
-  name: string;
-  count: number;
+export interface SettingsResponse {
+  host: string;
+  port: number;
+  data_dir: string;
+  llm: {
+    base_url: string;
+    model: string;
+    api_key_masked: string;
+    api_key_set: boolean;
+    max_tokens: number;
+    configured: boolean;
+  };
 }
+
+export interface DiscoveredSession {
+  source: string;
+  external_id: string;
+  title: string;
+  project: string;
+  cwd: string;
+  started_at: number;
+  updated_at: number;
+  message_count_hint: number;
+  already_imported: boolean;
+}
+
+export interface SourceScanSummary {
+  source: string;
+  display_name: string;
+  available: boolean;
+  detected_path?: string | null;
+  total_found: number;
+  new_count: number;
+  already_imported_count: number;
+  note?: string | null;
+  preview: DiscoveredSession[];
+}
+
+export interface ScanResult {
+  sources: SourceScanSummary[];
+  total_new: number;
+  total_found: number;
+}
+
+export interface ImportRunState {
+  run_id: string;
+  status: 'idle' | 'running' | 'completed' | 'cancelled' | 'failed';
+  total: number;
+  processed: number;
+  imported: number;
+  skipped: number;
+  failed: number;
+  current_title: string;
+  errors: string[];
+}
+
+export const KIND_META: Record<
+  MemoryKind,
+  { label: string; color: string; glow: string; softBg: string; border: string; text: string }
+> = {
+  decision: {
+    label: '决策',
+    color: '#4F46E5',
+    glow: 'rgba(79, 70, 229, 0.34)',
+    softBg: '#EEF2FF',
+    border: '#C7D2FE',
+    text: '#3730A3',
+  },
+  pitfall: {
+    label: '踩坑',
+    color: '#E11D48',
+    glow: 'rgba(225, 29, 72, 0.32)',
+    softBg: '#FFF1F2',
+    border: '#FECDD3',
+    text: '#9F1239',
+  },
+  convention: {
+    label: '约定',
+    color: '#0D9488',
+    glow: 'rgba(13, 148, 136, 0.32)',
+    softBg: '#F0FDFA',
+    border: '#99F6E4',
+    text: '#115E59',
+  },
+  preference: {
+    label: '偏好',
+    color: '#D97706',
+    glow: 'rgba(217, 119, 6, 0.32)',
+    softBg: '#FFFBEB',
+    border: '#FDE68A',
+    text: '#92400E',
+  },
+  todo: {
+    label: '待办',
+    color: '#7C3AED',
+    glow: 'rgba(124, 58, 237, 0.32)',
+    softBg: '#F5F3FF',
+    border: '#DDD6FE',
+    text: '#5B21B6',
+  },
+};
+
+export const PROJECT_PALETTE = [
+  { fill: 'rgba(99, 102, 241, 0.055)', stroke: 'rgba(99, 102, 241, 0.16)', text: '#4338CA' },
+  { fill: 'rgba(13, 148, 136, 0.055)', stroke: 'rgba(13, 148, 136, 0.16)', text: '#0F766E' },
+  { fill: 'rgba(217, 119, 6, 0.055)', stroke: 'rgba(217, 119, 6, 0.16)', text: '#B45309' },
+  { fill: 'rgba(225, 29, 72, 0.05)', stroke: 'rgba(225, 29, 72, 0.15)', text: '#BE123C' },
+  { fill: 'rgba(124, 58, 237, 0.055)', stroke: 'rgba(124, 58, 237, 0.16)', text: '#6D28D9' },
+];

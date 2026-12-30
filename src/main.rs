@@ -1,6 +1,13 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
 mod config;
+mod demo;
+#[cfg(windows)]
+mod desktop;
 mod extractor;
+mod graph;
 mod http;
+mod import;
 mod install;
 mod llm;
 mod mcp;
@@ -12,7 +19,9 @@ mod store;
 use clap::{Parser, Subcommand};
 use config::Config;
 use extractor::AppState;
+use import::{ImportManager, ScanFilter};
 use search::SearchIndex;
+use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 use store::Store;
 use tokio::sync::{broadcast, Notify};
@@ -22,7 +31,7 @@ use tracing_subscriber::EnvFilter;
 #[command(
     name = "linklink",
     version,
-    about = "连连看 (linklink) — 纯 Rust 本地 Agent 记忆服务（面向 OpenCode v2）"
+    about = "连连看 (linklink) — 纯 Rust 本地 Agent 记忆服务与关系图谱桌面应用"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -31,25 +40,79 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// 启动本地记忆守护进程与中文网页界面（默认）
+    /// 启动本地记忆守护进程（无界面后台模式，供插件与 MCP 调用）
     Serve {
         /// 覆盖监听端口（默认读取 config.toml 或 3320）
         #[arg(short, long)]
         port: Option<u16>,
     },
-    /// 启动 stdio MCP 服务（供 OpenCode 调用，自动拉起守护进程）
+    /// 启动 stdio MCP 服务（供 OpenCode 调用，自动拉起后台守护进程）
     Mcp,
     /// 安装 OpenCode v2 插件并在 opencode.json 中注册 MCP 服务
     Install,
     /// 从 OpenCode 卸载插件与 MCP 注册（保留本地记忆数据）
     Uninstall,
+    /// 从本机历史会话（OpenCode v2 / Grok Build / 通用 JSON）只读导入
+    Import {
+        /// 来源：all | opencode | grok_build | json
+        #[arg(short, long, default_value = "all")]
+        source: String,
+        /// 仅导入最近 N 天内更新的会话（不填表示全部）
+        #[arg(long)]
+        since_days: Option<i64>,
+        /// 通用 JSON 导入文件路径（当 source=json 时必填）
+        #[arg(short, long)]
+        file: Option<PathBuf>,
+        /// 自定义 OpenCode opencode.db 路径
+        #[arg(long)]
+        opencode_db: Option<String>,
+        /// 自定义 Grok Build 目录（默认 ~/.grok）
+        #[arg(long)]
+        grok_home: Option<String>,
+        /// 仅扫描展示数量，不写入数据库
+        #[arg(long)]
+        dry_run: bool,
+    },
 }
 
-#[tokio::main]
-async fn main() {
+#[cfg(windows)]
+fn attach_parent_console_if_cli() {
+    // Only attach when running CLI subcommands or --help/--version; never attach for mcp (uses stdio pipes)
+    let args: Vec<String> = std::env::args().collect();
+    if args.len() <= 1 {
+        return;
+    }
+    if args.get(1).map(|s| s.as_str()) == Some("mcp") {
+        return;
+    }
+    unsafe {
+        use windows_sys::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+    }
+}
+
+fn main() {
+    #[cfg(windows)]
+    attach_parent_console_if_cli();
+
     let cli = Cli::parse();
 
     match cli.command {
+        None => {
+            #[cfg(windows)]
+            {
+                desktop::run_desktop_app(None);
+            }
+            #[cfg(not(windows))]
+            {
+                let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+                rt.block_on(run_serve_internal(None, true));
+            }
+        }
+        Some(Commands::Serve { port }) => {
+            let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+            rt.block_on(run_serve_internal(port, true));
+        }
         Some(Commands::Install) => {
             if let Err(e) = install::run_install() {
                 eprintln!("安装失败: {}", e);
@@ -63,29 +126,46 @@ async fn main() {
             }
         }
         Some(Commands::Mcp) => {
-            let data_dir = Config::data_dir();
-            let config = Config::load(&data_dir);
-            if let Err(e) = mcp::run_stdio_mcp(&config).await {
-                eprintln!("MCP 服务错误: {}", e);
-                std::process::exit(1);
-            }
+            let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+            rt.block_on(async {
+                let data_dir = Config::data_dir();
+                let config = Config::load(&data_dir);
+                if let Err(e) = mcp::run_stdio_mcp(&config).await {
+                    eprintln!("MCP 服务错误: {}", e);
+                    std::process::exit(1);
+                }
+            });
         }
-        Some(Commands::Serve { port }) => {
-            run_serve(port).await;
-        }
-        None => {
-            run_serve(None).await;
+        Some(Commands::Import {
+            source,
+            since_days,
+            file,
+            opencode_db,
+            grok_home,
+            dry_run,
+        }) => {
+            let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+            rt.block_on(run_import_cli(
+                source,
+                since_days,
+                file,
+                opencode_db,
+                grok_home,
+                dry_run,
+            ));
         }
     }
 }
 
-async fn run_serve(port_override: Option<u16>) {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
-        )
-        .with_target(false)
-        .init();
+pub async fn run_serve_internal(port_override: Option<u16>, init_tracing: bool) {
+    if init_tracing {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(
+                EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+            )
+            .with_target(false)
+            .try_init();
+    }
 
     let data_dir = Config::data_dir();
     let _ = Config::ensure_default_config_file(&data_dir);
@@ -103,20 +183,23 @@ async fn run_serve(port_override: Option<u16>) {
     let memories = store.list_memories().unwrap_or_default();
     let sessions = store.list_sessions().unwrap_or_default();
     let search = Arc::new(RwLock::new(SearchIndex::rebuild(memories, sessions)));
-    let (events, _) = broadcast::channel(128);
+    let (events, _) = broadcast::channel(256);
     let worker_notify = Arc::new(Notify::new());
+    let import_manager = Arc::new(ImportManager::new());
 
+    let addr = format!("{}:{}", config.host, config.port);
     let state = AppState {
-        config: config.clone(),
+        config: Arc::new(RwLock::new(config)),
+        data_dir: data_dir.clone(),
         store,
         search,
         events,
         worker_notify,
+        import_manager,
     };
 
     extractor::spawn_worker(state.clone());
 
-    let addr = format!("{}:{}", config.host, config.port);
     let listener = tokio::net::TcpListener::bind(&addr).await.unwrap_or_else(|e| {
         tracing::error!("监听 {} 失败: {}", addr, e);
         std::process::exit(1);
@@ -134,4 +217,148 @@ async fn run_serve(port_override: Option<u16>) {
         tracing::error!("HTTP 服务异常退出: {}", e);
         std::process::exit(1);
     }
+}
+
+async fn run_import_cli(
+    source: String,
+    since_days: Option<i64>,
+    file: Option<PathBuf>,
+    opencode_db: Option<String>,
+    grok_home: Option<String>,
+    dry_run: bool,
+) {
+    let data_dir = Config::data_dir();
+    let _ = Config::ensure_default_config_file(&data_dir);
+    let db_path = data_dir.join("data.redb");
+    let store = Arc::new(Store::open(&db_path).unwrap_or_else(|e| {
+        eprintln!("打开数据库失败: {}", e);
+        std::process::exit(1);
+    }));
+    let memories = store.list_memories().unwrap_or_default();
+    let sessions = store.list_sessions().unwrap_or_default();
+    let search = Arc::new(RwLock::new(SearchIndex::rebuild(memories, sessions)));
+    let (events, _) = broadcast::channel(64);
+    let mgr = ImportManager::new();
+
+    let since_ms = since_days
+        .filter(|&d| d > 0)
+        .map(|d| model::now_ms() - d * 86_400_000);
+    let filter = ScanFilter {
+        since_ms,
+        opencode_db_path: opencode_db,
+        grok_home,
+        opencode_url: None,
+    };
+
+    if source == "json" {
+        let Some(path) = file else {
+            eprintln!("当 --source json 时必须通过 --file 指定 JSON 文件路径");
+            std::process::exit(1);
+        };
+        let raw = std::fs::read_to_string(&path).unwrap_or_else(|e| {
+            eprintln!("读取 {} 失败: {}", path.display(), e);
+            std::process::exit(1);
+        });
+        let items = import::generic_json::parse_generic_json(&raw).unwrap_or_else(|e| {
+            eprintln!("解析 JSON 失败: {}", e);
+            std::process::exit(1);
+        });
+        println!("解析到 {} 条会话记录", items.len());
+        if dry_run {
+            return;
+        }
+        let mut imported = 0usize;
+        let mut skipped = 0usize;
+        for (idx, norm) in items.into_iter().enumerate() {
+            match ImportManager::ingest_normalized(
+                &store,
+                &search,
+                &events,
+                norm,
+                (idx as i64) * 2500,
+                true,
+            ) {
+                Ok(true) => imported += 1,
+                Ok(false) => skipped += 1,
+                Err(e) => eprintln!("导入失败: {}", e),
+            }
+        }
+        println!("完成：新导入 {} 条，跳过已存在 {} 条（记忆整理任务已入队）", imported, skipped);
+        return;
+    }
+
+    let scan = mgr.scan(&store, &filter);
+    for s in &scan.sources {
+        println!(
+            "- {} ({}): 发现 {} 条，新增 {} 条，已导入 {} 条 {}",
+            s.display_name,
+            s.source,
+            s.total_found,
+            s.new_count,
+            s.already_imported_count,
+            s.detected_path.as_deref().unwrap_or("")
+        );
+    }
+    if dry_run {
+        println!("--dry-run 模式，未写入任何数据。");
+        return;
+    }
+
+    let selected: Vec<String> = match source.as_str() {
+        "all" => vec!["opencode".to_string(), "grok_build".to_string()],
+        other => vec![other.to_string()],
+    };
+
+    let oc = import::opencode::OpenCodeAdapter::new(
+        filter.opencode_db_path.as_ref().map(PathBuf::from),
+        None,
+    );
+    let gb = import::grok_build::GrokBuildAdapter::new(
+        filter.grok_home.as_ref().map(PathBuf::from),
+    );
+
+    let mut imported = 0usize;
+    let mut skipped = 0usize;
+    let mut failed = 0usize;
+    for src in selected {
+        let items = match src.as_str() {
+            "opencode" => import::SessionAdapter::discover(&oc, &filter).unwrap_or_default(),
+            "grok_build" => import::SessionAdapter::discover(&gb, &filter).unwrap_or_default(),
+            _ => vec![],
+        };
+        for item in items {
+            let norm = match item.source.as_str() {
+                "opencode" => import::SessionAdapter::read_session(&oc, &item),
+                "grok_build" => import::SessionAdapter::read_session(&gb, &item),
+                _ => continue,
+            };
+            match norm {
+                Ok(n) => {
+                    match ImportManager::ingest_normalized(
+                        &store,
+                        &search,
+                        &events,
+                        n,
+                        (imported as i64) * 2500,
+                        true,
+                    ) {
+                        Ok(true) => imported += 1,
+                        Ok(false) => skipped += 1,
+                        Err(e) => {
+                            failed += 1;
+                            eprintln!("写入失败: {}", e);
+                        }
+                    }
+                }
+                Err(e) => {
+                    failed += 1;
+                    eprintln!("读取失败 ({}): {}", item.external_id, e);
+                }
+            }
+        }
+    }
+    println!(
+        "导入完成：新导入 {} 条，跳过 {} 条，失败 {} 条（记忆整理将在后台服务运行时自动处理）",
+        imported, skipped, failed
+    );
 }

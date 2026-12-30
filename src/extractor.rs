@@ -1,4 +1,6 @@
 use crate::config::Config;
+use crate::import::ImportManager;
+use std::path::PathBuf;
 use crate::llm::{ChatMessage, LlmClient};
 use crate::model::{
     new_id, now_ms, LiveEvent, Memory, MemoryKind, MemoryRevision, MemoryStatus, PendingJob,
@@ -11,11 +13,13 @@ use tokio::sync::{broadcast, Notify};
 
 #[derive(Clone)]
 pub struct AppState {
-    pub config: Config,
+    pub config: Arc<RwLock<Config>>,
+    pub data_dir: PathBuf,
     pub store: Arc<Store>,
     pub search: Arc<RwLock<SearchIndex>>,
     pub events: broadcast::Sender<LiveEvent>,
     pub worker_notify: Arc<Notify>,
+    pub import_manager: Arc<ImportManager>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -43,7 +47,6 @@ struct ExtractionOp {
 
 pub fn spawn_worker(state: AppState) {
     tokio::spawn(async move {
-        let llm = LlmClient::new(state.config.llm.clone());
         loop {
             let now = now_ms();
             let due = state.store.list_due_jobs(now).unwrap_or_default();
@@ -54,6 +57,26 @@ pub fn spawn_worker(state: AppState) {
                 }
                 continue;
             }
+
+            let cfg_snapshot = state.config.read().unwrap().clone();
+            if !cfg_snapshot.is_llm_configured() {
+                // Defer jobs gently until user configures LLM in Settings
+                for job in due {
+                    let deferred = PendingJob {
+                        next_run_at: now_ms() + 60_000,
+                        last_error: Some("尚未配置 LLM API Key，请在界面「设置」中配置后自动继续".to_string()),
+                        ..job
+                    };
+                    let _ = state.store.upsert_pending_job(&deferred);
+                }
+                tokio::select! {
+                    _ = state.worker_notify.notified() => {},
+                    _ = tokio::time::sleep(std::time::Duration::from_secs(10)) => {},
+                }
+                continue;
+            }
+
+            let llm = LlmClient::new(cfg_snapshot.llm);
 
             for job in due {
                 if let Err(err) = process_job(&state, &llm, &job).await {

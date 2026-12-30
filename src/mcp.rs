@@ -313,7 +313,7 @@ async fn handle_tool_call(
 }
 
 pub async fn run_stdio_mcp(config: &Config) -> Result<(), String> {
-    let http = reqwest::Client::builder()
+    let http = reqwest::Client::builder().no_proxy()
         .timeout(Duration::from_secs(15))
         .build()
         .map_err(|e| e.to_string())?;

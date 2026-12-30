@@ -1,0 +1,315 @@
+import React, { useEffect, useState } from 'react';
+import {
+  CheckCircle2,
+  KeyRound,
+  Loader2,
+  Server,
+  Sparkles,
+  X,
+  XCircle,
+} from 'lucide-react';
+import { HealthResponse, SettingsResponse } from '../types';
+
+interface SettingsModalProps {
+  open: boolean;
+  demoMode: boolean;
+  health: HealthResponse | null;
+  onToggleDemo: (next: boolean) => void;
+  onClose: () => void;
+  onSaved: () => void;
+}
+
+export const SettingsModal: React.FC<SettingsModalProps> = ({
+  open,
+  demoMode,
+  health,
+  onToggleDemo,
+  onClose,
+  onSaved,
+}) => {
+  const [settings, setSettings] = useState<SettingsResponse | null>(null);
+  const [baseUrl, setBaseUrl] = useState('');
+  const [model, setModel] = useState('');
+  const [apiKey, setApiKey] = useState('');
+  const [maxTokens, setMaxTokens] = useState('8192');
+  const [saving, setSaving] = useState(false);
+  const [testing, setTesting] = useState(false);
+  const [feedback, setFeedback] = useState<{ ok: boolean; msg: string } | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    setFeedback(null);
+    setApiKey('');
+    fetch('/api/settings')
+      .then((r) => r.json())
+      .then((data: SettingsResponse) => {
+        setSettings(data);
+        setBaseUrl(data.llm.base_url);
+        setModel(data.llm.model);
+        setMaxTokens(String(data.llm.max_tokens || 8192));
+      })
+      .catch(() => {});
+  }, [open]);
+
+  if (!open) return null;
+
+  const handleSave = async () => {
+    setSaving(true);
+    setFeedback(null);
+    try {
+      const res = await fetch('/api/settings/llm', {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          base_url: baseUrl.trim(),
+          model: model.trim(),
+          api_key: apiKey.trim() || undefined,
+          max_tokens: Number(maxTokens) || 8192,
+        }),
+      });
+      if (!res.ok) {
+        const msg = await res.text();
+        throw new Error(msg || '保存失败');
+      }
+      setApiKey('');
+      setFeedback({ ok: true, msg: '已保存到本地 config.toml 并立即生效，无需重启' });
+      onSaved();
+      const refreshed = await fetch('/api/settings').then((r) => r.json());
+      setSettings(refreshed);
+    } catch (e: unknown) {
+      setFeedback({ ok: false, msg: e instanceof Error ? e.message : '保存失败' });
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleTest = async () => {
+    setTesting(true);
+    setFeedback(null);
+    try {
+      const res = await fetch('/api/settings/llm/test', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          base_url: baseUrl.trim(),
+          model: model.trim(),
+          api_key: apiKey.trim() || undefined,
+        }),
+      });
+      const data = await res.json();
+      setFeedback({
+        ok: Boolean(data.ok),
+        msg: data.ok
+          ? `${data.message}（耗时 ${data.latency_ms}ms）`
+          : `连接失败：${data.message}`,
+      });
+    } catch (e: unknown) {
+      setFeedback({ ok: false, msg: e instanceof Error ? e.message : '测试失败' });
+    } finally {
+      setTesting(false);
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 z-50 bg-slate-900/20 backdrop-blur-xs flex items-center justify-center p-4">
+      <div className="w-full max-w-lg glass-panel rounded-2xl overflow-hidden animate-modal-in">
+        {/* Header */}
+        <div className="px-6 py-4 border-b border-slate-200/80 flex items-center justify-between">
+          <div className="flex items-center gap-2.5">
+            <div className="w-8 h-8 rounded-xl bg-indigo-50 border border-indigo-100 flex items-center justify-center text-indigo-600">
+              <Server className="w-4 h-4" />
+            </div>
+            <div>
+              <h2 className="text-[15px] font-semibold text-slate-900">设置与模型配置</h2>
+              <p className="text-xs text-slate-500">
+                配置仅保存在本机 <code className="font-mono">~/.linklink/config.toml</code>，修改后实时生效
+              </p>
+            </div>
+          </div>
+          <button
+            onClick={onClose}
+            className="p-1.5 rounded-xl text-slate-400 hover:text-slate-700 hover:bg-slate-100 cursor-pointer"
+          >
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+
+        {/* Body */}
+        <div className="p-6 space-y-5 max-h-[70vh] overflow-y-auto">
+          {/* LLM Settings */}
+          <div className="space-y-3">
+            <div className="flex items-center justify-between">
+              <span className="text-xs font-semibold text-slate-700 flex items-center gap-1.5">
+                <KeyRound className="w-3.5 h-3.5 text-indigo-500" />
+                OpenAI 兼容 LLM 端点（用于后台整理记忆）
+              </span>
+              {settings && (
+                <span
+                  className={`text-[11px] px-2 py-0.5 rounded-full font-medium ${
+                    settings.llm.configured
+                      ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                      : 'bg-amber-50 text-amber-700 border border-amber-200'
+                  }`}
+                >
+                  {settings.llm.configured ? '已就绪' : '待配置'}
+                </span>
+              )}
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-600 mb-1">
+                Base URL
+              </label>
+              <input
+                type="text"
+                value={baseUrl}
+                onChange={(e) => setBaseUrl(e.target.value)}
+                placeholder="https://api.openai.com/v1"
+                className="w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-mono text-slate-800 focus:outline-none focus:border-indigo-400 focus:ring-2 focus:ring-indigo-100"
+              />
+            </div>
+
+            <div className="grid grid-cols-3 gap-3">
+              <div className="col-span-2">
+                <label className="block text-xs font-medium text-slate-600 mb-1">
+                  模型名称 (Model)
+                </label>
+                <input
+                  type="text"
+                  value={model}
+                  onChange={(e) => setModel(e.target.value)}
+                  placeholder="gpt-4o-mini"
+                  className="w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-mono text-slate-800 focus:outline-none focus:border-indigo-400 focus:ring-2 focus:ring-indigo-100"
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-600 mb-1">
+                  Max Tokens
+                </label>
+                <input
+                  type="number"
+                  value={maxTokens}
+                  onChange={(e) => setMaxTokens(e.target.value)}
+                  className="w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-mono text-slate-800 focus:outline-none focus:border-indigo-400 focus:ring-2 focus:ring-indigo-100"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="block text-xs font-medium text-slate-600 mb-1">
+                API Key
+                {settings?.llm.api_key_set && (
+                  <span className="ml-2 font-mono text-[11px] text-slate-400">
+                    当前：{settings.llm.api_key_masked}
+                  </span>
+                )}
+              </label>
+              <input
+                type="password"
+                value={apiKey}
+                onChange={(e) => setApiKey(e.target.value)}
+                placeholder={
+                  settings?.llm.api_key_set
+                    ? '留空保持原有密钥不变；输入新值则覆盖'
+                    : '输入 API Key（本地模型可填 not-needed）'
+                }
+                className="w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-mono text-slate-800 focus:outline-none focus:border-indigo-400 focus:ring-2 focus:ring-indigo-100"
+              />
+            </div>
+
+            {feedback && (
+              <div
+                className={`p-3 rounded-xl text-xs flex items-start gap-2 border ${
+                  feedback.ok
+                    ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                    : 'bg-rose-50 border-rose-200 text-rose-700'
+                }`}
+              >
+                {feedback.ok ? (
+                  <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+                ) : (
+                  <XCircle className="w-4 h-4 shrink-0 mt-0.5" />
+                )}
+                <span>{feedback.msg}</span>
+              </div>
+            )}
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                onClick={handleTest}
+                disabled={testing || !baseUrl.trim() || !model.trim()}
+                className="px-3.5 py-2 rounded-xl text-xs font-medium bg-white border border-slate-200 text-slate-700 hover:border-indigo-300 disabled:opacity-50 cursor-pointer inline-flex items-center gap-1.5"
+              >
+                {testing && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                测试连接
+              </button>
+              <button
+                onClick={handleSave}
+                disabled={saving || !baseUrl.trim() || !model.trim()}
+                className="px-4 py-2 rounded-xl text-xs font-semibold bg-indigo-600 text-white hover:bg-indigo-700 disabled:opacity-50 cursor-pointer inline-flex items-center gap-1.5"
+              >
+                {saving && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                保存并立即生效
+              </button>
+            </div>
+          </div>
+
+          <hr className="border-slate-200/70" />
+
+          {/* Demo Dataset Toggle */}
+          <div className="flex items-center justify-between gap-4 p-3.5 rounded-xl bg-indigo-50/50 border border-indigo-100">
+            <div>
+              <div className="text-xs font-semibold text-slate-900 flex items-center gap-1.5">
+                <Sparkles className="w-3.5 h-3.5 text-indigo-600" />
+                内置演示数据集
+              </div>
+              <p className="text-[11px] text-slate-500 mt-0.5">
+                包含 66 条跨项目中文记忆与演进链路，仅供体验图谱，绝不混入真实数据库
+              </p>
+            </div>
+            <button
+              onClick={() => onToggleDemo(!demoMode)}
+              className={`relative inline-flex h-6 w-11 shrink-0 rounded-full transition-colors cursor-pointer ${
+                demoMode ? 'bg-indigo-600' : 'bg-slate-300'
+              }`}
+              role="switch"
+              aria-checked={demoMode}
+            >
+              <span
+                className={`inline-block h-5 w-5 transform rounded-full bg-white shadow transition-transform mt-0.5 ${
+                  demoMode ? 'translate-x-5.5' : 'translate-x-0.5'
+                }`}
+              />
+            </button>
+          </div>
+
+          {/* Local Service Info */}
+          <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200/70 text-[11px] text-slate-500 space-y-1">
+            <div className="flex justify-between">
+              <span>服务版本</span>
+              <span className="font-mono text-slate-700">v{health?.version || '0.2.0'}</span>
+            </div>
+            <div className="flex justify-between">
+              <span>本机监听地址</span>
+              <span className="font-mono text-slate-700">
+                http://{settings?.host || '127.0.0.1'}:{settings?.port || 3320}
+              </span>
+            </div>
+            <div className="flex justify-between gap-4">
+              <span className="shrink-0">数据目录</span>
+              <span className="font-mono text-slate-700 truncate">
+                {settings?.data_dir || '~/.linklink'}
+              </span>
+            </div>
+            <div className="flex justify-between">
+              <span>真实库统计</span>
+              <span className="text-slate-700">
+                {health?.counts.memories_active ?? 0} 条记忆 · {health?.counts.sessions ?? 0} 个会话 · 队列 {health?.counts.pending_jobs ?? 0}
+              </span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+};

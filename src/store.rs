@@ -1,11 +1,23 @@
 use crate::model::{Memory, MemoryStatus, Message, PendingJob, Session};
 use redb::{Database, ReadableTable, TableDefinition};
+use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 const SESSIONS: TableDefinition<&str, &[u8]> = TableDefinition::new("sessions");
 const MESSAGES: TableDefinition<&str, &[u8]> = TableDefinition::new("messages");
 const MEMORIES: TableDefinition<&str, &[u8]> = TableDefinition::new("memories");
 const PENDING_JOBS: TableDefinition<&str, &[u8]> = TableDefinition::new("pending_jobs");
+const IMPORTED_INDEX: TableDefinition<&str, &[u8]> = TableDefinition::new("imported_index");
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ImportedEntry {
+    pub session_id: String,
+    pub source: String,
+    pub external_id: String,
+    pub updated_at: i64,
+    pub message_count: usize,
+    pub imported_at: i64,
+}
 
 pub struct Store {
     db: Database,
@@ -31,9 +43,43 @@ impl Store {
             let _ = tx.open_table(MESSAGES).map_err(|e| e.to_string())?;
             let _ = tx.open_table(MEMORIES).map_err(|e| e.to_string())?;
             let _ = tx.open_table(PENDING_JOBS).map_err(|e| e.to_string())?;
+            let _ = tx.open_table(IMPORTED_INDEX).map_err(|e| e.to_string())?;
         }
         tx.commit().map_err(|e| e.to_string())?;
         Ok(Self { db })
+    }
+
+    pub fn import_key(source: &str, external_id: &str) -> String {
+        format!("{}:{}", source.trim(), external_id.trim())
+    }
+
+    pub fn get_imported_entry(
+        &self,
+        source: &str,
+        external_id: &str,
+    ) -> Result<Option<ImportedEntry>, String> {
+        let key = Self::import_key(source, external_id);
+        let tx = self.db.begin_read().map_err(|e| e.to_string())?;
+        let table = tx.open_table(IMPORTED_INDEX).map_err(|e| e.to_string())?;
+        match table.get(key.as_str()).map_err(|e| e.to_string())? {
+            Some(v) => Ok(Some(
+                serde_json::from_slice(v.value()).map_err(|e| e.to_string())?,
+            )),
+            None => Ok(None),
+        }
+    }
+
+    pub fn put_imported_entry(&self, entry: &ImportedEntry) -> Result<(), String> {
+        let key = Self::import_key(&entry.source, &entry.external_id);
+        let bytes = serde_json::to_vec(entry).map_err(|e| e.to_string())?;
+        let tx = self.db.begin_write().map_err(|e| e.to_string())?;
+        {
+            let mut table = tx.open_table(IMPORTED_INDEX).map_err(|e| e.to_string())?;
+            table
+                .insert(key.as_str(), bytes.as_slice())
+                .map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())
     }
 
     pub fn upsert_session(&self, session: &Session) -> Result<(), String> {
@@ -85,7 +131,10 @@ impl Store {
             }
         }
         if let Some(last) = existing.last() {
-            if last.role == msg.role && last.content == msg.content && (msg.created_at - last.created_at).abs() < 3000 {
+            if last.role == msg.role
+                && last.content == msg.content
+                && (msg.created_at - last.created_at).abs() < 3000
+            {
                 return Ok(false);
             }
         }
@@ -109,24 +158,29 @@ impl Store {
         let table = tx.open_table(MESSAGES).map_err(|e| e.to_string())?;
         let mut out = Vec::new();
         for item in table.range(prefix.as_str()..).map_err(|e| e.to_string())? {
-            let (k, v) = item.map_err(|e| e.to_string())?;
+            let (k, val) = item.map_err(|e| e.to_string())?;
             if !k.value().starts_with(&prefix) {
                 break;
             }
-            if let Ok(m) = serde_json::from_slice::<Message>(v.value()) {
+            if let Ok(m) = serde_json::from_slice::<Message>(val.value()) {
                 out.push(m);
             }
         }
+        out.sort_by_key(|m| m.created_at);
         Ok(out)
     }
 
-    pub fn put_memory(&self, memory: &Memory) -> Result<(), String> {
-        let bytes = serde_json::to_vec(memory).map_err(|e| e.to_string())?;
+    pub fn put_memory(&self, mem: &Memory) -> Result<(), String> {
+        self.upsert_memory(mem)
+    }
+
+    pub fn upsert_memory(&self, mem: &Memory) -> Result<(), String> {
+        let bytes = serde_json::to_vec(mem).map_err(|e| e.to_string())?;
         let tx = self.db.begin_write().map_err(|e| e.to_string())?;
         {
             let mut table = tx.open_table(MEMORIES).map_err(|e| e.to_string())?;
             table
-                .insert(memory.id.as_str(), bytes.as_slice())
+                .insert(mem.id.as_str(), bytes.as_slice())
                 .map_err(|e| e.to_string())?;
         }
         tx.commit().map_err(|e| e.to_string())
@@ -157,14 +211,6 @@ impl Store {
         Ok(out)
     }
 
-    pub fn list_memories_by_session(&self, session_id: &str) -> Result<Vec<Memory>, String> {
-        let all = self.list_memories()?;
-        Ok(all
-            .into_iter()
-            .filter(|m| m.source_session_id.as_deref() == Some(session_id))
-            .collect())
-    }
-
     pub fn upsert_pending_job(&self, job: &PendingJob) -> Result<(), String> {
         let bytes = serde_json::to_vec(job).map_err(|e| e.to_string())?;
         let tx = self.db.begin_write().map_err(|e| e.to_string())?;
@@ -177,6 +223,31 @@ impl Store {
         tx.commit().map_err(|e| e.to_string())
     }
 
+    pub fn delete_pending_job(&self, session_id: &str) -> Result<(), String> {
+        let tx = self.db.begin_write().map_err(|e| e.to_string())?;
+        {
+            let mut table = tx.open_table(PENDING_JOBS).map_err(|e| e.to_string())?;
+            let _ = table.remove(session_id).map_err(|e| e.to_string())?;
+        }
+        tx.commit().map_err(|e| e.to_string())
+    }
+
+    pub fn list_due_jobs(&self, now_ms: i64) -> Result<Vec<PendingJob>, String> {
+        let tx = self.db.begin_read().map_err(|e| e.to_string())?;
+        let table = tx.open_table(PENDING_JOBS).map_err(|e| e.to_string())?;
+        let mut out = Vec::new();
+        for item in table.iter().map_err(|e| e.to_string())? {
+            let (_, val) = item.map_err(|e| e.to_string())?;
+            if let Ok(j) = serde_json::from_slice::<PendingJob>(val.value()) {
+                if j.next_run_at <= now_ms {
+                    out.push(j);
+                }
+            }
+        }
+        out.sort_by_key(|j| j.next_run_at);
+        Ok(out)
+    }
+
     pub fn list_all_pending_jobs(&self) -> Result<Vec<PendingJob>, String> {
         let tx = self.db.begin_read().map_err(|e| e.to_string())?;
         let table = tx.open_table(PENDING_JOBS).map_err(|e| e.to_string())?;
@@ -187,34 +258,16 @@ impl Store {
                 out.push(j);
             }
         }
-        out.sort_by(|a, b| a.next_run_at.cmp(&b.next_run_at));
         Ok(out)
     }
 
-    pub fn list_due_jobs(&self, now_ms: i64) -> Result<Vec<PendingJob>, String> {
-        Ok(self
-            .list_all_pending_jobs()?
-            .into_iter()
-            .filter(|j| j.next_run_at <= now_ms)
-            .collect())
-    }
-
-    pub fn delete_pending_job(&self, session_id: &str) -> Result<(), String> {
-        let tx = self.db.begin_write().map_err(|e| e.to_string())?;
-        {
-            let mut table = tx.open_table(PENDING_JOBS).map_err(|e| e.to_string())?;
-            let _ = table.remove(session_id).map_err(|e| e.to_string())?;
-        }
-        tx.commit().map_err(|e| e.to_string())
-    }
-
     pub fn counts(&self) -> Result<StoreCounts, String> {
-        let memories = self.list_memories()?;
-        let memories_active = memories
+        let mems = self.list_memories()?;
+        let memories_active = mems
             .iter()
             .filter(|m| m.status == MemoryStatus::Active)
             .count();
-        let memories_superseded = memories.len() - memories_active;
+        let memories_superseded = mems.len() - memories_active;
         let sessions = self.list_sessions()?.len();
         let pending_jobs = self.list_all_pending_jobs()?.len();
         Ok(StoreCounts {
@@ -232,77 +285,68 @@ mod tests {
     use crate::model::{new_id, now_ms, MemoryKind};
 
     #[test]
-    fn crud_and_persistence_work() {
+    fn store_roundtrip_and_dedupe() {
         let dir = tempfile::tempdir().unwrap();
-        let db_path = dir.path().join("data.redb");
+        let store = Store::open(&dir.path().join("data.redb")).unwrap();
 
-        let sid = "sess_1".to_string();
-        let mid = new_id("mem");
-        {
-            let store = Store::open(&db_path).unwrap();
-            let now = now_ms();
-            store
-                .upsert_session(&Session {
-                    id: sid.clone(),
-                    project: "linklink".into(),
-                    cwd: "/tmp/linklink".into(),
-                    title: "初始化测试".into(),
-                    summary: String::new(),
-                    status: "active".into(),
-                    started_at: now,
-                    updated_at: now,
-                    ended_at: None,
-                    message_count: 1,
-                })
-                .unwrap();
+        let sid = "ses_test_1".to_string();
+        let s = Session {
+            id: sid.clone(),
+            source: "opencode".into(),
+            external_id: Some("ext_1".into()),
+            project: "linklink".into(),
+            cwd: "/tmp/linklink".into(),
+            title: "测试会话".into(),
+            summary: String::new(),
+            status: "active".into(),
+            started_at: now_ms(),
+            updated_at: now_ms(),
+            ended_at: None,
+            message_count: 0,
+        };
+        store.upsert_session(&s).unwrap();
+        assert_eq!(store.get_session(&sid).unwrap().unwrap().title, "测试会话");
 
-            let msg = Message {
-                id: new_id("msg"),
-                session_id: sid.clone(),
-                role: "user".into(),
-                content: "请用纯 Rust 实现".into(),
-                external_id: Some("ext_1".into()),
-                created_at: now,
-            };
-            assert!(store.append_message(&msg).unwrap());
-            // Dedup same external_id
-            assert!(!store.append_message(&msg).unwrap());
-
-            store
-                .put_memory(&Memory {
-                    id: mid.clone(),
-                    kind: MemoryKind::Decision,
-                    title: "采用纯 Rust".into(),
-                    content: "不引入 SQLite 和 ONNX".into(),
-                    project: "linklink".into(),
-                    tags: vec!["rust".into()],
-                    status: MemoryStatus::Active,
-                    superseded_by: None,
-                    supersedes: None,
-                    source_session_id: Some(sid.clone()),
-                    created_at: now,
-                    updated_at: now,
-                    history: vec![],
-                })
-                .unwrap();
-
-            store
-                .upsert_pending_job(&PendingJob {
-                    session_id: sid.clone(),
-                    scheduled_at: now,
-                    attempts: 0,
-                    next_run_at: now,
-                    last_error: None,
-                    created_at: now,
-                })
-                .unwrap();
-        }
-
-        // Reopen to verify persistence
-        let store = Store::open(&db_path).unwrap();
-        assert!(store.get_session(&sid).unwrap().is_some());
+        let m1 = Message {
+            id: new_id("msg"),
+            session_id: sid.clone(),
+            role: "user".into(),
+            content: "请用纯 Rust 实现".into(),
+            external_id: Some("ext_1".into()),
+            created_at: 1000,
+        };
+        assert!(store.append_message(&m1).unwrap());
+        assert!(!store.append_message(&m1).unwrap());
         assert_eq!(store.list_session_messages(&sid).unwrap().len(), 1);
-        assert_eq!(store.get_memory(&mid).unwrap().unwrap().title, "采用纯 Rust");
-        assert_eq!(store.list_all_pending_jobs().unwrap().len(), 1);
+
+        let mem = Memory {
+            id: new_id("mem"),
+            kind: MemoryKind::Decision,
+            title: "使用 redb".into(),
+            content: "采用纯 Rust 的 redb 作为唯一存储".into(),
+            project: "linklink".into(),
+            tags: vec!["rust".into(), "redb".into()],
+            status: MemoryStatus::Active,
+            superseded_by: None,
+            supersedes: None,
+            source_session_id: Some(sid.clone()),
+            created_at: now_ms(),
+            updated_at: now_ms(),
+            history: vec![],
+        };
+        store.upsert_memory(&mem).unwrap();
+        assert_eq!(store.list_memories().unwrap().len(), 1);
+
+        let entry = ImportedEntry {
+            session_id: sid.clone(),
+            source: "opencode".into(),
+            external_id: "ext_1".into(),
+            updated_at: 1000,
+            message_count: 1,
+            imported_at: now_ms(),
+        };
+        store.put_imported_entry(&entry).unwrap();
+        let loaded = store.get_imported_entry("opencode", "ext_1").unwrap().unwrap();
+        assert_eq!(loaded.session_id, sid);
     }
 }

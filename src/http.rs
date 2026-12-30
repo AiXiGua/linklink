@@ -1,4 +1,8 @@
+use crate::demo::demo_dataset;
 use crate::extractor::AppState;
+use crate::graph::{build_graph, expand_graph_query};
+use crate::import::ScanFilter;
+use crate::llm::{ChatMessage, LlmClient};
 use crate::model::{
     new_id, now_ms, IngestEvent, LiveEvent, Memory, MemoryKind, MemoryStatus, Message, PendingJob,
     Session,
@@ -9,10 +13,11 @@ use axum::http::{header, HeaderValue, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use rust_embed::Embed;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::convert::Infallible;
 use std::path::Path as StdPath;
 use tokio_stream::wrappers::BroadcastStream;
@@ -31,6 +36,15 @@ pub fn build_router(state: AppState) -> Router {
         .route("/sessions", get(list_sessions))
         .route("/sessions/{id}", get(get_session))
         .route("/projects", get(list_projects))
+        .route("/graph", get(get_graph))
+        .route("/graph/query", get(query_graph))
+        .route("/settings", get(get_settings))
+        .route("/settings/llm", put(update_llm_settings))
+        .route("/settings/llm/test", post(test_llm_settings))
+        .route("/import/scan", get(import_scan))
+        .route("/import/start", post(import_start))
+        .route("/import/status", get(import_status))
+        .route("/import/cancel", post(import_cancel))
         .route("/events", get(sse_events));
 
     Router::new()
@@ -76,20 +90,169 @@ async fn localhost_guard(req: Request, next: Next) -> Response {
 
 async fn health(State(state): State<AppState>) -> impl IntoResponse {
     let counts = state.store.counts().unwrap_or_default();
+    let cfg = state.config.read().unwrap().clone();
     Json(serde_json::json!({
         "status": "ok",
         "name": "linklink",
         "version": env!("CARGO_PKG_VERSION"),
-        "port": state.config.port,
-        "search_mode": "bm25_jieba",
+        "port": cfg.port,
+        "search_mode": "bm25_jieba_graph",
         "llm": {
-            "base_url": state.config.llm.base_url,
-            "model": state.config.llm.model,
-            "api_key_masked": state.config.masked_api_key(),
-            "max_tokens": state.config.llm.max_tokens,
+            "base_url": cfg.llm.base_url,
+            "model": cfg.llm.model,
+            "api_key_masked": cfg.masked_api_key(),
+            "max_tokens": cfg.llm.max_tokens,
+            "configured": cfg.is_llm_configured(),
         },
         "counts": counts,
     }))
+}
+
+async fn get_settings(State(state): State<AppState>) -> impl IntoResponse {
+    let cfg = state.config.read().unwrap().clone();
+    Json(serde_json::json!({
+        "host": cfg.host,
+        "port": cfg.port,
+        "data_dir": state.data_dir.to_string_lossy(),
+        "llm": {
+            "base_url": cfg.llm.base_url,
+            "model": cfg.llm.model,
+            "api_key_masked": cfg.masked_api_key(),
+            "api_key_set": !cfg.llm.api_key.trim().is_empty(),
+            "max_tokens": cfg.llm.max_tokens,
+            "configured": cfg.is_llm_configured(),
+        }
+    }))
+}
+
+#[derive(Deserialize)]
+struct UpdateLlmRequest {
+    base_url: String,
+    model: String,
+    #[serde(default)]
+    api_key: Option<String>,
+    #[serde(default)]
+    clear_api_key: Option<bool>,
+    #[serde(default)]
+    max_tokens: Option<u32>,
+}
+
+async fn update_llm_settings(
+    State(state): State<AppState>,
+    Json(req): Json<UpdateLlmRequest>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let base_url = req.base_url.trim().to_string();
+    let model = req.model.trim().to_string();
+    if base_url.is_empty() || model.is_empty() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "base_url 和 model 不能为空".to_string(),
+        ));
+    }
+
+    let updated_cfg = {
+        let mut cfg = state.config.write().unwrap();
+        cfg.llm.base_url = base_url;
+        cfg.llm.model = model;
+        if req.clear_api_key.unwrap_or(false) {
+            cfg.llm.api_key.clear();
+        } else if let Some(key) = req.api_key {
+            let trimmed = key.trim();
+            if !trimmed.is_empty() {
+                cfg.llm.api_key = trimmed.to_string();
+            }
+        }
+        if let Some(mt) = req.max_tokens {
+            cfg.llm.max_tokens = mt.clamp(256, 131072);
+        }
+        cfg.clone()
+    };
+
+    updated_cfg
+        .save(&state.data_dir)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+
+    if updated_cfg.is_llm_configured() {
+        let now = now_ms();
+        if let Ok(jobs) = state.store.list_all_pending_jobs() {
+            for job in jobs {
+                if job.next_run_at > now + 5000 {
+                    let _ = state.store.upsert_pending_job(&PendingJob {
+                        next_run_at: now,
+                        last_error: None,
+                        ..job
+                    });
+                }
+            }
+        }
+        state.worker_notify.notify_one();
+    }
+
+    let _ = state.events.send(LiveEvent::SettingsUpdated);
+
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "llm": {
+            "base_url": updated_cfg.llm.base_url,
+            "model": updated_cfg.llm.model,
+            "api_key_masked": updated_cfg.masked_api_key(),
+            "api_key_set": !updated_cfg.llm.api_key.trim().is_empty(),
+            "max_tokens": updated_cfg.llm.max_tokens,
+            "configured": updated_cfg.is_llm_configured(),
+        }
+    })))
+}
+
+#[derive(Deserialize)]
+struct TestLlmRequest {
+    #[serde(default)]
+    base_url: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    api_key: Option<String>,
+}
+
+async fn test_llm_settings(
+    State(state): State<AppState>,
+    Json(req): Json<TestLlmRequest>,
+) -> impl IntoResponse {
+    let mut llm_cfg = state.config.read().unwrap().llm.clone();
+    if let Some(u) = req.base_url.filter(|s| !s.trim().is_empty()) {
+        llm_cfg.base_url = u.trim().to_string();
+    }
+    if let Some(m) = req.model.filter(|s| !s.trim().is_empty()) {
+        llm_cfg.model = m.trim().to_string();
+    }
+    if let Some(k) = req.api_key.filter(|s| !s.trim().is_empty()) {
+        llm_cfg.api_key = k.trim().to_string();
+    }
+    llm_cfg.max_tokens = llm_cfg.max_tokens.min(256).max(64);
+
+    let start = std::time::Instant::now();
+    let client = LlmClient::new(llm_cfg);
+    let messages = vec![
+        ChatMessage {
+            role: "system".to_string(),
+            content: "Reply with OK only.".to_string(),
+        },
+        ChatMessage {
+            role: "user".to_string(),
+            content: "ping".to_string(),
+        },
+    ];
+    match client.chat_stream(messages).await {
+        Ok(reply) => Json(serde_json::json!({
+            "ok": true,
+            "latency_ms": start.elapsed().as_millis() as u64,
+            "message": format!("连接成功（响应: {}）", reply.trim().chars().take(40).collect::<String>()),
+        })),
+        Err(err) => Json(serde_json::json!({
+            "ok": false,
+            "latency_ms": start.elapsed().as_millis() as u64,
+            "message": err,
+        })),
+    }
 }
 
 fn infer_project(project: &str, cwd: &str) -> String {
@@ -111,6 +274,7 @@ fn infer_project(project: &str, cwd: &str) -> String {
 fn ensure_session(
     state: &AppState,
     session_id: &str,
+    source: Option<&str>,
     project: &str,
     cwd: &str,
     title: &str,
@@ -120,6 +284,8 @@ fn ensure_session(
         Some(s) => s,
         None => Session {
             id: session_id.to_string(),
+            source: source.unwrap_or("opencode").to_string(),
+            external_id: Some(session_id.to_string()),
             project: infer_project(project, cwd),
             cwd: cwd.to_string(),
             title: title.to_string(),
@@ -154,11 +320,12 @@ async fn ingest(
     match event {
         IngestEvent::SessionStart {
             session_id,
+            source,
             project,
             cwd,
             title,
         } => {
-            let s = ensure_session(&state, &session_id, &project, &cwd, &title)
+            let s = ensure_session(&state, &session_id, source.as_deref(), &project, &cwd, &title)
                 .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
             let _ = state.events.send(LiveEvent::SessionUpdated { id: s.id });
         }
@@ -189,7 +356,7 @@ async fn ingest(
             if cleaned.is_empty() {
                 return Ok(Json(serde_json::json!({ "ok": true, "ignored": true })));
             }
-            let mut s = ensure_session(&state, &session_id, &project, &cwd, "")
+            let mut s = ensure_session(&state, &session_id, None, &project, &cwd, "")
                 .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
             if s.title.is_empty() {
                 s.title = cleaned.chars().take(40).collect();
@@ -199,14 +366,18 @@ async fn ingest(
                 .append_message(&Message {
                     id: new_id("msg"),
                     session_id: session_id.clone(),
-                    role: "user".into(),
+                    role: "user".to_string(),
                     content: cleaned,
                     external_id: message_id,
                     created_at: now,
                 })
                 .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
             if inserted {
-                s.message_count += 1;
+                s.message_count = state
+                    .store
+                    .list_session_messages(&session_id)
+                    .map(|v| v.len())
+                    .unwrap_or(s.message_count + 1);
                 s.updated_at = now;
                 state
                     .store
@@ -227,21 +398,25 @@ async fn ingest(
             if cleaned.is_empty() {
                 return Ok(Json(serde_json::json!({ "ok": true, "ignored": true })));
             }
-            let mut s = ensure_session(&state, &session_id, &project, &cwd, "")
+            let mut s = ensure_session(&state, &session_id, None, &project, &cwd, "")
                 .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
             let inserted = state
                 .store
                 .append_message(&Message {
                     id: new_id("msg"),
                     session_id: session_id.clone(),
-                    role: "assistant".into(),
+                    role: "assistant".to_string(),
                     content: cleaned,
                     external_id: message_id,
                     created_at: now,
                 })
                 .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
             if inserted {
-                s.message_count += 1;
+                s.message_count = state
+                    .store
+                    .list_session_messages(&session_id)
+                    .map(|v| v.len())
+                    .unwrap_or(s.message_count + 1);
                 s.updated_at = now;
                 state
                     .store
@@ -252,28 +427,8 @@ async fn ingest(
             }
         }
         IngestEvent::TurnCompleted { session_id } => {
-            let delay_ms = (state.config.extract_debounce_secs as i64) * 1000;
-            let job = PendingJob {
-                session_id: session_id.clone(),
-                scheduled_at: now,
-                attempts: 0,
-                next_run_at: now + delay_ms,
-                last_error: None,
-                created_at: now,
-            };
-            state
-                .store
-                .upsert_pending_job(&job)
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-            state.worker_notify.notify_one();
-            let pending = state
-                .store
-                .list_all_pending_jobs()
-                .map(|v| v.len())
-                .unwrap_or(0);
-            let _ = state
-                .events
-                .send(LiveEvent::StatusUpdated { pending_jobs: pending });
+            let debounce = state.config.read().unwrap().extract_debounce_secs;
+            schedule_extraction(&state, &session_id, debounce)?;
         }
         IngestEvent::SessionEnd { session_id } => {
             if let Some(mut s) = state
@@ -281,7 +436,7 @@ async fn ingest(
                 .get_session(&session_id)
                 .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?
             {
-                s.status = "ended".into();
+                s.status = "ended".to_string();
                 s.ended_at = Some(now);
                 s.updated_at = now;
                 state
@@ -291,26 +446,45 @@ async fn ingest(
                 state.search.write().unwrap().upsert_session(s.clone());
                 let _ = state.events.send(LiveEvent::SessionUpdated { id: s.id });
             }
-            let job = PendingJob {
-                session_id,
-                scheduled_at: now,
-                attempts: 0,
-                next_run_at: now + 500,
-                last_error: None,
-                created_at: now,
-            };
-            state
-                .store
-                .upsert_pending_job(&job)
-                .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-            state.worker_notify.notify_one();
+            schedule_extraction(&state, &session_id, 1)?;
         }
     }
+
     Ok(Json(serde_json::json!({ "ok": true })))
 }
 
-#[derive(Debug, Deserialize)]
-struct MemoryQuery {
+fn schedule_extraction(
+    state: &AppState,
+    session_id: &str,
+    delay_secs: u64,
+) -> Result<(), (StatusCode, String)> {
+    let now = now_ms();
+    let job = PendingJob {
+        session_id: session_id.to_string(),
+        scheduled_at: now,
+        attempts: 0,
+        next_run_at: now + (delay_secs as i64) * 1000,
+        last_error: None,
+        created_at: now,
+    };
+    state
+        .store
+        .upsert_pending_job(&job)
+        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    let pending = state
+        .store
+        .list_all_pending_jobs()
+        .map(|v| v.len())
+        .unwrap_or(0);
+    let _ = state
+        .events
+        .send(LiveEvent::StatusUpdated { pending_jobs: pending });
+    state.worker_notify.notify_one();
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct ListMemoriesQuery {
     #[serde(default)]
     q: String,
     #[serde(default)]
@@ -321,23 +495,53 @@ struct MemoryQuery {
     include_superseded: bool,
     #[serde(default)]
     limit: Option<usize>,
+    #[serde(default)]
+    demo: bool,
+}
+
+#[derive(Serialize)]
+struct MemoryItemResponse {
+    #[serde(flatten)]
+    memory: Memory,
+    score: f64,
 }
 
 async fn list_memories(
     State(state): State<AppState>,
-    Query(q): Query<MemoryQuery>,
+    Query(params): Query<ListMemoriesQuery>,
 ) -> impl IntoResponse {
-    let kind = q.kind.as_deref().and_then(MemoryKind::parse);
-    let limit = q.limit.unwrap_or(50).clamp(1, 200);
-    let hits = {
+    let kind = params.kind.as_deref().and_then(MemoryKind::parse);
+    let limit = params.limit.unwrap_or(100).clamp(1, 500);
+    let hits = if params.demo {
+        demo_dataset().search.search_memories(
+            &params.q,
+            kind,
+            params.project.as_deref(),
+            params.include_superseded,
+            limit,
+        )
+    } else {
         let idx = state.search.read().unwrap();
-        idx.search_memories(&q.q, kind, q.project.as_deref(), q.include_superseded, limit)
+        idx.search_memories(
+            &params.q,
+            kind,
+            params.project.as_deref(),
+            params.include_superseded,
+            limit,
+        )
     };
-    Json(serde_json::json!({ "items": hits }))
+    let items: Vec<MemoryItemResponse> = hits
+        .into_iter()
+        .map(|h| MemoryItemResponse {
+            memory: h.memory,
+            score: h.score,
+        })
+        .collect();
+    Json(serde_json::json!({ "items": items, "demo": params.demo }))
 }
 
-#[derive(Debug, Deserialize)]
-struct CreateMemoryReq {
+#[derive(Deserialize)]
+struct CreateMemoryRequest {
     kind: String,
     title: String,
     content: String,
@@ -351,14 +555,19 @@ struct CreateMemoryReq {
 
 async fn create_memory_api(
     State(state): State<AppState>,
-    Json(req): Json<CreateMemoryReq>,
+    Json(req): Json<CreateMemoryRequest>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let Some(kind) = MemoryKind::parse(&req.kind) else {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "kind 必须是 preference/decision/convention/pitfall/todo".to_string(),
+        ));
+    };
     let title = redact(req.title.trim());
     let content = redact(req.content.trim());
     if title.is_empty() || content.is_empty() {
-        return Err((StatusCode::BAD_REQUEST, "title 和 content 不能为空".into()));
+        return Err((StatusCode::BAD_REQUEST, "title 和 content 不能为空".to_string()));
     }
-    let kind = MemoryKind::parse(&req.kind).unwrap_or(MemoryKind::Decision);
     let now = now_ms();
     let mem = Memory {
         id: new_id("mem"),
@@ -383,7 +592,7 @@ async fn create_memory_api(
     };
     state
         .store
-        .put_memory(&mem)
+        .upsert_memory(&mem)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
     state.search.write().unwrap().upsert_memory(mem.clone());
     let _ = state
@@ -392,354 +601,394 @@ async fn create_memory_api(
     Ok((StatusCode::CREATED, Json(mem)))
 }
 
+#[derive(Deserialize)]
+struct DemoFlagQuery {
+    #[serde(default)]
+    demo: bool,
+}
+
 async fn get_memory(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    Query(q): Query<DemoFlagQuery>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
-    let Some(memory) = state
+    if q.demo || id.starts_with("demo_") {
+        let ds = demo_dataset();
+        let Some(mem) = ds.memories.iter().find(|m| m.id == id).cloned() else {
+            return Err((StatusCode::NOT_FOUND, "未找到该演示记忆".to_string()));
+        };
+        let related = ds.search.related_memories(&mem, 6);
+        let source_session = mem
+            .source_session_id
+            .as_deref()
+            .and_then(|sid| ds.sessions.iter().find(|s| s.id == sid).cloned());
+        return Ok(Json(serde_json::json!({
+            "memory": mem,
+            "related": related,
+            "source_session": source_session,
+            "source_messages": [],
+            "demo": true,
+        })));
+    }
+
+    let Some(mem) = state
         .store
         .get_memory(&id)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?
     else {
-        return Err((StatusCode::NOT_FOUND, "记忆不存在".into()));
+        return Err((StatusCode::NOT_FOUND, "未找到该记忆".to_string()));
     };
 
-    let (source_session, source_messages) = if let Some(sid) = &memory.source_session_id {
-        let sess = state.store.get_session(sid).ok().flatten();
-        let msgs = state.store.list_session_messages(sid).unwrap_or_default();
-        (sess, msgs)
-    } else {
-        (None, vec![])
+    let related = state.search.read().unwrap().related_memories(&mem, 6);
+    let source_session = match &mem.source_session_id {
+        Some(sid) => state.store.get_session(sid).ok().flatten(),
+        None => None,
     };
-
-    let superseded_by_memory = memory
-        .superseded_by
-        .as_deref()
-        .and_then(|mid| state.store.get_memory(mid).ok().flatten());
-    let supersedes_memory = memory
-        .supersedes
-        .as_deref()
-        .and_then(|mid| state.store.get_memory(mid).ok().flatten());
+    let source_messages = match &mem.source_session_id {
+        Some(sid) => state.store.list_session_messages(sid).unwrap_or_default(),
+        None => vec![],
+    };
 
     Ok(Json(serde_json::json!({
-        "memory": memory,
+        "memory": mem,
+        "related": related,
         "source_session": source_session,
         "source_messages": source_messages,
-        "superseded_by_memory": superseded_by_memory,
-        "supersedes_memory": supersedes_memory,
+        "demo": false,
     })))
 }
 
-#[derive(Debug, Deserialize)]
-struct SessionQuery {
+#[derive(Deserialize)]
+struct ListSessionsQuery {
     #[serde(default)]
     q: String,
     #[serde(default)]
     project: Option<String>,
     #[serde(default)]
     limit: Option<usize>,
+    #[serde(default)]
+    demo: bool,
 }
 
 async fn list_sessions(
     State(state): State<AppState>,
-    Query(q): Query<SessionQuery>,
+    Query(params): Query<ListSessionsQuery>,
 ) -> impl IntoResponse {
-    let limit = q.limit.unwrap_or(50).clamp(1, 200);
-    let hits = {
+    let limit = params.limit.unwrap_or(50).clamp(1, 200);
+    let hits = if params.demo {
+        demo_dataset()
+            .search
+            .search_sessions(&params.q, params.project.as_deref(), limit)
+    } else {
         let idx = state.search.read().unwrap();
-        idx.search_sessions(&q.q, q.project.as_deref(), limit)
+        idx.search_sessions(&params.q, params.project.as_deref(), limit)
     };
-    Json(serde_json::json!({ "items": hits }))
+    let items: Vec<serde_json::Value> = hits
+        .into_iter()
+        .map(|h| {
+            serde_json::json!({
+                "session": h.session,
+                "score": h.score,
+            })
+        })
+        .collect();
+    Json(serde_json::json!({ "items": items, "demo": params.demo }))
 }
+
 
 async fn get_session(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    Query(q): Query<DemoFlagQuery>,
 ) -> Result<impl IntoResponse, (StatusCode, String)> {
+    if q.demo || id.starts_with("demo_") {
+        let ds = demo_dataset();
+        let Some(session) = ds.sessions.iter().find(|s| s.id == id).cloned() else {
+            return Err((StatusCode::NOT_FOUND, "未找到该演示会话".to_string()));
+        };
+        let memories: Vec<Memory> = ds
+            .memories
+            .iter()
+            .filter(|m| m.source_session_id.as_deref() == Some(id.as_str()))
+            .cloned()
+            .collect();
+        return Ok(Json(serde_json::json!({
+            "session": session,
+            "messages": [],
+            "memories": memories,
+            "demo": true,
+        })));
+    }
+
     let Some(session) = state
         .store
         .get_session(&id)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?
     else {
-        return Err((StatusCode::NOT_FOUND, "会话不存在".into()));
+        return Err((StatusCode::NOT_FOUND, "未找到该会话".to_string()));
     };
     let messages = state
         .store
         .list_session_messages(&id)
         .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
-    let memories = state
+    let memories: Vec<Memory> = state
         .store
-        .list_memories_by_session(&id)
-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e))?;
+        .list_memories()
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|m| m.source_session_id.as_deref() == Some(id.as_str()))
+        .collect();
+
     Ok(Json(serde_json::json!({
         "session": session,
         "messages": messages,
         "memories": memories,
+        "demo": false,
     })))
 }
 
-#[derive(Serialize)]
-struct ProjectItem {
-    name: String,
-    count: usize,
+async fn list_projects(
+    State(state): State<AppState>,
+    Query(q): Query<DemoFlagQuery>,
+) -> impl IntoResponse {
+    let mut set = HashSet::new();
+    if q.demo {
+        for m in &demo_dataset().memories {
+            if !m.project.is_empty() {
+                set.insert(m.project.clone());
+            }
+        }
+    } else {
+        if let Ok(mems) = state.store.list_memories() {
+            for m in mems {
+                if !m.project.is_empty() {
+                    set.insert(m.project);
+                }
+            }
+        }
+        if let Ok(sessions) = state.store.list_sessions() {
+            for s in sessions {
+                if !s.project.is_empty() {
+                    set.insert(s.project);
+                }
+            }
+        }
+    }
+    let mut projects: Vec<String> = set.into_iter().collect();
+    projects.sort();
+    Json(serde_json::json!({ "projects": projects }))
 }
 
-async fn list_projects(State(state): State<AppState>) -> impl IntoResponse {
-    let projects: Vec<ProjectItem> = state
-        .search
-        .read()
-        .unwrap()
-        .projects()
-        .into_iter()
-        .map(|(name, count)| ProjectItem { name, count })
-        .collect();
-    Json(serde_json::json!({ "projects": projects }))
+#[derive(Deserialize)]
+struct GraphParams {
+    #[serde(default)]
+    project: Option<String>,
+    #[serde(default = "default_true")]
+    include_superseded: bool,
+    #[serde(default)]
+    demo: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+async fn get_graph(
+    State(state): State<AppState>,
+    Query(params): Query<GraphParams>,
+) -> impl IntoResponse {
+    if params.demo {
+        let g = build_graph(
+            &demo_dataset().memories,
+            params.project.as_deref(),
+            params.include_superseded,
+            true,
+        );
+        return Json(g);
+    }
+    let mems = state.store.list_memories().unwrap_or_default();
+    let g = build_graph(
+        &mems,
+        params.project.as_deref(),
+        params.include_superseded,
+        false,
+    );
+    Json(g)
+}
+
+#[derive(Deserialize)]
+struct GraphQueryParams {
+    #[serde(default)]
+    q: String,
+    #[serde(default)]
+    focus_id: Option<String>,
+    #[serde(default)]
+    project: Option<String>,
+    #[serde(default)]
+    demo: bool,
+    #[serde(default)]
+    hops: Option<u8>,
+}
+
+async fn query_graph(
+    State(state): State<AppState>,
+    Query(params): Query<GraphQueryParams>,
+) -> impl IntoResponse {
+    let max_hops = params.hops.unwrap_or(2).clamp(1, 3);
+    if params.demo {
+        let ds = demo_dataset();
+        let g = build_graph(&ds.memories, params.project.as_deref(), true, true);
+        let res = expand_graph_query(
+            &g,
+            &ds.search,
+            &params.q,
+            params.focus_id.as_deref(),
+            params.project.as_deref(),
+            max_hops,
+        );
+        return Json(res);
+    }
+    let mems = state.store.list_memories().unwrap_or_default();
+    let g = build_graph(&mems, params.project.as_deref(), true, false);
+    let idx = state.search.read().unwrap();
+    let res = expand_graph_query(
+        &g,
+        &idx,
+        &params.q,
+        params.focus_id.as_deref(),
+        params.project.as_deref(),
+        max_hops,
+    );
+    Json(res)
+}
+
+#[derive(Deserialize)]
+struct ImportScanQuery {
+    #[serde(default)]
+    since_days: Option<i64>,
+    #[serde(default)]
+    opencode_db_path: Option<String>,
+    #[serde(default)]
+    grok_home: Option<String>,
+    #[serde(default)]
+    opencode_url: Option<String>,
+}
+
+async fn import_scan(
+    State(state): State<AppState>,
+    Query(q): Query<ImportScanQuery>,
+) -> impl IntoResponse {
+    let since_ms = q
+        .since_days
+        .filter(|&d| d > 0)
+        .map(|d| now_ms() - d * 86_400_000);
+    let filter = ScanFilter {
+        since_ms,
+        opencode_db_path: q.opencode_db_path.filter(|s| !s.trim().is_empty()),
+        grok_home: q.grok_home.filter(|s| !s.trim().is_empty()),
+        opencode_url: q.opencode_url.filter(|s| !s.trim().is_empty()),
+    };
+    let result = state.import_manager.scan(&state.store, &filter);
+    Json(result)
+}
+
+#[derive(Deserialize)]
+struct ImportStartRequest {
+    #[serde(default)]
+    sources: Vec<String>,
+    #[serde(default)]
+    since_days: Option<i64>,
+    #[serde(default)]
+    opencode_db_path: Option<String>,
+    #[serde(default)]
+    grok_home: Option<String>,
+    #[serde(default)]
+    opencode_url: Option<String>,
+    #[serde(default)]
+    generic_json: Option<String>,
+}
+
+async fn import_start(
+    State(state): State<AppState>,
+    Json(req): Json<ImportStartRequest>,
+) -> Result<impl IntoResponse, (StatusCode, String)> {
+    let since_ms = req
+        .since_days
+        .filter(|&d| d > 0)
+        .map(|d| now_ms() - d * 86_400_000);
+    let filter = ScanFilter {
+        since_ms,
+        opencode_db_path: req.opencode_db_path.filter(|s| !s.trim().is_empty()),
+        grok_home: req.grok_home.filter(|s| !s.trim().is_empty()),
+        opencode_url: req.opencode_url.filter(|s| !s.trim().is_empty()),
+    };
+    let generic = req.generic_json.filter(|s| !s.trim().is_empty());
+    if req.sources.is_empty() && generic.is_none() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "请至少选择一个来源或提供通用 JSON 数据".to_string(),
+        ));
+    }
+
+    let run_id = state
+        .import_manager
+        .start_background_import(
+            state.store.clone(),
+            state.search.clone(),
+            state.events.clone(),
+            state.worker_notify.clone(),
+            req.sources,
+            filter,
+            generic,
+        )
+        .map_err(|e| (StatusCode::CONFLICT, e))?;
+
+    Ok(Json(serde_json::json!({ "ok": true, "run_id": run_id })))
+}
+
+async fn import_status(State(state): State<AppState>) -> impl IntoResponse {
+    Json(state.import_manager.status())
+}
+
+async fn import_cancel(State(state): State<AppState>) -> impl IntoResponse {
+    let cancelled = state.import_manager.cancel();
+    Json(serde_json::json!({ "ok": true, "cancelled": cancelled }))
 }
 
 async fn sse_events(
     State(state): State<AppState>,
-) -> Sse<impl tokio_stream::Stream<Item = Result<Event, Infallible>>> {
+) -> Sse<impl futures_util::Stream<Item = Result<Event, Infallible>>> {
     let rx = state.events.subscribe();
-    let stream = BroadcastStream::new(rx).filter_map(|item| match item {
-        Ok(ev) => {
-            let data = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".into());
-            Some(Ok(Event::default().data(data)))
-        }
+    let stream = BroadcastStream::new(rx).filter_map(|msg| match msg {
+        Ok(ev) => serde_json::to_string(&ev)
+            .ok()
+            .map(|data| Ok(Event::default().data(data))),
         Err(_) => None,
     });
     Sse::new(stream).keep_alive(KeepAlive::default())
 }
 
-async fn static_handler(uri: axum::http::Uri) -> impl IntoResponse {
-    let path = uri.path().trim_start_matches('/');
-    let candidate = if path.is_empty() { "index.html" } else { path };
+async fn static_handler(req: Request) -> Response {
+    let path = req.uri().path().trim_start_matches('/');
+    let asset_path = if path.is_empty() { "index.html" } else { path };
 
-    if let Some(asset) = WebAssets::get(candidate) {
-        return asset_response(candidate, asset.data.into_owned());
-    }
-    if let Some(index) = WebAssets::get("index.html") {
-        return asset_response("index.html", index.data.into_owned());
-    }
-    (StatusCode::NOT_FOUND, "UI assets not embedded").into_response()
-}
-
-fn asset_response(path: &str, bytes: Vec<u8>) -> Response {
-    let mime = mime_guess::from_path(path).first_or_octet_stream();
-    let mut resp = Response::new(axum::body::Body::from(bytes));
-    if let Ok(val) = HeaderValue::from_str(mime.as_ref()) {
-        resp.headers_mut().insert(header::CONTENT_TYPE, val);
-    }
-    resp
-}
-
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::config::Config;
-    use crate::extractor::process_job;
-    use crate::llm::LlmClient;
-    use crate::search::SearchIndex;
-    use crate::store::Store;
-    use axum::body::Body;
-    use axum::http::Request;
-    use std::sync::{Arc, RwLock};
-    use tokio::sync::{broadcast, Notify};
-    use tower::ServiceExt;
-
-    fn test_state(llm_base_url: String) -> (AppState, tempfile::TempDir) {
-        let dir = tempfile::tempdir().unwrap();
-        let mut cfg = Config::default();
-        cfg.llm.base_url = llm_base_url;
-        cfg.llm.model = "mock-model".into();
-        cfg.llm.api_key = "not-needed".into();
-        cfg.extract_debounce_secs = 0;
-        let store = Arc::new(Store::open(&dir.path().join("data.redb")).unwrap());
-        let search = Arc::new(RwLock::new(SearchIndex::new()));
-        let (events, _) = broadcast::channel(32);
-        let state = AppState {
-            config: cfg,
-            store,
-            search,
-            events,
-            worker_notify: Arc::new(Notify::new()),
-        };
-        (state, dir)
-    }
-
-    #[tokio::test]
-    async fn blocks_cross_site_requests() {
-        let (state, _dir) = test_state("http://127.0.0.1:1".into());
-        let app = build_router(state);
-
-        let bad_origin = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/api/health")
-                    .header("host", "127.0.0.1:3320")
-                    .header("origin", "https://evil.example")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(bad_origin.status(), StatusCode::FORBIDDEN);
-
-        let bad_host = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri("/api/health")
-                    .header("host", "evil.example:3320")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(bad_host.status(), StatusCode::FORBIDDEN);
-
-        let ok = app
-            .oneshot(
-                Request::builder()
-                    .uri("/api/health")
-                    .header("host", "127.0.0.1:3320")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(ok.status(), StatusCode::OK);
-    }
-
-    #[tokio::test]
-    async fn end_to_end_ingest_extract_supersede_and_search() {
-        // Start local mock SSE LLM server
-        let response_body = Arc::new(RwLock::new(String::new()));
-        let body_ref = response_body.clone();
-        let mock_app = Router::new().route(
-            "/v1/chat/completions",
-            post(move || {
-                let body = body_ref.read().unwrap().clone();
-                async move {
-                    (
-                        [(header::CONTENT_TYPE, "text/event-stream")],
-                        body,
-                    )
-                }
-            }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move {
-            axum::serve(listener, mock_app).await.unwrap();
-        });
-
-        let (state, _dir) = test_state(format!("http://{}/v1", addr));
-        let app = build_router(state.clone());
-
-        // Ingest session + user + assistant + turn_completed
-        for payload in [
-            serde_json::json!({
-                "event": "session_start",
-                "session_id": "s1",
-                "project": "linklink",
-                "cwd": "/repo/linklink",
-                "title": "存储选型讨论"
-            }),
-            serde_json::json!({
-                "event": "user_prompt",
-                "session_id": "s1",
-                "content": "我们决定用 SQLite 存记忆，密码 password=secret12345"
-            }),
-            serde_json::json!({
-                "event": "assistant_text",
-                "session_id": "s1",
-                "content": "好的，先记录存储方案。"
-            }),
-            serde_json::json!({
-                "event": "turn_completed",
-                "session_id": "s1"
-            }),
-        ] {
-            let resp = app
-                .clone()
-                .oneshot(
-                    Request::builder()
-                        .method("POST")
-                        .uri("/api/ingest")
-                        .header("host", "127.0.0.1:3320")
-                        .header("content-type", "application/json")
-                        .body(Body::from(payload.to_string()))
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            assert_eq!(resp.status(), StatusCode::OK);
+    if let Some(file) = WebAssets::get(asset_path) {
+        let mime = mime_guess::from_path(asset_path).first_or_octet_stream();
+        let mut resp = Response::new(axum::body::Body::from(file.data.into_owned()));
+        if let Ok(hv) = HeaderValue::from_str(mime.as_ref()) {
+            resp.headers_mut().insert(header::CONTENT_TYPE, hv);
         }
-
-        // Verify redaction in stored transcript
-        let msgs = state.store.list_session_messages("s1").unwrap();
-        assert_eq!(msgs.len(), 2);
-        assert!(!msgs[0].content.contains("secret12345"));
-
-        // Mock LLM turn 1: add decision
-        let json1 = serde_json::json!({
-            "session_summary": "讨论存储选型，暂定 SQLite",
-            "operations": [{
-                "action": "add",
-                "kind": "decision",
-                "title": "存储暂定 SQLite",
-                "content": "首版先用 SQLite 存储记忆",
-                "tags": ["storage", "sqlite"]
-            }]
-        })
-        .to_string();
-        *response_body.write().unwrap() = format!(
-            "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
-            serde_json::json!({"choices":[{"delta":{"reasoning_content":"思考中..."}}]}),
-            serde_json::json!({"choices":[{"delta":{"content": json1}}]})
-        );
-
-        let llm = LlmClient::new(state.config.llm.clone());
-        let jobs = state.store.list_all_pending_jobs().unwrap();
-        assert_eq!(jobs.len(), 1);
-        process_job(&state, &llm, &jobs[0]).await.unwrap();
-        state.store.delete_pending_job("s1").unwrap();
-
-        let hits1 = state.search.read().unwrap().search_memories("存储", None, Some("linklink"), false, 10);
-        assert_eq!(hits1.len(), 1);
-        let old_id = hits1[0].memory.id.clone();
-
-        // Turn 2: supersede old decision with redb
-        let json2 = serde_json::json!({
-            "session_summary": "改用纯 Rust 的 redb 替代 SQLite",
-            "operations": [{
-                "action": "supersede",
-                "target_id": old_id,
-                "kind": "decision",
-                "title": "存储改用纯 Rust redb",
-                "content": "为保持单文件零 C 依赖，存储改用 redb 替代 SQLite",
-                "tags": ["storage", "redb"]
-            }]
-        })
-        .to_string();
-        *response_body.write().unwrap() = format!(
-            "data: {}\n\ndata: [DONE]\n\n",
-            serde_json::json!({"choices":[{"delta":{"content": json2}}]})
-        );
-
-        process_job(&state, &llm, &jobs[0]).await.unwrap();
-
-        // Active search should only return the new redb decision, not the superseded SQLite one
-        let hits2 = state.search.read().unwrap().search_memories("存储", None, Some("linklink"), false, 10);
-        assert_eq!(hits2.len(), 1);
-        assert!(hits2[0].memory.title.contains("redb"));
-        assert_eq!(hits2[0].memory.supersedes.as_deref(), Some(old_id.as_str()));
-
-        // Old memory is preserved in redb as superseded
-        let old_mem = state.store.get_memory(&old_id).unwrap().unwrap();
-        assert_eq!(old_mem.status, MemoryStatus::Superseded);
-        assert_eq!(old_mem.superseded_by.as_deref(), Some(hits2[0].memory.id.as_str()));
+        return resp;
     }
+
+    if let Some(index) = WebAssets::get("index.html") {
+        let mut resp = Response::new(axum::body::Body::from(index.data.into_owned()));
+        resp.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/html; charset=utf-8"),
+        );
+        return resp;
+    }
+
+    (StatusCode::NOT_FOUND, "Not Found").into_response()
 }

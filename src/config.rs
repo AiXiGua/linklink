@@ -145,32 +145,60 @@ impl Config {
         let config_path = data_dir.join("config.toml");
         if !config_path.exists() {
             let cfg = Config::default();
-            let content = format!(
-                "# 连连看 (linklink) 配置文件\n\
-# 修改后重启服务生效，环境变量（LINKLINK_*）优先级更高。\n\n\
-host = {:?}\n\
-port = {}\n\
-extract_debounce_secs = {}\n\n\
-[llm]\n\
-base_url = {:?}\n\
-model = {:?}\n\
-api_key = {:?}\n\
-max_tokens = {}\n",
-                cfg.host,
-                cfg.port,
-                cfg.extract_debounce_secs,
-                cfg.llm.base_url,
-                cfg.llm.model,
-                cfg.llm.api_key,
-                cfg.llm.max_tokens,
-            );
-            std::fs::write(&config_path, content)?;
+            cfg.write_to_file(&config_path)?;
         }
         Ok(())
     }
 
+    pub fn save(&self, data_dir: &Path) -> Result<(), String> {
+        std::fs::create_dir_all(data_dir).map_err(|e| format!("创建配置目录失败: {e}"))?;
+        let config_path = data_dir.join("config.toml");
+        self.write_to_file(&config_path)
+            .map_err(|e| format!("写入 config.toml 失败: {e}"))
+    }
+
+    fn write_to_file(&self, config_path: &Path) -> std::io::Result<()> {
+        let content = format!(
+            "# 连连看 (linklink) 配置文件
+# 在界面设置中修改 LLM 参数会实时生效并自动写回此文件。
+# 环境变量（LINKLINK_*）在启动时优先级更高。
+
+host = {:?}
+port = {}
+extract_debounce_secs = {}
+
+[llm]
+base_url = {:?}
+model = {:?}
+api_key = {:?}
+max_tokens = {}
+",
+            self.host,
+            self.port,
+            self.extract_debounce_secs,
+            self.llm.base_url,
+            self.llm.model,
+            self.llm.api_key,
+            self.llm.max_tokens,
+        );
+        std::fs::write(config_path, content)
+    }
+
     pub fn base_url(&self) -> String {
         format!("http://{}:{}", self.host, self.port)
+    }
+
+    pub fn is_llm_configured(&self) -> bool {
+        let url = self.llm.base_url.trim();
+        let model = self.llm.model.trim();
+        if url.is_empty() || model.is_empty() {
+            return false;
+        }
+        // Public OpenAI endpoint requires an API key; local/private endpoints may use empty or "not-needed".
+        if url.contains("api.openai.com") && self.llm.api_key.trim().is_empty() {
+            return false;
+        }
+        true
     }
 
     pub fn masked_api_key(&self) -> String {

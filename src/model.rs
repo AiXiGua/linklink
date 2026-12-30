@@ -76,6 +76,10 @@ pub struct Memory {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Session {
     pub id: String,
+    #[serde(default = "default_source")]
+    pub source: String,
+    #[serde(default)]
+    pub external_id: Option<String>,
     #[serde(default)]
     pub project: String,
     #[serde(default)]
@@ -92,6 +96,10 @@ pub struct Session {
     pub ended_at: Option<i64>,
     #[serde(default)]
     pub message_count: usize,
+}
+
+fn default_source() -> String {
+    "opencode".to_string()
 }
 
 fn default_active_status() -> String {
@@ -125,6 +133,8 @@ pub struct PendingJob {
 pub enum IngestEvent {
     SessionStart {
         session_id: String,
+        #[serde(default)]
+        source: Option<String>,
         #[serde(default)]
         project: String,
         #[serde(default)]
@@ -170,6 +180,17 @@ pub enum LiveEvent {
     MemoryUpdated { id: String },
     SessionUpdated { id: String },
     StatusUpdated { pending_jobs: usize },
+    ImportProgress {
+        run_id: String,
+        status: String,
+        total: usize,
+        processed: usize,
+        imported: usize,
+        skipped: usize,
+        failed: usize,
+        current_title: String,
+    },
+    SettingsUpdated,
 }
 
 pub fn now_ms() -> i64 {

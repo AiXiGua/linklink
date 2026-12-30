@@ -1,39 +1,50 @@
 # 连连看 (linklink)
 
-纯 Rust 实现的本地 Agent 记忆服务（面向 OpenCode v2），编译为单个自包含 Windows 可执行文件（`linklink.exe`）。
+纯 Rust 实现的本地 Agent 记忆桌面应用与服务（支持 OpenCode v2 / Grok Build / 通用 JSON 历史导入），编译为单个自包含 Windows 可执行文件（`linklink.exe`）。
 
-## v1 核心特性
+## v0.2.0 核心特性
 
-- **纯 Rust 单文件**：静态链接 CRT，零外部运行时依赖（无 Node、Python、SQLite、ONNX Runtime）。
-- **redb 单文件存储**：所有会话、消息、长期记忆、演变历史与待处理任务均保存在 `~/.linklink/data.redb`。
-- **中文与代码标识符感知搜索**：内置 `jieba-rs` 中文分词 + 代码标识符（`camelCase` / `snake_case` / 路径 / `::`）拆分与内存 BM25 检索，服务启动时自动从 `redb` 重建，毫秒级响应。
-- **OpenCode v2 自动采集**：内置服务端插件（`linklink install` 自动安装），静默捕获会话、用户输入与每轮最终回复；**不做自动上下文注入**，避免干扰 Agent 与破坏提示词缓存。
-- **去抖整理与记忆演变**：每轮对话结束后后台调用 OpenAI 兼容流式 LLM 抽取高价值记忆（偏好 / 决策 / 约定 / 踩坑 / 待办）与会话摘要；支持自动合并（merge）与新结论替代旧结论（supersede，旧结论保留历史但不再参与检索）；调用失败时按指数退避重试，绝不伪造启发式记忆。
-- **MCP 按需查询**：通过 `linklink mcp`（stdio）提供 `memory_search`、`memory_get`、`memory_save` 三个工具，调用时若守护进程未启动会自动后台无窗口拉起。
-- **中文网页界面**：React + Tailwind 构建后直接内嵌在可执行文件中（零 CDN），默认运行于 `http://127.0.0.1:3320`，支持即时搜索、类型/项目筛选、侧滑详情抽屉（查看来源对话与演变历史）、会话记录、`Ctrl+K` 快捷面板、浅色/深色主题与 SSE 实时同步。
+- **原生 Windows 桌面窗口 + 系统托盘**：双击 `linklink.exe` 直接打开内置 WebView2 原生窗口，无黑框控制台；关闭窗口自动最小化到系统托盘（右键支持“打开 / 退出”），再次运行自动唤起已有窗口；后台 `serve` 或 MCP 自动拉起保持无头运行。
+- **60fps 浅色记忆关系图谱**：
+  - 高 DPI Canvas 2D 关系图谱，按项目自动聚团，节点颜色区分记忆类型（决策 / 踩坑 / 约定 / 偏好 / 待办），节点大小反映关联度。
+  - 顶部自然语言中文搜索（支持停用词过滤、中文分词与代码标识符匹配），一键串出 1~2 跳关联记忆链，光点脉冲沿关联边流动，边中点展示关联原因胶囊。
+  - 点击节点聚焦 1 跳邻居并弹出毛玻璃详情浮层，支持查看来源对话、演变历史、筛选、编辑与删除；支持图谱 / 列表双视图切换。
+  - 内置 66 条中文跨项目演示数据集（“演示”模式随时开关，绝不混入真实记忆库）。
+- **只读历史对话导入**：
+  - **OpenCode v2**：只读模式直接读取本地 `opencode.db` SQLite 数据库。
+  - **Grok Build**：只读扫描本地 `sessions/<项目>/<会话>/summary.json` 与 `updates.jsonl`。
+  - **通用 JSON**：支持导入自定义会话 JSON 文件。
+  - 支持按项目/时间范围筛选、去重（按来源与会话 ID 幂等跳过）、敏感信息脱敏、后台限速抽取队列与实时进度条。
+- **可视化模型设置（无需重启）**：点击右上角设置图标即可配置 OpenAI 兼容 LLM 接口（Base URL / Model / API Key / Max Tokens），支持一键测试连接，保存后立即写入 `~/.linklink/config.toml` 并唤醒后台整理任务。
+- **单文件、零运行时依赖**：静态链接 CRT（`+crt-static`），内置 `redb` 存储与 `jieba-rs` 检索，无需安装 Node、Python 或外部数据库。
 
-## 快速使用（Windows）
+## 快速开始（Windows）
 
-1. 将 `linklink.exe` 放到你习惯的目录（例如 `D:\\linklink.exe`）。
-2. 在终端运行一次安装命令：
+1. 从 [GitHub Releases](https://github.com/AiXiGua/linklink/releases) 下载最新的 `linklink.exe`。
+2. 双击 `linklink.exe` 打开连连看桌面窗口：
+   - 首次打开可点击右上角 **设置** 配置你的 OpenAI 兼容 LLM 接口（未配置时也能浏览演示图谱与检索已有记忆）。
+   - 点击 **导入历史** 可一键扫描并导入本机 OpenCode / Grok Build 历史对话。
+3. 如需接入 OpenCode v2 自动采集与 MCP 按需查询，在终端运行一次：
    ```powershell
-   D:\linklink.exe install
+   .\linklink.exe install
    ```
-   它会自动：
-   - 初始化 `~/.linklink/config.toml`
-   - 写入 OpenCode v2 插件到 `~/.config/opencode/plugins/linklink.ts`
-   - 备份并在 `~/.config/opencode/opencode.json(c)` 中安全合并 `mcp.servers.linklink`（保留原有配置）
-3. 重启 OpenCode 即可自动采集对话并通过 MCP 查询记忆。
-4. 如需手动打开网页界面，运行 `D:\linklink.exe`（或 `D:\linklink.exe serve`），浏览器访问 `http://127.0.0.1:3320`。
+   会自动写入 OpenCode v2 插件并在 `opencode.json(c)` 中安全合并 MCP 配置（自动备份原文件）。
 
-卸载命令（保留本地 `~/.linklink/` 记忆数据）：
+### 常用 CLI 命令
+
 ```powershell
-D:\linklink.exe uninstall
+linklink.exe                # 启动服务并打开原生桌面窗口
+linklink.exe serve          # 仅在后台运行 HTTP 服务（默认 http://127.0.0.1:3320）
+linklink.exe install        # 安装 OpenCode v2 插件与 MCP 配置
+linklink.exe uninstall      # 卸载插件与 MCP 配置（保留本地记忆数据）
+linklink.exe mcp            # 以 stdio 模式运行 MCP 服务
+linklink.exe import --source opencode --dry-run   # 预检可导入的 OpenCode 历史会话
+linklink.exe import --source grok-build           # 导入 Grok Build 历史会话
 ```
 
 ## 配置与环境变量
 
-默认配置文件位于 `~/.linklink/config.toml`，同时支持环境变量覆盖：
+配置文件位于 `~/.linklink/config.toml`，也可通过应用内设置面板直接修改，或使用环境变量覆盖：
 
 - `LINKLINK_DATA_DIR`：自定义数据目录（默认 `~/.linklink`）
 - `LINKLINK_PORT`：监听端口（默认 `3320`）
@@ -44,12 +55,16 @@ D:\linklink.exe uninstall
 
 ```bash
 # 1. 构建内嵌前端
-cd web && bun install && bun run build && cd ..
+cd web && bun install --frozen-lockfile && bun run build && cd ..
 
-# 2. 运行测试
-cargo test
+# 2. 运行单元测试
+cargo test --locked
 
-# 3. 交叉编译 Windows x64 单文件（静态链接 CRT）
+# 3. 构建静态链接 Windows x64 单文件
+# 在 Windows 上：
+#   $env:RUSTFLAGS="-C target-feature=+crt-static"
+#   cargo build --release --locked
+# 或在 Linux 上通过 cargo-xwin 交叉编译：
 RUSTFLAGS="-C target-feature=+crt-static" \
-  cargo xwin build --release --target x86_64-pc-windows-msvc
+  cargo xwin build --release --target x86_64-pc-windows-msvc --locked
 ```

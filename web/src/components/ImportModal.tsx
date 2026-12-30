@@ -3,6 +3,7 @@ import {
   CheckCircle2,
   Database,
   FileJson,
+  FolderOpen,
   FolderSearch,
   Loader2,
   RefreshCw,
@@ -30,13 +31,28 @@ export const ImportModal: React.FC<ImportModalProps> = ({ open, onClose, onImpor
   const [jsonText, setJsonText] = useState('');
   const [runState, setRunState] = useState<ImportRunState | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [customPaths, setCustomPaths] = useState<Record<string, string>>(() => {
+    try {
+      return JSON.parse(localStorage.getItem('linklink.importPaths') || '{}');
+    } catch {
+      return {};
+    }
+  });
+  const [pathEditor, setPathEditor] = useState<string | null>(null);
+  const [pathDraft, setPathDraft] = useState('');
+  const [picking, setPicking] = useState<string | null>(null);
 
-  const runScan = async (days: number) => {
+  const runScan = async (days: number, pathsOverride?: Record<string, string>) => {
     setScanning(true);
     setError(null);
+    const paths = pathsOverride ?? customPaths;
     try {
-      const qs = days > 0 ? `?since_days=${days}` : '';
-      const res = await fetch(`/api/import/scan${qs}`);
+      const params = new URLSearchParams();
+      if (days > 0) params.set('since_days', String(days));
+      if (paths.opencode?.trim()) params.set('opencode_db_path', paths.opencode.trim());
+      if (paths.grok_build?.trim()) params.set('grok_home', paths.grok_build.trim());
+      const qs = params.toString() ? '?' + params.toString() : '';
+      const res = await fetch('/api/import/scan' + qs);
       if (!res.ok) throw new Error('扫描失败');
       const data: ScanResult = await res.json();
       setScan(data);
@@ -44,6 +60,46 @@ export const ImportModal: React.FC<ImportModalProps> = ({ open, onClose, onImpor
       setError(e instanceof Error ? e.message : '扫描失败');
     } finally {
       setScanning(false);
+    }
+  };
+
+  const savePaths = (next: Record<string, string>) => {
+    setCustomPaths(next);
+    try {
+      localStorage.setItem('linklink.importPaths', JSON.stringify(next));
+    } catch {
+      // ignore storage failures
+    }
+  };
+
+  const applyPath = (source: string, value: string) => {
+    const next = { ...customPaths, [source]: value.trim() };
+    if (!value.trim()) delete next[source];
+    savePaths(next);
+    setPathEditor(null);
+    runScan(sinceDays, next);
+  };
+
+  const pickFolder = async (source: string) => {
+    setPicking(source);
+    try {
+      const res = await fetch('/api/import/pick-path', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ source }),
+      });
+      const data = await res.json();
+      if (data.supported === false) {
+        setPathEditor(source);
+        setPathDraft(customPaths[source] || '');
+        return;
+      }
+      if (data.path) applyPath(source, String(data.path));
+    } catch {
+      setPathEditor(source);
+      setPathDraft(customPaths[source] || '');
+    } finally {
+      setPicking(null);
     }
   };
 
@@ -91,6 +147,8 @@ export const ImportModal: React.FC<ImportModalProps> = ({ open, onClose, onImpor
               .filter(([, v]) => v)
               .map(([k]) => k),
             since_days: sinceDays > 0 ? sinceDays : null,
+            opencode_db_path: customPaths.opencode?.trim() || null,
+            grok_home: customPaths.grok_build?.trim() || null,
           };
 
     try {
@@ -229,7 +287,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({ open, onClose, onImpor
                   </div>
                 ) : (
                   scan?.sources.map((src) => (
-                    <label
+                    <div
                       key={src.source}
                       className={`block p-4 rounded-xl border transition-all cursor-pointer ${
                         selected[src.source]
@@ -271,7 +329,88 @@ export const ImportModal: React.FC<ImportModalProps> = ({ open, onClose, onImpor
                               </div>
                             )}
                             {src.note && (
-                              <div className="text-xs text-slate-500 mt-1">{src.note}</div>
+                              <div className="text-xs text-slate-500 mt-1 break-all leading-relaxed">{src.note}</div>
+                            )}
+                            <div className="mt-2 flex items-center gap-2 flex-wrap">
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                  pickFolder(src.source);
+                                }}
+                                disabled={picking === src.source || scanning}
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg text-[11px] font-medium text-indigo-700 bg-white border border-indigo-200 hover:border-indigo-400 hover:bg-indigo-50 transition-colors cursor-pointer disabled:opacity-50"
+                              >
+                                {picking === src.source ? (
+                                  <Loader2 className="w-3 h-3 animate-spin" />
+                                ) : (
+                                  <FolderOpen className="w-3 h-3" />
+                                )}
+                                选择目录…
+                              </button>
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                  setPathEditor(pathEditor === src.source ? null : src.source);
+                                  setPathDraft(customPaths[src.source] || '');
+                                }}
+                                className="px-2 py-0.5 rounded-lg text-[11px] font-medium text-slate-600 bg-white border border-slate-200 hover:border-slate-300 transition-colors cursor-pointer"
+                              >
+                                输入路径
+                              </button>
+                              {customPaths[src.source] && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.preventDefault();
+                                    e.stopPropagation();
+                                    applyPath(src.source, '');
+                                  }}
+                                  className="px-2 py-0.5 rounded-lg text-[11px] text-slate-500 hover:text-rose-600 transition-colors cursor-pointer"
+                                >
+                                  恢复自动检测
+                                </button>
+                              )}
+                            </div>
+                            {customPaths[src.source] && pathEditor !== src.source && (
+                              <div className="mt-1 text-[11px] text-indigo-600 font-mono break-all">
+                                手动指定：{customPaths[src.source]}
+                              </div>
+                            )}
+                            {pathEditor === src.source && (
+                              <div
+                                className="mt-2 flex items-center gap-1.5"
+                                onClick={(e) => {
+                                  e.preventDefault();
+                                  e.stopPropagation();
+                                }}
+                              >
+                                <input
+                                  value={pathDraft}
+                                  onChange={(e) => setPathDraft(e.target.value)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter') applyPath(src.source, pathDraft);
+                                    if (e.key === 'Escape') setPathEditor(null);
+                                  }}
+                                  placeholder={
+                                    src.source === 'grok_build'
+                                      ? '例如 C:\\Users\\用户名\\.grok 或其中的 sessions 目录'
+                                      : '例如 C:\\Users\\用户名\\.local\\share\\opencode 或 opencode.db'
+                                  }
+                                  className="flex-1 min-w-0 rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-mono text-slate-800 focus:outline-none focus:border-indigo-400 focus:ring-2 focus:ring-indigo-100"
+                                  autoFocus
+                                />
+                                <button
+                                  type="button"
+                                  onClick={() => applyPath(src.source, pathDraft)}
+                                  className="px-2.5 py-1 rounded-lg text-[11px] font-semibold bg-indigo-600 text-white hover:bg-indigo-700 cursor-pointer"
+                                >
+                                  使用此路径
+                                </button>
+                              </div>
                             )}
                           </div>
                         </div>
@@ -284,7 +423,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({ open, onClose, onImpor
                           </div>
                         </div>
                       </div>
-                    </label>
+                    </div>
                   ))
                 )}
               </div>

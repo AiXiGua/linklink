@@ -1,6 +1,8 @@
 pub mod generic_json;
 pub mod grok_build;
 pub mod opencode;
+pub mod grok_daemon;
+pub mod paths;
 
 use crate::model::{new_id, now_ms, LiveEvent, Message, PendingJob, Session};
 use crate::redact::redact;
@@ -151,36 +153,82 @@ impl ImportManager {
 
         let mut sources = Vec::new();
 
+        let oc_candidates = oc_adapter.candidate_db_paths();
         let oc_path = oc_adapter.find_existing_db();
+        let oc_note = match &oc_path {
+            Some(_) => "以只读方式扫描本地 opencode.db，不会修改原数据".to_string(),
+            None => format!(
+                "未检测到本地 opencode.db。已检查：{}。可点击「选择目录…」手动指定 opencode.db 或其目录",
+                paths::display_list(&oc_candidates)
+            ),
+        };
         let oc_summary = scan_one_adapter(
             &oc_adapter,
             store,
             filter,
             oc_path.as_ref().map(|p| p.to_string_lossy().to_string()),
-            if oc_path.is_none() {
-                Some("未检测到本地 opencode.db（位于 ~/.local/share/opencode/ 或 %LOCALAPPDATA%\\opencode\\）".to_string())
-            } else {
-                Some("以只读方式扫描本地 opencode.db，不会修改原数据".to_string())
-            },
+            Some(oc_note),
         );
         sources.push(oc_summary);
 
-        let gb_root = gb_adapter.resolve_grok_home().map(|h| h.join("sessions"));
-        let gb_exists = gb_root.as_ref().map(|p| p.is_dir()).unwrap_or(false);
+        let gb_det = gb_adapter.detect();
+        let daemon_stats: Vec<grok_daemon::DaemonScan> = gb_det
+            .daemon_roots
+            .iter()
+            .map(|d| grok_daemon::scan(d, None, "grok_build"))
+            .collect();
+        let daemon_with: usize = daemon_stats.iter().map(|d| d.sessions.len()).sum();
+        let daemon_without: usize = daemon_stats.iter().map(|d| d.without_transcript).sum();
+        let gb_found = gb_det.sessions_root.is_some() || !gb_det.daemon_roots.is_empty();
+        let gb_note = if !gb_det.daemon_roots.is_empty() {
+            let roots = paths::display_list(&gb_det.daemon_roots);
+            let mut note = format!(
+                "已找到 Grok Build 数据目录 {}：{} 个会话有转录可导入",
+                roots, daemon_with
+            );
+            if daemon_without > 0 {
+                note.push_str(&format!("，另有 {} 个会话暂无转录（跳过）", daemon_without));
+            }
+            if gb_det.sessions_root.is_some() {
+                note.push_str("；同时扫描旧版 sessions 目录");
+            }
+            note.push_str("。只读访问，不会修改原数据");
+            note
+        } else if let Some(root) = &gb_det.sessions_root {
+            let n = gb_adapter.discover(filter).map(|v| v.len()).unwrap_or(0);
+            if n == 0 {
+                format!(
+                    "已找到 {}，但在当前时间范围内没有可导入的会话（会话目录应包含 updates.jsonl 或 chat_history.jsonl）",
+                    root.display()
+                )
+            } else {
+                "以只读方式扫描旧版 summary.json 与 updates.jsonl / chat_history.jsonl，不会修改原数据".to_string()
+            }
+        } else if let Some(home) = &gb_det.home_without_sessions {
+            format!(
+                "已找到 Grok Build 目录 {}，但其中还没有可导入的会话数据。已检查：{}",
+                home.display(),
+                paths::display_list(&gb_det.checked)
+            )
+        } else {
+            format!(
+                "未检测到 Grok Build 会话目录。已检查：{}。可点击「选择目录…」手动指定 .grok 或 agent-host-daemon 目录",
+                paths::display_list(&gb_det.checked)
+            )
+        };
+        let gb_detected = gb_det
+            .daemon_roots
+            .first()
+            .or(gb_det.sessions_root.as_ref())
+            .or(gb_det.home_without_sessions.as_ref())
+            .map(|p| p.to_string_lossy().to_string());
+        let _ = gb_found;
         let gb_summary = scan_one_adapter(
             &gb_adapter,
             store,
             filter,
-            if gb_exists {
-                gb_root.map(|p| p.to_string_lossy().to_string())
-            } else {
-                None
-            },
-            if !gb_exists {
-                Some("未检测到本地 ~/.grok/sessions 目录（可通过 GROK_HOME 指定）".to_string())
-            } else {
-                Some("以只读方式扫描 summary.json 与 updates.jsonl，不会修改原数据".to_string())
-            },
+            gb_detected,
+            Some(gb_note),
         );
         sources.push(gb_summary);
 

@@ -45,6 +45,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/import/start", post(import_start))
         .route("/import/status", get(import_status))
         .route("/import/cancel", post(import_cancel))
+        .route("/import/pick-path", post(import_pick_path))
         .route("/events", get(sse_events));
 
     Router::new()
@@ -953,6 +954,48 @@ async fn import_status(State(state): State<AppState>) -> impl IntoResponse {
 async fn import_cancel(State(state): State<AppState>) -> impl IntoResponse {
     let cancelled = state.import_manager.cancel();
     Json(serde_json::json!({ "ok": true, "cancelled": cancelled }))
+}
+
+#[derive(Deserialize)]
+struct PickPathRequest {
+    /// "grok_build" or "opencode"
+    #[serde(default)]
+    source: String,
+}
+
+/// Opens a native folder picker (Windows) so the user can point the importer at
+/// a Grok Build / OpenCode data directory manually.
+async fn import_pick_path(Json(req): Json<PickPathRequest>) -> impl IntoResponse {
+    let source = req.source.clone();
+    let picked = tokio::task::spawn_blocking(move || pick_folder_native(&source))
+        .await
+        .unwrap_or_else(|e| Err(format!("目录选择失败: {e}")));
+    match picked {
+        Ok(Some(path)) => Json(serde_json::json!({ "ok": true, "supported": true, "path": path })),
+        Ok(None) => Json(serde_json::json!({ "ok": true, "supported": true, "path": null })),
+        Err(msg) => Json(serde_json::json!({ "ok": false, "supported": false, "path": null, "error": msg })),
+    }
+}
+
+#[cfg(windows)]
+fn pick_folder_native(source: &str) -> Result<Option<String>, String> {
+    let title = match source {
+        "opencode" => "选择 OpenCode 数据目录（包含 opencode.db）或 opencode.db 所在的上级目录",
+        _ => "选择 Grok Build 数据目录（.grok 或其中的 sessions 目录）",
+    };
+    let mut dlg = rfd::FileDialog::new().set_title(title);
+    if source == "grok_build" {
+        if let Some(home) = crate::import::paths::home_candidates().into_iter().next() {
+            let g = home.join(".grok");
+            dlg = dlg.set_directory(if g.is_dir() { g } else { home });
+        }
+    }
+    Ok(dlg.pick_folder().map(|p| p.to_string_lossy().to_string()))
+}
+
+#[cfg(not(windows))]
+fn pick_folder_native(_source: &str) -> Result<Option<String>, String> {
+    Err("当前平台不支持原生目录选择，请直接输入路径".to_string())
 }
 
 async fn sse_events(

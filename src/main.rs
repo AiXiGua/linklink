@@ -1,5 +1,6 @@
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod app_icon;
 mod config;
 mod demo;
 #[cfg(windows)]

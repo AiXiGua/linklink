@@ -303,7 +303,7 @@ export default function App() {
             />
             {queryResult && queryResult.nodes.length > 0 && (
               <span className="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-indigo-50 text-indigo-700 border border-indigo-100 shrink-0">
-                串出 {queryResult.nodes.length} 条
+                连出 {queryResult.nodes.length} 条
               </span>
             )}
             {query && (

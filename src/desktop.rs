@@ -51,6 +51,15 @@ fn acquire_window_singleton() -> Option<isize> {
 }
 
 fn create_tray_icon_rgba() -> Icon {
+    if let Some((rgba, w, h)) = crate::app_icon::icon_rgba(32) {
+        if let Ok(icon) = Icon::from_rgba(rgba, w, h) {
+            return icon;
+        }
+    }
+    fallback_tray_icon_rgba()
+}
+
+fn fallback_tray_icon_rgba() -> Icon {
     let size = 32usize;
     let mut rgba = vec![0u8; size * size * 4];
     for y in 0..size {
@@ -218,11 +227,17 @@ pub fn run_desktop_app(port_override: Option<u16>) {
         }
     }));
 
-    let window = WindowBuilder::new()
+    let mut window_builder = WindowBuilder::new()
         .with_title("连连看 · linklink")
         .with_inner_size(tao::dpi::LogicalSize::new(1280.0, 820.0))
         .with_min_inner_size(tao::dpi::LogicalSize::new(900.0, 620.0))
-        .with_visible(true)
+        .with_visible(true);
+    if let Some((rgba, w, h)) = crate::app_icon::icon_rgba(128) {
+        if let Ok(icon) = tao::window::Icon::from_rgba(rgba, w, h) {
+            window_builder = window_builder.with_window_icon(Some(icon));
+        }
+    }
+    let window = window_builder
         .build(&event_loop)
         .expect("failed to build desktop window");
 

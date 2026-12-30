@@ -3,6 +3,41 @@ use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 
+/// Turn a user-picked path (a db file, the `opencode` data dir, or a home /
+/// parent dir) into candidate database files.
+fn resolve_opencode_selection(p: &Path) -> Vec<PathBuf> {
+    let p = super::paths::clean_user_path(&p.to_string_lossy());
+    if p.is_file() {
+        return vec![p];
+    }
+    let mut out = vec![
+        p.join("opencode.db"),
+        p.join("opencode").join("opencode.db"),
+        p.join(".local").join("share").join("opencode").join("opencode.db"),
+        p.join("share").join("opencode").join("opencode.db"),
+    ];
+    // Channel builds name the db `opencode-<channel>.db`.
+    if let Ok(rd) = std::fs::read_dir(&p) {
+        let mut extra: Vec<PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|f| {
+                f.is_file()
+                    && f.file_name()
+                        .and_then(|n| n.to_str())
+                        .map(|n| n.starts_with("opencode") && n.ends_with(".db"))
+                        .unwrap_or(false)
+            })
+            .collect();
+        extra.sort();
+        out.extend(extra);
+    }
+    if p.extension().map(|e| e == "db").unwrap_or(false) {
+        out.insert(0, p.clone());
+    }
+    out
+}
+
 pub struct OpenCodeAdapter {
     pub custom_db_path: Option<PathBuf>,
     #[allow(dead_code)]
@@ -17,29 +52,57 @@ impl OpenCodeAdapter {
         }
     }
 
+    /// Candidate database locations, most authoritative first.
+    /// OpenCode (Node/Bun) stores data in `$XDG_DATA_HOME/opencode` or
+    /// `~/.local/share/opencode` on every platform, including native Windows
+    /// (`%USERPROFILE%\.local\share\opencode`). `%OPENCODE_DB%` overrides the
+    /// database path. AppData locations are probed as a fallback only.
     pub fn candidate_db_paths(&self) -> Vec<PathBuf> {
+        let mut out: Vec<PathBuf> = Vec::new();
+        let push = |out: &mut Vec<PathBuf>, p: PathBuf| {
+            if !out.contains(&p) {
+                out.push(p);
+            }
+        };
         if let Some(p) = &self.custom_db_path {
-            return vec![p.clone()];
+            for c in resolve_opencode_selection(p) {
+                push(&mut out, c);
+            }
+            return out;
         }
-        let mut out = Vec::new();
-        if let Ok(xdg) = std::env::var("XDG_DATA_HOME") {
-            if !xdg.trim().is_empty() {
-                out.push(PathBuf::from(xdg).join("opencode").join("opencode.db"));
+        if let Some(db) = super::paths::env_dir("OPENCODE_DB") {
+            let db = super::paths::clean_user_path(&db.to_string_lossy());
+            if db.is_absolute() {
+                push(&mut out, db);
+            } else {
+                for home in super::paths::home_candidates() {
+                    push(&mut out, home.join(".local").join("share").join("opencode").join(&db));
+                }
+                if let Some(xdg) = super::paths::env_dir("XDG_DATA_HOME") {
+                    push(&mut out, xdg.join("opencode").join(&db));
+                }
             }
         }
-        if let Some(home) = dirs::home_dir() {
-            out.push(home.join(".local").join("share").join("opencode").join("opencode.db"));
+        if let Some(xdg) = super::paths::env_dir("XDG_DATA_HOME") {
+            push(&mut out, xdg.join("opencode").join("opencode.db"));
+        }
+        for home in super::paths::home_candidates() {
+            push(&mut out, home.join(".local").join("share").join("opencode").join("opencode.db"));
         }
         if let Some(local_data) = dirs::data_local_dir() {
-            let p = local_data.join("opencode").join("opencode.db");
-            if !out.contains(&p) {
-                out.push(p);
-            }
+            push(&mut out, local_data.join("opencode").join("opencode.db"));
         }
         if let Some(roaming) = dirs::data_dir() {
-            let p = roaming.join("opencode").join("opencode.db");
-            if !out.contains(&p) {
-                out.push(p);
+            push(&mut out, roaming.join("opencode").join("opencode.db"));
+        }
+        if cfg!(windows) {
+            for var in ["LOCALAPPDATA", "APPDATA"] {
+                if let Some(d) = super::paths::env_dir(var) {
+                    push(&mut out, d.join("opencode").join("opencode.db"));
+                }
+            }
+            for home in super::paths::wsl_home_candidates() {
+                push(&mut out, home.join(".local").join("share").join("opencode").join("opencode.db"));
             }
         }
         out

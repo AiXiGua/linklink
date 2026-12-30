@@ -1,6 +1,6 @@
 [package]
 name = "linklink"
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 description = "连连看 (linklink) - 纯 Rust 本地 Agent 记忆服务与关系图谱桌面应用"
 
@@ -28,6 +28,7 @@ ulid = "1.2"
 urlencoding = "2.1"
 
 [target.'cfg(windows)'.dependencies]
+rfd = { version = "0.18", default-features = false }
 tao = "0.32"
 tray-icon = "0.20"
 windows-sys = { version = "0.59", features = [
@@ -48,3 +49,6 @@ opt-level = 3
 lto = "thin"
 codegen-units = 1
 strip = true
+
+[build-dependencies]
+winresource = "0.1.34"

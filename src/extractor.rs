@@ -341,7 +341,7 @@ pub async fn process_job(
             "merge" => {
                 if let Some(target_id) = target {
                     if let Some(mut existing) = state.store.get_memory(target_id)? {
-                        if can_revise(state, &session, &existing) {
+                        if can_revise(&state.store, &session, &existing) {
                             existing.history.push(MemoryRevision {
                                 timestamp: now,
                                 action: "merge".into(),
@@ -373,7 +373,7 @@ pub async fn process_job(
                 let mut old_id_used = None;
                 if let Some(target_id) = target {
                     if let Some(mut old) = state.store.get_memory(target_id)? {
-                        if can_revise(state, &session, &old) {
+                        if can_revise(&state.store, &session, &old) {
                             let new_mem = create_memory(
                                 state,
                                 kind,
@@ -407,14 +407,16 @@ pub async fn process_job(
     Ok(())
 }
 
-fn can_revise(state: &AppState, session: &crate::model::Session, old: &Memory) -> bool {
+pub(crate) fn can_revise(store: &Store, session: &crate::model::Session, old: &Memory) -> bool {
     if old.status != MemoryStatus::Active || old.project != session.project {
         return false;
     }
+    // Import order and summary refresh time say nothing about event order.
+    let event_time = |s: &crate::model::Session| s.ended_at.unwrap_or(s.started_at);
     let previous = old.source_session_id.as_ref()
-        .and_then(|sid| state.store.get_session(sid).ok().flatten())
-        .map(|s| s.updated_at).unwrap_or(old.updated_at);
-    previous <= session.updated_at
+        .and_then(|sid| store.get_session(sid).ok().flatten())
+        .map(|s| event_time(&s)).unwrap_or(old.updated_at);
+    previous <= event_time(session)
 }
 
 fn create_memory(

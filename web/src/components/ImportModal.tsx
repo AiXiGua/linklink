@@ -18,9 +18,10 @@ interface ImportModalProps {
   open: boolean;
   onClose: () => void;
   onImportDone: () => void;
+  embedded?: boolean;
 }
 
-export const ImportModal: React.FC<ImportModalProps> = ({ open, onClose, onImportDone }) => {
+export const ImportModal: React.FC<ImportModalProps> = ({ open, onClose, onImportDone, embedded = false }) => {
   const [tab, setTab] = useState<'local' | 'json'>('local');
   const [sinceDays, setSinceDays] = useState<number>(30);
   const [scanning, setScanning] = useState(false);
@@ -200,9 +201,9 @@ export const ImportModal: React.FC<ImportModalProps> = ({ open, onClose, onImpor
       .reduce((acc, s) => acc + s.new_count, 0) ?? 0;
 
   return (
-    <div className="fixed inset-0 z-50 bg-slate-900/20 backdrop-blur-xs flex items-center justify-center p-4">
-      <div className="w-full max-w-2xl glass-panel rounded-2xl overflow-hidden animate-modal-in">
-        {/* Header */}
+    <div className={embedded ? "settings-import" : "fixed inset-0 z-50 bg-slate-900/20 backdrop-blur-xs flex items-center justify-center p-4"}>
+      <div className={embedded ? "settings-import-inner" : "w-full max-w-2xl glass-panel rounded-2xl overflow-hidden animate-modal-in"}>
+        {!embedded && (
         <div className="px-6 py-4 border-b border-slate-200/80 flex items-center justify-between">
           <div className="flex items-center gap-2.5">
             <div className="w-8 h-8 rounded-xl bg-indigo-50 border border-indigo-100 flex items-center justify-center text-indigo-600">
@@ -222,6 +223,8 @@ export const ImportModal: React.FC<ImportModalProps> = ({ open, onClose, onImpor
             <X className="w-4 h-4" />
           </button>
         </div>
+
+        )}
 
         {/* Tabs */}
         <div className="px-6 pt-3 flex items-center justify-between border-b border-slate-200/60 bg-slate-50/40">
@@ -256,7 +259,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({ open, onClose, onImpor
         </div>
 
         {/* Body */}
-        <div className="p-6 space-y-4 max-h-[65vh] overflow-y-auto">
+        <div className={embedded ? "settings-import-body space-y-4" : "p-6 space-y-4 max-h-[65vh] overflow-y-auto"}>
           {tab === 'local' ? (
             <>
               {/* Time range & Rescan */}
@@ -403,6 +406,14 @@ export const ImportModal: React.FC<ImportModalProps> = ({ open, onClose, onImpor
                                 }}
                               >
                                 <input
+                                  data-import-path-input
+                                  aria-label="自定义导入路径"
+                                  ref={(el) => {
+                                    if (!el) return;
+                                    const cancel = () => setPathEditor(null);
+                                    el.addEventListener('linklink-cancel-path', cancel);
+                                    return () => el.removeEventListener('linklink-cancel-path', cancel);
+                                  }}
                                   value={pathDraft}
                                   onChange={(e) => setPathDraft(e.target.value)}
                                   onKeyDown={(e) => {
@@ -547,12 +558,14 @@ export const ImportModal: React.FC<ImportModalProps> = ({ open, onClose, onImpor
               </button>
             ) : (
               <>
+                {!embedded && (
                 <button
                   onClick={onClose}
                   className="px-4 py-2 rounded-xl text-xs font-medium text-slate-600 hover:bg-slate-200/60 cursor-pointer"
                 >
                   关闭
                 </button>
+                )}
                 <button
                   onClick={handleStart}
                   disabled={tab === 'json' ? !jsonText.trim() : selectedNewCount === 0}

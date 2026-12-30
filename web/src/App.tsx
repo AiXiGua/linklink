@@ -19,7 +19,7 @@ import { DetailCard } from './components/DetailCard';
 import { GraphCanvas } from './components/GraphCanvas';
 import { ImportModal } from './components/ImportModal';
 import { ListView } from './components/ListView';
-import { SettingsModal } from './components/SettingsModal';
+import { SettingsModal, SettingsSection } from './components/SettingsModal';
 import { QueueProgressPill, useQueueSync } from './components/QueueProgress';
 import { cycleThemePref, getCanvasTheme, PaletteId, useTheme } from './theme';
 import {
@@ -67,6 +67,11 @@ export default function App() {
   const [updateInfo, setUpdateInfo] = useState<UpdateState | null>(null);
   const [importOpen, setImportOpen] = useState(false);
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsSection, setSettingsSection] = useState<SettingsSection>('model');
+  const openSettings = (next: SettingsSection = 'model') => {
+    setSettingsSection(next);
+    setSettingsOpen(true);
+  };
   const [cameraAction, setCameraAction] = useState<{
     type: 'fit' | 'zoom_in' | 'zoom_out';
     seq: number;
@@ -387,7 +392,7 @@ export default function App() {
         <div ref={toolbarRef} className="pointer-events-auto flex items-center gap-2">
         {updateInfo?.status === 'available' && updateInfo.latest_version && (
           <button
-            onClick={() => setSettingsOpen(true)}
+            onClick={() => openSettings('updates')}
             className="v3-update-chip px-2.5 py-1 rounded-full text-[11px] font-semibold inline-flex items-center gap-1 whitespace-nowrap transition-all cursor-pointer"
             title="点击查看更新日志并下载新版本"
           >
@@ -466,9 +471,10 @@ export default function App() {
           </button>
 
           <button
-            onClick={() => setSettingsOpen(true)}
+            onClick={() => openSettings('model')}
+            aria-label="设置"
             className="relative p-1.5 rounded-xl v3-btn cursor-pointer"
-            title="模型配置与状态"
+            title="设置"
           >
             <Settings className="w-4 h-4" />
             {health && !health.llm.configured && (
@@ -478,7 +484,7 @@ export default function App() {
         </div>
         </div>
         <div className="app-progress pointer-events-auto empty:hidden">
-          <QueueProgressPill onClick={() => setSettingsOpen(true)} demoMode={demoMode} />
+          <QueueProgressPill onClick={() => openSettings('import')} demoMode={demoMode} />
         </div>
         </div>
       </header>
@@ -633,6 +639,11 @@ export default function App() {
       {/* Settings Modal */}
       <SettingsModal
         open={settingsOpen}
+        initialSection={settingsSection}
+        onImportDone={() => {
+          fetchHealth();
+          if (!demoMode) fetchGraph();
+        }}
         demoMode={demoMode}
         health={health}
         onToggleDemo={toggleDemo}

@@ -1460,6 +1460,8 @@ mod tests {
 struct ThemeRequest {
     theme: String,
     #[serde(default)]
+    palette: Option<String>,
+    #[serde(default)]
     resolved: Option<String>,
 }
 
@@ -1476,7 +1478,13 @@ fn read_theme_file(data_dir: &StdPath) -> (String, String) {
 
 async fn get_theme(State(state): State<AppState>) -> impl IntoResponse {
     let (theme, resolved) = read_theme_file(&state.data_dir);
-    Json(serde_json::json!({ "theme": theme, "resolved": resolved }))
+    let palette = std::fs::read_to_string(state.data_dir.join("ui-palette")).unwrap_or_default();
+    let palette = palette.trim();
+    Json(serde_json::json!({
+        "theme": theme,
+        "resolved": resolved,
+        "palette": if matches!(palette, "a" | "b" | "c") { palette } else { "" }
+    }))
 }
 
 async fn update_theme(
@@ -1489,6 +1497,21 @@ async fn update_theme(
             Json(serde_json::json!({ "error": "theme 必须是 light / dark / system" })),
         )
             .into_response();
+    }
+    if let Some(palette) = req.palette.as_deref() {
+        if !matches!(palette, "a" | "b" | "c") {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "palette 必须是 a / b / c" })),
+            ).into_response();
+        }
+        let _ = std::fs::create_dir_all(&state.data_dir);
+        if let Err(e) = std::fs::write(state.data_dir.join("ui-palette"), palette) {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": format!("保存配色失败: {e}") })),
+            ).into_response();
+        }
     }
     let resolved = match req.resolved.as_deref() {
         Some("dark") => "dark",

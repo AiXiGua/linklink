@@ -45,8 +45,14 @@ jobs:
       - name: Prepare release assets
         shell: pwsh
         run: |
-          $verLine = (Get-Content Cargo.toml | Select-String '^versions*=s*"([^"]+)"' | Select-Object -First 1)
-          $ver = $verLine.Matches.Groups[1].Value
+          $ErrorActionPreference = 'Stop'
+          $verLine = Get-Content Cargo.toml | Where-Object { $_ -match '^version[ ]*=' } | Select-Object -First 1
+          if (-not $verLine) { throw 'Cannot find version in Cargo.toml' }
+          $ver = ($verLine -split '"')[1]
+          if (-not $ver) { throw 'Empty version in Cargo.toml' }
+          if ($env:GITHUB_REF -like 'refs/tags/v*' -and $env:GITHUB_REF_NAME -ne "v$ver") {
+            throw "Tag $env:GITHUB_REF_NAME does not match Cargo.toml version v$ver"
+          }
           $exeName = "linklink-v$ver.exe"
           New-Item -ItemType Directory -Force -Path release-assets | Out-Null
           Copy-Item target/release/linklink.exe "release-assets/$exeName"

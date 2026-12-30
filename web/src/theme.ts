@@ -354,29 +354,70 @@ function emit() {
   listeners.forEach((l) => l());
 }
 
+let transitionTimer: number | undefined;
+let appearanceChanged = false;
+let saveQueue: Promise<unknown> = Promise.resolve();
+
+function saveAppearance(changedPalette: boolean) {
+  const body = JSON.stringify({
+    theme: pref,
+    resolved: getThemeMode(),
+    ...(changedPalette ? { palette } : {}),
+  });
+  saveQueue = saveQueue.catch(() => {}).then(() =>
+    fetch('/api/settings/theme', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body,
+    }).catch(() => {})
+  );
+}
+
+function beginAppearanceTransition() {
+  appearanceChanged = true;
+  if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return;
+  const root = document.documentElement;
+  root.classList.add('appearance-transition');
+  window.clearTimeout(transitionTimer);
+  transitionTimer = window.setTimeout(() => root.classList.remove('appearance-transition'), 260);
+}
+
+function clearQueryOverride(name: string) {
+  try {
+    const url = new URL(window.location.href);
+    if (url.searchParams.has(name)) {
+      url.searchParams.delete(name);
+      window.history.replaceState(window.history.state, '', url.pathname + url.search + url.hash);
+    }
+  } catch {
+    /* ignore */
+  }
+}
+
 export function setThemePref(next: ThemePref) {
+  beginAppearanceTransition();
   pref = next;
+  clearQueryOverride('theme');
   try {
     localStorage.setItem(THEME_KEY, next);
   } catch {
     /* ignore */
   }
   emit();
-  fetch('/api/settings/theme', {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ theme: next, resolved: getThemeMode() }),
-  }).catch(() => {});
+  saveAppearance(false);
 }
 
 export function setPaletteId(next: PaletteId) {
+  beginAppearanceTransition();
   palette = next;
+  clearQueryOverride('palette');
   try {
     localStorage.setItem(PALETTE_KEY, next);
   } catch {
     /* ignore */
   }
   emit();
+  saveAppearance(true);
 }
 
 export function cycleThemePref() {
@@ -393,8 +434,29 @@ if (typeof window !== 'undefined' && window.matchMedia) {
   if (mq.addEventListener) mq.addEventListener('change', onChange);
   fetch('/api/settings/theme')
     .then((r) => (r.ok ? r.json() : null))
-    .then((d: { theme?: string } | null) => {
-      if (!d || !d.theme) return;
+    .then((d: { theme?: string; palette?: string } | null) => {
+      if (!d) return;
+      try {
+        const qs = new URLSearchParams(window.location.search);
+        const saved = localStorage.getItem(PALETTE_KEY);
+        if (d.palette && ['a', 'b', 'c'].includes(d.palette) && !saved && !qs.has('palette') && !appearanceChanged) {
+          palette = d.palette as PaletteId;
+          localStorage.setItem(PALETTE_KEY, palette);
+          emit();
+        } else if (!d.palette && saved && ['a', 'b', 'c'].includes(saved)) {
+          const body = JSON.stringify({ theme: pref, resolved: getThemeMode(), palette: saved });
+          saveQueue = saveQueue.catch(() => {}).then(() =>
+            fetch('/api/settings/theme', {
+              method: 'PUT',
+              headers: { 'Content-Type': 'application/json' },
+              body,
+            }).catch(() => {})
+          );
+        }
+      } catch {
+        /* ignore */
+      }
+      if (!d.theme || appearanceChanged) return;
       const t = d.theme as ThemePref;
       let stored: string | null = null;
       try {

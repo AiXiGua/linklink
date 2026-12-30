@@ -1,4 +1,10 @@
 import React, { useEffect, useRef, useState } from 'react';
+import { ImportModal } from './ImportModal';
+import {
+  PALETTES, PALETTE_META, PaletteId, ThemePref,
+  setPaletteId, setThemePref, useTheme,
+} from '../theme';
+import { Check, Cpu, Database, Info, Monitor, Moon, Palette, Settings2, Sun } from 'lucide-react';
 import { QueueProgressCard, useQueueProgress, refreshQueueProgress } from './QueueProgress';
 import {
   ArrowUpCircle,
@@ -8,14 +14,86 @@ import {
   RefreshCw,
   KeyRound,
   Loader2,
-  Server,
   Sparkles,
   X,
   XCircle,
 } from 'lucide-react';
 import { HealthResponse, SettingsResponse, UpdateState } from '../types';
 
+export type SettingsSection = 'model' | 'appearance' | 'import' | 'updates' | 'about';
+
+const SECTIONS = [
+  { id: 'model', label: '模型', icon: Cpu, desc: '配置用于后台整理记忆的 OpenAI 兼容模型。' },
+  { id: 'appearance', label: '外观', icon: Palette, desc: '选择喜欢的配色与显示模式，切换后立即生效并自动保存。' },
+  { id: 'import', label: '导入', icon: Database, desc: '严格只读扫描本机数据，自动去重与脱敏，并在后台限速整理为长期记忆。' },
+  { id: 'updates', label: '版本与更新', icon: ArrowUpCircle, desc: '从 GitHub 获取连连看的新版本与更新说明。' },
+  { id: 'about', label: '关于/数据', icon: Info, desc: '查看连连看的本地服务状态与数据信息。' },
+] as const;
+
+const MODES: Array<{ id: ThemePref; label: string; icon: typeof Sun }> = [
+  { id: 'light', label: '浅色', icon: Sun },
+  { id: 'dark', label: '深色', icon: Moon },
+  { id: 'system', label: '跟随系统', icon: Monitor },
+];
+
+const PALETTE_DESCRIPTIONS: Record<PaletteId, string> = {
+  a: '清冷灰底，配以靛蓝主色',
+  b: '柔和底色，点缀淡紫与薄荷',
+  c: '沉静海蓝色调，配以暖珊瑚',
+};
+
+function PalettePreview({ id }: { id: PaletteId }) {
+  const { mode } = useTheme();
+  const t = PALETTES[id][mode];
+  const k = t.kinds;
+  return (
+    <svg className="settings-preview" viewBox="0 0 180 92" aria-hidden="true">
+      <rect width="180" height="92" rx="9" fill={t.base} />
+      <ellipse cx="35" cy="20" rx="70" ry="48" fill={t.accentA} opacity={t.dark ? .12 : .07} />
+      <ellipse cx="150" cy="75" rx="65" ry="45" fill={t.accentB} opacity={t.dark ? .12 : .07} />
+      <g fill="none" stroke={t.edge} strokeWidth="1.3">
+        <path d="M24 70 L48 44 L88 70 L160 45 L151 26" />
+        <path d="M48 44 L35 20 M88 70 L103 45" />
+      </g>
+      <path d="M48 44 C65 25 83 26 103 45 S132 49 151 26" fill="none" stroke={t.accentA} strokeWidth="2.2" strokeLinecap="round" />
+      <circle cx="48" cy="44" r="7" fill={t.base} stroke={k.decision.a} strokeWidth="2.5" />
+      <circle cx="103" cy="45" r="6" fill={t.base} stroke={k.convention.a} strokeWidth="2.5" />
+      <rect x="145" y="20" width="12" height="12" rx="3" fill={t.base} stroke={k.todo.a} strokeWidth="2.3" />
+      <path d="M24 65 L30 75 L18 75 Z" fill={t.base} stroke={k.pitfall.a} strokeWidth="2" strokeLinejoin="round" />
+      <circle cx="88" cy="71" r="4" fill={t.base} stroke={k.preference.a} strokeWidth="2" />
+      <circle cx="160" cy="45" r="3.5" fill={t.base} stroke={k.convention.a} strokeWidth="1.8" />
+      <circle cx="34" cy="20" r="3" fill={t.base} stroke={k.decision.a} strokeWidth="1.6" />
+      <rect x="114" y="57" width="49" height="11" rx="5.5" fill={t.labelBg} />
+      <rect x="120" y="61" width="35" height="3" rx="1.5" fill={t.text3} opacity=".6" />
+    </svg>
+  );
+}
+
+function radioKeys<T extends string>(
+  e: React.KeyboardEvent<HTMLDivElement>,
+  values: readonly T[],
+  current: T,
+  select: (v: T) => void,
+  vertical = false,
+) {
+  const i = values.indexOf(current);
+  let n = -1;
+  if (e.key === 'ArrowDown' || e.key === 'ArrowRight') n = (i + 1) % values.length;
+  else if (e.key === 'ArrowUp' || e.key === 'ArrowLeft') n = (i - 1 + values.length) % values.length;
+  else if (e.key === 'Home') n = 0;
+  else if (e.key === 'End') n = values.length - 1;
+  if (n < 0) return;
+  e.preventDefault();
+  select(values[n]);
+  const buttons = Array.from(e.currentTarget.querySelectorAll<HTMLButtonElement>(
+    vertical ? '[role="tab"]' : '[role="radio"]'
+  ));
+  buttons[n]?.focus();
+}
+
 interface SettingsModalProps {
+  initialSection?: SettingsSection;
+  onImportDone?: () => void;
   open: boolean;
   demoMode: boolean;
   health: HealthResponse | null;
@@ -33,7 +111,17 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   onClose,
   onSaved,
   onUpdateChanged,
+  initialSection = 'model',
+  onImportDone,
 }) => {
+  const [section, setSection] = useState<SettingsSection>(initialSection);
+  const [importVisited, setImportVisited] = useState(false);
+  const { pref, mode, palette } = useTheme();
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const contentRef = useRef<HTMLDivElement>(null);
+  const closeRef = useRef(onClose);
+  closeRef.current = onClose;
+  const [compact, setCompact] = useState(() => window.matchMedia('(max-width: 700px)').matches);
   const [settings, setSettings] = useState<SettingsResponse | null>(null);
   const [baseUrl, setBaseUrl] = useState('');
   const [model, setModel] = useState('');
@@ -102,6 +190,77 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     }, 400);
     return () => window.clearInterval(id);
   }, [open, updateState?.status, onUpdateChanged]);
+
+  useEffect(() => {
+    if (!open) {
+      setImportVisited(false);
+      return;
+    }
+    setSection(initialSection);
+  }, [open, initialSection]);
+
+  useEffect(() => {
+    if (open && section === 'import') setImportVisited(true);
+    if (contentRef.current) contentRef.current.scrollTop = 0;
+  }, [open, section]);
+
+  useEffect(() => {
+    const mq = window.matchMedia('(max-width: 700px)');
+    const change = () => setCompact(mq.matches);
+    mq.addEventListener('change', change);
+    return () => mq.removeEventListener('change', change);
+  }, []);
+
+  useEffect(() => {
+    if (!open) return;
+    const previous = document.activeElement as HTMLElement | null;
+    const timer = window.setTimeout(() => {
+      dialogRef.current?.querySelector<HTMLButtonElement>('[role="tab"][aria-selected="true"]')?.focus();
+    }, 0);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        const target = e.target as HTMLElement | null;
+        if (target?.matches('[data-import-path-input]')) {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          target.dispatchEvent(new Event('linklink-cancel-path'));
+        } else {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          closeRef.current();
+        }
+        return;
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        e.stopImmediatePropagation();
+        return;
+      }
+      if (e.key !== 'Tab' || !dialogRef.current) return;
+      const focusable = Array.from(dialogRef.current.querySelectorAll<HTMLElement>(
+        'button:not([disabled]), input:not([disabled]):not([type="hidden"]), textarea:not([disabled]), select:not([disabled]), a[href], [tabindex]:not([tabindex="-1"])'
+      )).filter((el) => el.tabIndex >= 0 && el.getClientRects().length > 0 && !(el instanceof HTMLInputElement && el.type === 'file'));
+      if (!focusable.length) return;
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      if (!dialogRef.current.contains(document.activeElement)) {
+        e.preventDefault();
+        first.focus();
+      } else if (e.shiftKey && document.activeElement === first) {
+        e.preventDefault();
+        last.focus();
+      } else if (!e.shiftKey && document.activeElement === last) {
+        e.preventDefault();
+        first.focus();
+      }
+    };
+    window.addEventListener('keydown', onKey, true);
+    return () => {
+      window.clearTimeout(timer);
+      window.removeEventListener('keydown', onKey, true);
+      if (previous && previous.isConnected) previous.focus();
+    };
+  }, [open]);
 
   if (!open) return null;
 
@@ -234,32 +393,82 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     }
   };
 
-  return (
-    <div className="fixed inset-0 z-50 bg-slate-900/20 backdrop-blur-xs flex items-center justify-center p-4">
-      <div className="w-full max-w-lg glass-panel rounded-2xl overflow-hidden animate-modal-in">
-        {/* Header */}
-        <div className="px-6 py-4 border-b border-slate-200/80 flex items-center justify-between">
-          <div className="flex items-center gap-2.5">
-            <div className="w-8 h-8 rounded-xl bg-indigo-50 border border-indigo-100 flex items-center justify-center text-indigo-600">
-              <Server className="w-4 h-4" />
-            </div>
-            <div>
-              <h2 className="text-[15px] font-semibold text-slate-900">设置与模型配置</h2>
-              <p className="text-xs text-slate-500">
-                配置仅保存在本机 <code className="font-mono">~/.linklink/config.toml</code>，修改后实时生效
-              </p>
-            </div>
-          </div>
-          <button
-            onClick={onClose}
-            className="p-1.5 rounded-xl text-slate-400 hover:text-slate-700 hover:bg-slate-100 cursor-pointer"
-          >
-            <X className="w-4 h-4" />
-          </button>
-        </div>
+  const active = SECTIONS.find((x) => x.id === section) || SECTIONS[0];
+  const paletteIds: PaletteId[] = ['a', 'b', 'c'];
+  const panelProps = (id: SettingsSection) => ({
+    id: 'settings-panel-' + id,
+    role: 'tabpanel',
+    'aria-labelledby': 'settings-tab-' + id,
+    hidden: section !== id,
+    className: 'settings-panel',
+  });
 
-        {/* Body */}
-        <div className="p-6 space-y-5 max-h-[calc(100vh-125px)] overflow-y-auto">
+  return (
+    <div
+      className="settings-overlay"
+      onMouseDown={(e) => {
+        if (e.target === e.currentTarget) onClose();
+      }}
+    >
+      <div
+        ref={dialogRef}
+        className="settings-dialog animate-modal-in"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="settings-dialog-title"
+      >
+        <aside className="settings-sidebar">
+          <div className="settings-brand">
+            <span className="settings-brand-icon"><Settings2 size={16} /></span>
+            <h2 id="settings-dialog-title">设置</h2>
+          </div>
+          <div
+            className="settings-nav"
+            role="tablist"
+            aria-label="设置分类"
+            aria-orientation={compact ? 'horizontal' : 'vertical'}
+            onKeyDown={(e) => radioKeys<SettingsSection>(e, SECTIONS.map((x) => x.id), section, setSection, true)}
+          >
+            {SECTIONS.map(({ id, label, icon: Icon }) => (
+              <button
+                key={id}
+                type="button"
+                role="tab"
+                id={'settings-tab-' + id}
+                aria-controls={'settings-panel-' + id}
+                aria-selected={section === id}
+                tabIndex={section === id ? 0 : -1}
+                className="settings-nav-item"
+                onClick={() => setSection(id)}
+              >
+                <Icon size={16} aria-hidden="true" />
+                <span>{label}</span>
+                {id === 'updates' && updateState?.status === 'available' && (
+                  <span className="settings-nav-dot" aria-label="有新版本" />
+                )}
+              </button>
+            ))}
+          </div>
+          <div className="settings-sidebar-footer">
+            <span>连连看</span>
+            <span className="font-mono">v{updateState?.current_version || health?.version || '0.4.0'}</span>
+            <p>所有配置仅保存在本机</p>
+          </div>
+        </aside>
+
+        <div className="settings-main">
+          <header className="settings-header">
+            <div className="min-w-0">
+              <h3 id="settings-section-title">{active.label}</h3>
+              <p>{active.desc}</p>
+            </div>
+            <button type="button" onClick={onClose} className="settings-close" aria-label="关闭设置" title="关闭（Esc）">
+              <X size={17} />
+            </button>
+          </header>
+
+          <div className="settings-content" ref={contentRef}>
+            <section {...panelProps('model')}>
           {/* LLM Settings */}
           <div className="space-y-3">
             <div className="flex items-center justify-between">
@@ -281,10 +490,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
 
             <div>
-              <label className="block text-xs font-medium text-slate-600 mb-1">
+              <label htmlFor="settings-base-url" className="block text-xs font-medium text-slate-600 mb-1">
                 Base URL
               </label>
               <input
+ id="settings-base-url"
                 type="text"
                 value={baseUrl}
                 onChange={(e) => { setBaseUrl(e.target.value); formRevision.current += 1; setFeedback(null); }}
@@ -293,12 +503,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               />
             </div>
 
-            <div className="grid grid-cols-3 gap-3">
-              <div className="col-span-2">
-                <label className="block text-xs font-medium text-slate-600 mb-1">
+            <div className="settings-model-grid">
+              <div className="min-w-0">
+                <label htmlFor="settings-model" className="block text-xs font-medium text-slate-600 mb-1">
                   模型名称 (Model)
                 </label>
                 <input
+ id="settings-model"
                   type="text"
                   value={model}
                   onChange={(e) => { setModel(e.target.value); formRevision.current += 1; setFeedback(null); }}
@@ -307,10 +518,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 />
               </div>
               <div>
-                <label className="block text-xs font-medium text-slate-600 mb-1">
+                <label htmlFor="settings-max-tokens" className="block text-xs font-medium text-slate-600 mb-1">
                   Max Tokens
                 </label>
                 <input
+ id="settings-max-tokens"
                   type="number"
                   value={maxTokens}
                   onChange={(e) => { setMaxTokens(e.target.value); formRevision.current += 1; setFeedback(null); }}
@@ -320,7 +532,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
 
             <div>
-              <label className="block text-xs font-medium text-slate-600 mb-1">
+              <label htmlFor="settings-api-key" className="block text-xs font-medium text-slate-600 mb-1">
                 API Key
                 {settings?.llm.api_key_set && (
                   <span className="ml-2 font-mono text-[11px] text-slate-400">
@@ -329,6 +541,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 )}
               </label>
               <input
+ id="settings-api-key"
                 type="password"
                 value={apiKey}
                 onChange={(e) => { setApiKey(e.target.value); formRevision.current += 1; setFeedback(null); }}
@@ -378,41 +591,102 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
           </div>
 
-          <hr className="border-slate-200/70" />
 
-          {/* Demo Dataset Toggle */}
-          <div className="flex items-center justify-between gap-4 p-3.5 rounded-xl bg-indigo-50/50 border border-indigo-100">
-            <div>
-              <div className="text-xs font-semibold text-slate-900 flex items-center gap-1.5">
-                <Sparkles className="w-3.5 h-3.5 text-indigo-600" />
-                内置演示数据集
+            </section>
+
+            <section {...panelProps('appearance')}>
+              <div>
+                <div className="settings-label-row">
+                  <h4 id="settings-palette-label">配色方案</h4>
+                  <span className="settings-muted">{PALETTE_META[palette].name}</span>
+                </div>
+                <div
+                  className="settings-palettes"
+                  role="radiogroup"
+                  aria-labelledby="settings-palette-label"
+                  onKeyDown={(e) => radioKeys(e, paletteIds, palette, setPaletteId)}
+                >
+                  {paletteIds.map((id) => {
+                    const t = PALETTES[id][mode];
+                    const selected = palette === id;
+                    return (
+                      <button
+                        key={id}
+                        type="button"
+                        role="radio"
+                        aria-checked={selected}
+                        tabIndex={selected ? 0 : -1}
+                        className="settings-palette"
+                        onClick={() => setPaletteId(id)}
+                      >
+                        <PalettePreview id={id} />
+                        <span className="settings-palette-title">
+                          <span>{PALETTE_META[id].name}</span>
+                          <span className="settings-check" aria-hidden="true">{selected && <Check size={11} strokeWidth={3} />}</span>
+                        </span>
+                        <span className="settings-palette-desc">{PALETTE_DESCRIPTIONS[id]}</span>
+                        <span className="settings-swatches" aria-hidden="true">
+                          {[t.accentA, t.kinds.convention.a, t.kinds.pitfall.a, t.kinds.preference.a, t.kinds.todo.a].map((c, i) => (
+                            <i key={i} style={{ background: c }} />
+                          ))}
+                          {id === 'a' && <em>默认</em>}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
-              <p className="text-[11px] text-slate-500 mt-0.5">
-                包含 66 条跨项目中文记忆与演进链路，仅供体验图谱，绝不混入真实数据库
-              </p>
-            </div>
-            <button
-              onClick={() => onToggleDemo(!demoMode)}
-              className={`relative inline-flex h-6 w-11 shrink-0 rounded-full transition-colors cursor-pointer ${
-                demoMode ? 'bg-indigo-600' : 'bg-slate-300'
-              }`}
-              role="switch"
-              aria-checked={demoMode}
-            >
-              <span
-                className={`inline-block h-5 w-5 transform rounded-full bg-white shadow transition-transform mt-0.5 ${
-                  demoMode ? 'translate-x-5.5' : 'translate-x-0.5'
-                }`}
-              />
-            </button>
-          </div>
 
+              <div className="settings-divider" />
+
+              <div>
+                <div className="settings-label-row">
+                  <h4 id="settings-mode-label">显示模式</h4>
+                  {pref === 'system' && <span className="settings-muted">当前系统为{mode === 'dark' ? '深色' : '浅色'}</span>}
+                </div>
+                <div
+                  className="settings-modes"
+                  role="radiogroup"
+                  aria-labelledby="settings-mode-label"
+                  onKeyDown={(e) => radioKeys(e, MODES.map((m) => m.id), pref, setThemePref)}
+                >
+                  {MODES.map(({ id, label, icon: Icon }) => (
+                    <button
+                      key={id}
+                      type="button"
+                      role="radio"
+                      aria-checked={pref === id}
+                      tabIndex={pref === id ? 0 : -1}
+                      onClick={() => setThemePref(id)}
+                    >
+                      <Icon size={16} aria-hidden="true" />
+                      {label}
+                    </button>
+                  ))}
+                </div>
+                <p className="settings-hint">“跟随系统”会随操作系统的浅色或深色设置自动切换。右上角按钮可快速切换显示模式。</p>
+              </div>
+            </section>
+
+            <section {...panelProps('import')}>
+              {(importVisited || section === 'import') && (
+                <ImportModal
+                  embedded
+                  open={open}
+                  onClose={onClose}
+                  onImportDone={onImportDone || onSaved}
+                />
+              )}
+              <QueueProgressCard embedded />
+            </section>
+
+            <section {...panelProps('updates')}>
           {/* App Version & GitHub Releases Auto-Update */}
-          <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200/70 space-y-2.5">
+          <div className="settings-card settings-update-card">
             <div className="flex items-center justify-between gap-3">
               <div className="flex items-center gap-2 min-w-0">
                 <ArrowUpCircle className="w-4 h-4 text-indigo-600 shrink-0" />
-                <span className="text-xs font-semibold text-slate-900">版本与更新</span>
+                <span className="text-xs font-semibold text-slate-900">当前版本</span>
                 <span className="px-2 py-0.5 rounded-full text-[10.5px] font-mono bg-slate-100 text-slate-600">
                   v{updateState?.current_version || health?.version || '0.4.0'}
                 </span>
@@ -438,6 +712,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 onClick={() => handleToggleAutoCheck(!(updateState?.auto_check ?? true))}
                 className={"relative inline-flex h-5 w-9 shrink-0 rounded-full transition-colors cursor-pointer " + ((updateState?.auto_check ?? true) ? "bg-indigo-600" : "bg-slate-300")}
                 role="switch"
+                aria-label="启动时自动检查更新"
                 aria-checked={updateState?.auto_check ?? true}
               >
                 <span
@@ -449,7 +724,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             {updateState?.status === 'up_to_date' && (
               <div className="text-[11px] text-emerald-700 flex items-center gap-1.5">
                 <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-                已是最新版本（v{updateState.latest_version || updateState.current_version}）
+                已是最新版本（v{updateState.current_version}）
               </div>
             )}
 
@@ -483,7 +758,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   )}
                 </div>
                 {updateState.release_notes && (
-                  <pre className="text-[11px] text-slate-600 whitespace-pre-wrap font-sans max-h-28 overflow-y-auto leading-relaxed bg-slate-50 rounded-lg p-2 border border-slate-200/70">
+                  <pre className="text-[11px] text-slate-600 whitespace-pre-wrap font-sans max-h-60 overflow-y-auto leading-relaxed bg-slate-50 rounded-lg p-2 border border-slate-200/70">
                     {updateState.release_notes}
                   </pre>
                 )}
@@ -540,31 +815,62 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             )}
           </div>
 
-          {/* Local Service Info */}
-          <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200/70 text-[11px] text-slate-500 space-y-1">
-            <div className="flex justify-between">
-              <span>服务版本</span>
-              <span className="font-mono text-slate-700">v{health?.version || '0.2.0'}</span>
+
+              <p className="settings-hint">新版本从 GitHub Releases 下载，安装前会校验 SHA-256，并保留本机的模型配置。</p>
+            </section>
+
+            <section {...panelProps('about')}>
+              <div className="settings-about">
+                <img src="/favicon.svg" alt="" width={42} height={42} />
+                <div>
+                  <h4>连连看 <span className="font-mono">v{health?.version || '0.4.0'}</span></h4>
+                  <p>本地 Agent 记忆图谱，让散落的记忆连成线索。</p>
+                </div>
+              </div>
+              <div className="settings-stats">
+                <div><strong>{health?.counts.memories_active ?? 0}</strong><span>真实记忆</span></div>
+                <div><strong>{health?.counts.sessions ?? 0}</strong><span>会话</span></div>
+                <div><strong>{progress?.remaining ?? health?.counts.pending_jobs ?? 0}</strong><span>队列任务</span></div>
+              </div>
+              <dl className="settings-card settings-info">
+                <div><dt>软件版本</dt><dd className="font-mono">v{health?.version || '0.4.0'}</dd></div>
+                <div><dt>本机监听地址</dt><dd className="font-mono">http://{settings?.host || '127.0.0.1'}:{settings?.port || 3320}</dd></div>
+                <div><dt>数据目录</dt><dd className="font-mono">{settings?.data_dir || '~/.linklink'}</dd></div>
+                <div><dt>配置文件</dt><dd className="font-mono">{settings?.data_dir ? settings.data_dir.replace(/[\\/]+$/, '') + (settings.data_dir.includes('\\') ? '\\' : '/') + 'config.toml' : '~/.linklink/config.toml'}</dd></div>
+              </dl>
+          {/* Demo Dataset Toggle */}
+          <div className="flex items-center justify-between gap-4 p-3.5 rounded-xl bg-indigo-50/50 border border-indigo-100">
+            <div>
+              <div className="text-xs font-semibold text-slate-900 flex items-center gap-1.5">
+                <Sparkles className="w-3.5 h-3.5 text-indigo-600" />
+                内置演示数据集
+              </div>
+              <p className="text-[11px] text-slate-500 mt-0.5">
+                包含 66 条跨项目中文记忆与演进链路，仅供体验图谱，绝不混入真实数据库
+              </p>
             </div>
-            <div className="flex justify-between">
-              <span>本机监听地址</span>
-              <span className="font-mono text-slate-700">
-                http://{settings?.host || '127.0.0.1'}:{settings?.port || 3320}
-              </span>
-            </div>
-            <div className="flex justify-between gap-4">
-              <span className="shrink-0">数据目录</span>
-              <span className="font-mono text-slate-700 truncate">
-                {settings?.data_dir || '~/.linklink'}
-              </span>
-            </div>
-            <div className="flex justify-between gap-4">
-              <span className="shrink-0">真实库统计</span>
-              <span className="text-slate-700 text-right">
-                {health?.counts.memories_active ?? 0} 条记忆 · {health?.counts.sessions ?? 0} 个会话 · 队列 {progress?.remaining ?? health?.counts.pending_jobs ?? 0}
-              </span>
-            </div>
-            <QueueProgressCard embedded />
+            <button
+              onClick={() => onToggleDemo(!demoMode)}
+              className={`relative inline-flex h-6 w-11 shrink-0 rounded-full transition-colors cursor-pointer ${
+                demoMode ? 'bg-indigo-600' : 'bg-slate-300'
+              }`}
+              role="switch"
+              aria-label="内置演示数据集"
+              aria-checked={demoMode}
+            >
+              <span
+                className={`inline-block h-5 w-5 transform rounded-full bg-white shadow transition-transform mt-0.5 ${
+                  demoMode ? 'translate-x-5.5' : 'translate-x-0.5'
+                }`}
+              />
+            </button>
+          </div>
+
+
+              <a className="settings-link" href="https://github.com/AiXiGua/linklink" target="_blank" rel="noreferrer">
+                GitHub 项目主页 <ExternalLink size={13} />
+              </a>
+            </section>
           </div>
         </div>
       </div>

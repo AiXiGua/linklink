@@ -1,4 +1,6 @@
-//! Optional providers. Never reuse chat settings, forward redirects or log provider data.
+//! Optional providers. Never forward redirects or log provider data.
+#[path = "history_vectors.rs"]
+mod history_vectors;
 use crate::model::{LiveEvent, Memory, MemoryStatus};
 use crate::semantic::Match;
 use crate::store::Store;
@@ -359,20 +361,30 @@ fn embedding_match(similarity: f64, relation: Option<Relation>) -> Match {
 }
 
 pub struct Query {
+    history: Option<Arc<history_vectors::Index>>,
+    fingerprint: String,
     snapshot: Arc<Snapshot>,
     vector: Vec<f32>,
 }
 impl Query {
+    pub fn memory_similarity(&self, m: &Memory, min: f64) -> Option<f64> {
+        let row = self.snapshot.rows.get(&m.id)?;
+        if row.provider != self.fingerprint || row.vector.len() != self.vector.len() {
+            return None;
+        }
+        let score = cosine(&self.vector, self.snapshot.vector(m)?);
+        (score >= min).then_some(score)
+    }
     pub fn compare(&self, m: &Memory) -> Option<Match> {
         Some(embedding_match(
-            self.snapshot
-                .score(&self.vector, self.snapshot.vector(m)?)?,
+            self.memory_similarity(m, self.snapshot.threshold)?,
             None,
         ))
     }
 }
 
 pub struct Runtime {
+    history: RwLock<Arc<history_vectors::Index>>,
     provider: RwLock<Option<Arc<Provider>>>,
     snapshot: RwLock<Arc<Snapshot>>,
     permits: Semaphore,
@@ -391,6 +403,7 @@ pub struct Runtime {
 impl Runtime {
     pub fn disabled() -> Self {
         Self {
+            history: Default::default(),
             provider: RwLock::new(None),
             snapshot: Default::default(),
             permits: Semaphore::new(2),
@@ -435,6 +448,7 @@ impl Runtime {
         let next = Provider::from_settings(cfg).map(Arc::new);
         let invalid = wanted && next.is_none();
         *self.provider.write().unwrap() = next;
+        *self.history.write().unwrap() = Default::default();
         self.usable.store(false, std::sync::atomic::Ordering::SeqCst);
         self.failures.store(0, std::sync::atomic::Ordering::SeqCst);
         *self.retry_at.lock().unwrap() = None;
@@ -538,9 +552,21 @@ impl Runtime {
         })
     }
     pub async fn query(&self, text: &str) -> Option<Query> {
-        let p = self.provider().filter(|p| p.queries)?;
+        self.embed_query(text, false).await
+    }
+    pub async fn history_query(&self, text: &str) -> Option<Query> {
+        self.embed_query(text, true).await
+    }
+    async fn embed_query(&self, text: &str, include_history: bool) -> Option<Query> {
+        let p = self.provider().filter(|p| p.queries && self.same_provider(p))?;
         let snapshot = self.snapshot();
-        if snapshot.rows.is_empty() || text.trim().is_empty() || text.len() > 2048 {
+        let history = include_history
+            .then(|| self.history.read().unwrap().clone())
+            .filter(|h| h.available(&p));
+        if (snapshot.rows.is_empty() && history.is_none())
+            || text.trim().is_empty()
+            || text.len() > 2048
+        {
             return None;
         }
         if self
@@ -557,7 +583,12 @@ impl Runtime {
             *self.query_retry.write().unwrap() = Some(Instant::now() + Duration::from_secs(15));
             return None;
         };
-        Some(Query { snapshot, vector })
+        self.same_provider(&p).then(|| Query {
+            snapshot,
+            vector,
+            history,
+            fingerprint: p.fingerprint.clone(),
+        })
     }
 }
 
@@ -794,6 +825,7 @@ pub async fn test_embedding(cfg: &crate::config::Config) -> Result<usize, String
 }
 
 pub fn spawn(runtime: Arc<Runtime>, store: Arc<Store>, events: broadcast::Sender<LiveEvent>) {
+    history_vectors::spawn(runtime.clone(), store.clone(), &events);
     let mut updates = events.subscribe();
     tokio::spawn(async move {
         let mut worker = Worker::load(&store);

@@ -9,6 +9,8 @@ const MEMORIES: TableDefinition<&str, &[u8]> = TableDefinition::new("memories");
 const PENDING_JOBS: TableDefinition<&str, &[u8]> = TableDefinition::new("pending_jobs");
 #[path = "queue.rs"]
 mod queue;
+#[path = "history.rs"]
+pub mod history;
 pub use queue::JobResult;
 
 const IMPORTED_INDEX: TableDefinition<&str, &[u8]> = TableDefinition::new("imported_index");

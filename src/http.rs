@@ -33,6 +33,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/ingest", post(ingest))
         .route("/memories", get(list_memories).post(create_memory_api))
         .route("/memories/{id}", get(get_memory))
+        .route("/history/query", post(query_history))
         .route("/sessions", get(list_sessions))
         .route("/sessions/{id}", get(get_session))
         .route("/projects", get(list_projects))
@@ -859,6 +860,35 @@ struct ListSessionsQuery {
     limit: Option<usize>,
     #[serde(default)]
     demo: bool,
+}
+
+async fn query_history(
+    State(state): State<AppState>,
+    headers: axum::http::HeaderMap,
+    Json(query): Json<crate::store::history::Query>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    use crate::store::history::Error;
+    static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
+    let slot = SLOTS.try_acquire().map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
+    let text = query.embedding_text().map_err(|_| StatusCode::BAD_REQUEST)?;
+    let vector = match text {
+        Some(text) if headers.get("x-linklink-embed-query").is_some_and(|v| v == "1") => {
+            state.vectors.history_query(&text).await
+        }
+        _ => None,
+    };
+    tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        query.execute(&state.store, vector.as_ref())
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    .map(Json)
+    .map_err(|err| match err {
+        Error::Invalid => StatusCode::BAD_REQUEST,
+        Error::NotFound => StatusCode::NOT_FOUND,
+        Error::Database => StatusCode::INTERNAL_SERVER_ERROR,
+    })
 }
 
 async fn list_sessions(

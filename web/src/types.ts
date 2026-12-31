@@ -167,6 +167,7 @@ export interface SettingsResponse {
     model: string;
     api_key_masked: string;
     api_key_set: boolean;
+    embedding_model?: string;
     max_tokens: number;
     configured: boolean;
   };

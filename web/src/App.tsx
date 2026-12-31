@@ -417,7 +417,7 @@ export default function App() {
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               placeholder="输入一句话找相关记忆，例如：构建卡住怎么解决…"
-              className="w-full bg-transparent text-[13.5px] text-slate-800 placeholder:text-slate-400 focus:outline-none"
+              className="w-full bg-transparent text-[13px] text-slate-800 placeholder:text-slate-400 focus:outline-none"
             />
             {queryResult && queryResult.nodes.length > 0 && (
               <span className="v3-count-chip shrink-0">
@@ -549,7 +549,7 @@ export default function App() {
 
       {/* Bottom-Left Floating Legend & Project Filters */}
       {!isEmptyReal && (
-        <div className="fixed bottom-4 left-4 z-20 flex flex-col gap-2 max-w-[calc(100vw-8rem)]">
+        <div className="v3-legend fixed bottom-4 left-4 z-20 flex flex-col gap-2 max-w-[calc(100vw-8rem)]">
           <div className="glass-pill rounded-2xl px-3 py-2 flex items-center gap-2 w-fit text-xs">
             <button type="button" aria-pressed={semanticOnly}
               className={`rounded-full px-2 py-1 cursor-pointer ${semanticOnly ? 'v3-chip-active' : 'v3-btn'}`}
@@ -557,7 +557,7 @@ export default function App() {
               onClick={() => setSemanticOnly(v => !v)}>
               仅看语义关联
             </button>
-            <span className="text-slate-500">
+            <span className="text-slate-500 tabular-nums">
               {graph.edges.filter(e => e.semantic).length} 条{vectorMode ? '语义' : '本地'}推断
               {vectorMode && (
                 <span className="ml-2" title="独立环境变量配置。仅对活动记忆的标题和正文生成向量。">
@@ -575,7 +575,7 @@ export default function App() {
             <div className="glass-pill rounded-2xl px-2.5 py-1.5 flex items-center gap-1 flex-wrap">
               <button
                 onClick={() => setProjectFilter(null)}
-                className={`px-2.5 py-0.5 rounded-full text-[11px] font-medium transition-colors cursor-pointer ${
+                className={`px-2.5 py-0.5 rounded-full text-xs font-medium tabular-nums transition-colors cursor-pointer ${
                   projectFilter === null
                     ? 'v3-chip-active'
                     : 'v3-btn'
@@ -587,7 +587,7 @@ export default function App() {
                 <button
                   key={p}
                   onClick={() => setProjectFilter(projectFilter === p ? null : p)}
-                  className={`px-2.5 py-0.5 rounded-full text-[11px] font-medium transition-colors cursor-pointer ${
+                  className={`px-2.5 py-0.5 rounded-full text-xs font-medium tabular-nums transition-colors cursor-pointer ${
                     projectFilter === p
                       ? 'v3-grad-active'
                       : 'v3-btn'
@@ -608,7 +608,7 @@ export default function App() {
                 <button
                   key={k}
                   onClick={() => setKindFilter(active ? null : k)}
-                  className={`inline-flex items-center gap-1.5 text-[11px] font-medium px-2 py-0.5 rounded-full transition-all cursor-pointer ${
+                  className={`inline-flex items-center gap-1.5 text-xs font-medium px-2 py-0.5 rounded-full transition-all cursor-pointer ${
                     active
                       ? 'v3-chip-active'
                       : kindFilter
@@ -635,12 +635,12 @@ export default function App() {
         >
           {controlsExpanded && (
             <div
-              className="glass-panel rounded-2xl p-3 w-64 space-y-3 animate-modal-in"
+              className="v3-view-options glass-panel rounded-2xl p-3 w-64 space-y-3 animate-modal-in"
               role="region"
               aria-label="视图与外观快捷选项"
             >
               <div>
-                <div className="text-[11px] font-semibold v3-muted mb-1.5 px-0.5">显示模式</div>
+                <div className="text-xs font-semibold v3-muted mb-1.5 px-0.5">显示模式</div>
                 <div className="grid grid-cols-3 gap-1 p-0.5 rounded-xl bg-slate-100 border border-slate-200/70">
                   {(
                     [
@@ -656,7 +656,7 @@ export default function App() {
                         type="button"
                         onClick={() => setThemePref(id)}
                         aria-pressed={active}
-                        className={`px-2 py-1.5 rounded-lg text-[11px] font-medium inline-flex items-center justify-center gap-1 transition-colors cursor-pointer ${
+                        className={`px-2 py-1.5 rounded-lg text-xs font-medium inline-flex items-center justify-center gap-1 transition-colors cursor-pointer ${
                           active ? 'v3-btn-active' : 'v3-btn'
                         }`}
                       >
@@ -670,7 +670,7 @@ export default function App() {
 
               {viewMode === 'graph' && (
                 <div>
-                  <div className="text-[11px] font-semibold v3-muted mb-1.5 px-0.5">查询链连线方向</div>
+                  <div className="text-xs font-semibold v3-muted mb-1.5 px-0.5">查询链连线方向</div>
                   <div className="grid grid-cols-2 gap-1 p-0.5 rounded-xl bg-slate-100 border border-slate-200/70">
                     {(
                       [
@@ -685,7 +685,7 @@ export default function App() {
                           type="button"
                           onClick={() => setChainLayout(id)}
                           aria-pressed={active}
-                          className={`px-2 py-1.5 rounded-lg text-[11px] font-medium inline-flex items-center justify-center gap-1 transition-colors cursor-pointer ${
+                          className={`px-2 py-1.5 rounded-lg text-xs font-medium inline-flex items-center justify-center gap-1 transition-colors cursor-pointer ${
                             active ? 'v3-btn-active' : 'v3-btn'
                           }`}
                         >

@@ -1,5 +1,28 @@
 @import "tailwindcss";
 
+@theme {
+  --font-sans: "Inter", "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", "HarmonyOS Sans SC", "Noto Sans SC", system-ui, sans-serif;
+  --font-mono: ui-monospace, SFMono-Regular, Consolas, "Liberation Mono", "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", "HarmonyOS Sans SC", "Noto Sans SC", monospace;
+}
+
+:root {
+  --app-font-family: "Inter", "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", "HarmonyOS Sans SC", "Noto Sans SC", system-ui, sans-serif;
+}
+
+@layer base {
+  html, body {
+    font-size: 16px;
+    line-height: 1.5;
+    letter-spacing: normal;
+    text-rendering: optimizeLegibility;
+    font-kerning: auto;
+  }
+  button, input, select, textarea {
+    font-family: inherit;
+    letter-spacing: normal;
+  }
+}
+
 @layer base {
   html, body, #root {
     height: 100%;
@@ -8,7 +31,7 @@
     padding: 0;
     background-color: #F6F5F2;
     color: #111116;
-    font-family: "Inter", "PingFang SC", "Microsoft YaHei", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    font-family: var(--app-font-family);
   }
 }
 
@@ -163,7 +186,7 @@
 .queue-percent {
   color: var(--queue-text);
   font-size: 14px;
-  font-weight: 650;
+  font-weight: 600;
   font-variant-numeric: tabular-nums;
   letter-spacing: -0.02em;
 }
@@ -436,7 +459,7 @@ html[data-theme="dark"][data-palette="c"] {
   html, body, #root {
     background-color: var(--v3-base);
     color: var(--v3-text);
-    font-family: "Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", system-ui, -apple-system, sans-serif;
+    font-family: var(--app-font-family);
     transition: background-color 220ms ease;
   }
 }
@@ -476,9 +499,9 @@ html[data-theme="dark"][data-palette="c"] {
 .v3-search input { color: var(--v3-text); }
 .v3-search input::placeholder { color: var(--v3-text-3); }
 .v3-kbd {
-  font-size: 10.5px;
-  font-weight: 600;
-  letter-spacing: 0.02em;
+  font-size: 11px;
+  font-weight: 500;
+  letter-spacing: normal;
   padding: 2px 7px;
   border-radius: 7px;
   color: var(--v3-text-3);
@@ -488,11 +511,13 @@ html[data-theme="dark"][data-palette="c"] {
 }
 .v3-count-chip {
   display: inline-flex;
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum" 1;
   align-items: center;
   padding: 2px 10px;
   border-radius: 999px;
-  font-size: 11px;
-  font-weight: 650;
+  font-size: 12px;
+  font-weight: 500;
   color: #fff;
   background: var(--v3-grad);
   white-space: nowrap;
@@ -714,7 +739,7 @@ html .settings-dialog {
   background: var(--v3-accent-soft);
   border: 1px solid var(--v3-accent-border);
 }
-.settings-brand h2 { font-size: 16px; font-weight: 650; letter-spacing: .01em; }
+.settings-brand h2 { font-size: 16px; font-weight: 600; letter-spacing: normal; }
 .settings-nav { display: flex; flex-direction: column; gap: 4px; }
 html .settings-dialog .settings-nav-item {
   display: flex;
@@ -754,7 +779,7 @@ html .settings-dialog .settings-nav-item[aria-selected="true"] {
   color: var(--v3-text-2);
 }
 .settings-sidebar-footer span + span { float: right; }
-.settings-sidebar-footer p { clear: both; margin-top: 5px; color: var(--v3-text-3); font-size: 10.5px; }
+.settings-sidebar-footer p { clear: both; margin-top: 5px; color: var(--v3-text-3); font-size: 11px; }
 .settings-main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 .settings-header {
   display: flex;
@@ -765,8 +790,8 @@ html .settings-dialog .settings-nav-item[aria-selected="true"] {
   border-bottom: 1px solid var(--v3-divider);
   flex-shrink: 0;
 }
-.settings-header h3 { font-size: 19px; font-weight: 650; line-height: 1.35; color: var(--v3-text); }
-.settings-header p { margin-top: 5px; font-size: 12px; line-height: 1.6; color: var(--v3-text-2); }
+.settings-header h3 { font-size: 19px; font-weight: 600; line-height: 1.35; color: var(--v3-text); }
+.settings-header p { margin-top: 5px; font-size: 13px; line-height: 1.6; color: var(--v3-text-2); }
 html .settings-dialog .settings-close {
   display: grid;
   place-items: center;
@@ -784,7 +809,7 @@ html .settings-dialog .settings-close:hover { background: var(--v3-hover); color
 .settings-model-grid { display: grid; grid-template-columns: minmax(0, 2fr) minmax(0, 1fr); gap: 14px; }
 .settings-label-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 12px; }
 .settings-label-row h4 { font-size: 13px; font-weight: 600; }
-.settings-muted { font-size: 11.5px; color: var(--v3-text-2); }
+.settings-muted { font-size: 12px; color: var(--v3-text-2); }
 .settings-palettes { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
 html .settings-dialog .settings-palette {
   display: flex;
@@ -881,7 +906,7 @@ html .settings-dialog .settings-modes button[aria-checked="true"] {
   font-weight: 600;
 }
 html[data-theme="dark"] .settings-dialog .settings-modes button[aria-checked="true"] { background: var(--v3-accent-soft); }
-.settings-hint { margin-top: 10px; font-size: 11.5px; line-height: 1.7; color: var(--v3-text-2); }
+.settings-hint { margin-top: 10px; font-size: 12px; line-height: 1.7; color: var(--v3-text-2); }
 html .settings-dialog :is(.settings-card, .queue-card) {
   padding: 18px;
   border: 1px solid var(--v3-panel-border);
@@ -916,7 +941,7 @@ html .settings-dialog :is(input, textarea):focus {
 }
 #settings-panel-model { padding-top: 1px; }
 #settings-panel-model > div { gap: 18px; }
-#settings-panel-model label { font-size: 12.5px; margin-bottom: 7px; }
+#settings-panel-model label { font-size: 13px; margin-bottom: 7px; }
 #settings-panel-model input { padding-top: 10px; padding-bottom: 10px; }
 #settings-panel-model > div > div:first-child > span:first-child { font-size: 13px; }
 html .settings-dialog :is(.text-indigo-700, .text-indigo-600, .text-indigo-500, .text-indigo-400) { color: var(--v3-accent) !important; }
@@ -952,7 +977,7 @@ html .settings-dialog .settings-import-inner > div:last-child { padding: 12px 16
 
 .settings-about { display: flex; align-items: center; gap: 14px; }
 .settings-about img { width: 44px; height: 44px; border-radius: 11px; }
-.settings-about h4 { font-size: 17px; font-weight: 650; display: flex; align-items: center; gap: 9px; }
+.settings-about h4 { font-size: 17px; font-weight: 600; display: flex; align-items: center; gap: 9px; }
 .settings-about h4 span { font-size: 11px; font-weight: 500; color: var(--v3-accent); background: var(--v3-accent-soft); padding: 2px 7px; border-radius: 99px; }
 .settings-about p { margin-top: 5px; font-size: 12px; color: var(--v3-text-2); }
 .settings-stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
@@ -1029,7 +1054,7 @@ html .settings-dialog .proxy-settings { margin-top: 16px; display: flex; flex-di
 .proxy-heading { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
 .proxy-fields { border: 0; padding: 0; margin: 0; min-width: 0; display: flex; flex-direction: column; gap: 11px; }
 .proxy-muted { color: var(--v3-text-2); font-size: 11px; }
-.proxy-description { margin: 0; color: var(--v3-text-2); font-size: 11.5px; line-height: 1.7; }
+.proxy-description { margin: 0; color: var(--v3-text-2); font-size: 12px; line-height: 1.7; }
 html .settings-dialog .proxy-modes { grid-template-columns: repeat(3, minmax(0, 1fr)); display: grid; }
 html .settings-dialog .proxy-modes button { padding: 6px 8px; flex-direction: row !important; }
 .proxy-manual { display: flex; flex-direction: column; gap: 9px; }
@@ -1055,3 +1080,44 @@ html .settings-dialog .proxy-button:disabled, html .settings-dialog .proxy-field
 .proxy-error { background: var(--v3-danger-bg); color: var(--v3-danger); }
 .proxy-test-route { margin-top: 3px; color: var(--v3-text-2); }
 @media (max-width: 600px) { .proxy-credentials { grid-template-columns: minmax(0, 1fr); } }
+
+/* Consistent typography for floating panels and settings. */
+html .settings-dialog,
+.v3-search,
+.v3-toolbar,
+.v3-legend,
+.v3-view-options {
+  font-family: var(--app-font-family);
+  letter-spacing: normal;
+}
+.v3-search input {
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 400;
+  line-height: 1.5;
+}
+.v3-legend,
+.v3-view-options {
+  font-size: 12px;
+  font-weight: 400;
+  line-height: 1.5;
+}
+html .settings-dialog {
+  font-size: 13px;
+  line-height: 1.5;
+}
+html .settings-dialog input:not([type="checkbox"]):not([type="radio"]),
+html .settings-dialog select {
+  font-size: 13px;
+  line-height: 1.5;
+}
+html .settings-dialog input[type="number"],
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum" 1;
+}
+html .settings-dialog .settings-stats,
+html .settings-dialog .settings-sidebar-footer {
+  font-variant-numeric: tabular-nums;
+  font-feature-settings: "tnum" 1;
+}

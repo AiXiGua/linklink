@@ -110,7 +110,7 @@ export const DetailCard: React.FC<DetailCardProps> = ({
         {/* Connected Memories (连连看跳转) */}
         {connectedEdges.length > 0 && (
           <div>
-            <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-500 uppercase tracking-wide mb-2.5">
+            <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-500 mb-2.5">
               <Link2 className="w-3.5 h-3.5 text-indigo-500" />
               连连看关联（{connectedEdges.length}）
             </div>
@@ -167,7 +167,7 @@ export const DetailCard: React.FC<DetailCardProps> = ({
         {/* Revision History */}
         {mem && mem.history && mem.history.length > 0 && (
           <div>
-            <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-500 uppercase tracking-wide mb-2">
+            <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-500 mb-2">
               <GitBranch className="w-3.5 h-3.5 text-teal-600" />
               演进记录
             </div>
@@ -193,7 +193,7 @@ export const DetailCard: React.FC<DetailCardProps> = ({
         {/* Source Session */}
         {detail?.source_session && (
           <div>
-            <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-500 uppercase tracking-wide mb-2">
+            <div className="flex items-center gap-1.5 text-xs font-semibold text-slate-500 mb-2">
               <MessageSquare className="w-3.5 h-3.5 text-amber-500" />
               来源会话
             </div>

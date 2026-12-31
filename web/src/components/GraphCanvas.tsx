@@ -65,7 +65,7 @@ interface GraphCanvasProps {
 }
 
 const FONT_FAMILY =
-  '"Segoe UI", "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", "Hiragino Sans GB", system-ui, sans-serif';
+  '"Inter", "Microsoft YaHei UI", "Microsoft YaHei", "PingFang SC", "HarmonyOS Sans SC", "Noto Sans SC", system-ui, sans-serif';
 
 let measureCtxCache: CanvasRenderingContext2D | null = null;
 function getMeasureCtx(): CanvasRenderingContext2D | null {
@@ -137,22 +137,81 @@ function ellipsizeToWidth(
   return res;
 }
 
+const fontPartsCache = new Map<string, { weight: string; size: number }>();
+const canvasPixelScale = new WeakMap<CanvasRenderingContext2D, { x: number; y: number }>();
+
+function screenFont(font: string, zoom: number, minimum: number): string {
+  let parts = fontPartsCache.get(font);
+  if (!parts) {
+    const a = font.indexOf(' ');
+    const b = font.indexOf(' ', a + 1);
+    parts = { weight: font.slice(0, a), size: parseFloat(font.slice(a + 1, b)) };
+    if (fontPartsCache.size > 500) fontPartsCache.clear();
+    fontPartsCache.set(font, parts);
+  }
+  // Nominal size at 1x; zooming changes screen text size more gradually.
+  const factor = zoom < 1
+    ? Math.pow(Math.max(zoom, 0.1), 0.2)
+    : Math.min(1.55, 1 + Math.max(0, zoom - 1.15) * 0.55);
+  const size = Math.round(Math.max(minimum, parts.size * factor));
+  return parts.weight + ' ' + size + 'px ' + FONT_FAMILY;
+}
+
+function fontSizeOf(font: string): number {
+  const a = font.indexOf(' ');
+  return parseFloat(font.slice(a + 1));
+}
+
+// Render directly at device resolution instead of scaling glyphs with the camera.
+function fillCrispText(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  x: number,
+  y: number,
+  font: string
+) {
+  const m = ctx.getTransform();
+  const scale = canvasPixelScale.get(ctx);
+  const dpr = scale?.x ?? 1;
+  const dprY = scale?.y ?? 1;
+  ctx.save();
+  ctx.setTransform(dpr, 0, 0, dprY, 0, 0);
+  ctx.font = font;
+  let px = m.a * x + m.c * y + m.e;
+  const py = m.b * x + m.d * y + m.f;
+  if (ctx.textAlign === 'center' || ctx.textAlign === 'right') {
+    const width = measureTextCached(ctx, text, font) * dpr;
+    px -= ctx.textAlign === 'center' ? width / 2 : width;
+    ctx.textAlign = 'left';
+  }
+  ctx.fillText(text, Math.round(px) / dpr, Math.round(py) / dprY);
+  ctx.restore();
+}
+
+function tabularDigitWidth(ctx: CanvasRenderingContext2D, font: string): number {
+  let width = 0;
+  for (let i = 0; i <= 9; i++) {
+    width = Math.max(width, measureTextCached(ctx, String(i), font));
+  }
+  return width;
+}
+
 function computePillMetrics(
   ctx: CanvasRenderingContext2D | null,
   n: SimNode,
   hop: number
 ) {
-  const fontSize = hop === 0 ? 13 : hop === 1 ? 12 : 11.5;
+  const fontSize = hop === 0 ? 14 : 13;
   const fontWeight = hop === 0 ? 600 : 500;
   const font = fontWeight + ' ' + fontSize + 'px ' + FONT_FAMILY;
-  const pillH = hop === 0 ? 36 : hop === 1 ? 32 : 29;
-  const minW = hop === 0 ? 140 : hop === 1 ? 126 : 116;
-  const maxW = hop === 0 ? 310 : hop === 1 ? 268 : 242;
+  const pillH = hop === 0 ? 38 : hop === 1 ? 34 : 32;
+  const minW = hop === 0 ? 144 : hop === 1 ? 132 : 124;
+  const maxW = hop === 0 ? 320 : hop === 1 ? 280 : 260;
+  const glyphRadius = hop === 0 ? 8.6 : hop === 1 ? 7.6 : 7.2;
 
-  const badgeR = pillH * 0.33;
   const badgeX = pillH * 0.5;
-  const leftPad = Math.ceil(badgeX + badgeR + 10);
-  const rightPad = 16;
+  const leftPad = Math.ceil(badgeX + glyphRadius + (hop === 0 ? 10 : 8));
+  const rightPad = 14;
   const maxTextW = Math.max(60, maxW - leftPad - rightPad);
 
   const measured = ellipsizeToWidth(ctx, n.title, font, maxTextW);
@@ -162,7 +221,6 @@ function computePillMetrics(
 
   // The type glyph is drawn inside the pill (where the old number badge was),
   // so the pill itself is the node and nothing extends beyond its bounds.
-  const glyphRadius = hop === 0 ? 8.6 : hop === 1 ? 7.6 : 6.9;
   const glyphReserve = 0;
 
   n.pillFont = font;
@@ -924,7 +982,7 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
         110
       );
       const n1 = hop1.length;
-      const rx1 = Math.max(270, maxSeedHalfW + maxH1HalfW + 84);
+      const rx1 = Math.max(240, maxSeedHalfW + maxH1HalfW + 64);
       const ry1 = Math.max(175, seedTotalH * 0.5 + 110 + n1 * 10);
 
       // Start at -Math.PI/2 + offset so nodes populate top, right, bottom, left evenly
@@ -958,10 +1016,21 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
               ? 0
               : ((idx / (children.length - 1)) - 0.5) * spread * 2;
           const ang = baseAng + offset;
-          pos.set(child.id, {
-            x: Math.cos(ang) * rx2,
-            y: Math.sin(ang) * ry2,
-          });
+          const parentPos = pos.get(pid);
+          if (parentPos && Math.abs(Math.cos(baseAng)) > 0.85) {
+            // Use vertical space for side branches instead of extending the chain sideways.
+            const side = Math.cos(baseAng) >= 0 ? 1 : -1;
+            const vertical = children.length === 1 ? (side > 0 ? -1 : 1) : (idx === 0 ? -1 : 1);
+            pos.set(child.id, {
+              x: parentPos.x + side * 145,
+              y: parentPos.y + vertical * 140,
+            });
+          } else {
+            pos.set(child.id, {
+              x: Math.cos(ang) * rx2,
+              y: Math.sin(ang) * ry2,
+            });
+          }
         });
       });
     } else {
@@ -1059,6 +1128,31 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
       const p = pos.get(n.id)!;
       p.x -= offsetX;
       p.y -= offsetY;
+    }
+
+    // Give fitted chains enough room for readable text when the camera zooms out.
+    const layoutCanvas = canvasRef.current;
+    if (layoutCanvas) {
+      const rect = layoutCanvas.getBoundingClientRect();
+      const availW = Math.max(rect.width - 56 - (selectedRef.current ? 420 : 56), 240);
+      const availH = Math.max(rect.height - 216, 200);
+      const fittedZoom = Math.max(0.35, Math.min(
+        1.15,
+        availW / Math.max(rawMaxX - rawMinX + 44, 260),
+        availH / Math.max(rawMaxY - rawMinY + 48, 200)
+      ));
+      if (fittedZoom < 1) {
+        for (const n of activeNodes) {
+          const hop = hopMap.get(n.id) ?? 2;
+          const displayFont = screenFont(n.pillFont, fittedZoom, hop === 0 ? 13 : 12);
+          const textWidth = measureTextCached(ctx, n.pillTitle, displayFont);
+          // Allow for the slightly smaller fit after the pills are widened.
+          const expectedZoom = Math.max(0.35, fittedZoom * (n.pillTruncated ? 1 : 0.9));
+          const desired = Math.ceil(n.pillLeftPad + (textWidth + 4) / expectedZoom + 14);
+          const limit = n.pillTruncated ? 1.3 : 1.8;
+          n.pillW = Math.max(n.pillW, Math.min(desired, Math.ceil(n.pillW * limit)));
+        }
+      }
     }
 
     const padX = 30;
@@ -1349,7 +1443,7 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
         pillW: 180,
         pillH: 32,
         pillTitle: n.title,
-        pillFont: '500 12px ' + FONT_FAMILY,
+        pillFont: '500 13px ' + FONT_FAMILY,
         pillLeftPad: 36,
         pillTruncated: false,
         glyphRadius: 8.8,
@@ -1634,19 +1728,26 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
           ox: 0, oy: 0,
         };
       }
-      const h = center ? 30 : 26;
-      const font = center ? '600 12px ' + FONT_FAMILY : '500 11px ' + FONT_FAMILY;
-      const glyphR = center ? 8.6 : 7.6;
-      const leftPad = Math.ceil(h / 2 + glyphR + 10);
+      const zoom = Math.max(camRef.current.zoom, 0.3);
+      const font = center ? '600 14px ' + FONT_FAMILY : '500 13px ' + FONT_FAMILY;
+      const displayFont = screenFont(font, zoom, center ? 13 : 12);
+      const unit = fontSizeOf(displayFont) / (center ? 14 : 13) / zoom;
+      const h = (center ? 34 : 30) * unit;
+      const glyphR = (center ? 8.6 : 7.6) * unit;
+      const leftPad = h / 2 + glyphR + 8 * unit;
+      const rightPad = 13 * unit;
       const maxW = Math.max(
         110,
-        Math.min(center ? 220 : 176, (canvasSizeRef.current.w - 110) / 3)
+        Math.min(center ? 250 : 200, (canvasSizeRef.current.w - 110) / 3)
+      ) / zoom * (fontSizeOf(displayFont) / (center ? 14 : 13));
+      const minW = Math.min((center ? 140 : 120) * unit, maxW);
+      const measured = ellipsizeToWidth(
+        ctx, n.title, displayFont, Math.max(40, (maxW - leftPad - rightPad) / unit)
       );
-      const minW = Math.min(center ? 140 : 120, maxW);
-      const ell = ellipsizeToWidth(ctx, n.title, font, Math.max(40, maxW - leftPad - 16));
+      const ell = { text: measured.text, width: measured.width * unit };
       return {
         id: n.id,
-        w: Math.ceil(Math.max(minW, Math.min(maxW, leftPad + ell.width + 16))),
+        w: Math.max(minW, Math.min(maxW, leftPad + ell.width + rightPad)),
         h, font, title: ell.text, leftPad, glyphR,
         dx: 0, dy: 0, x: 0, y: 0, start, root: center, alpha: 0,
         ox: 0, oy: 0,
@@ -2255,6 +2356,23 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
           })
         : null;
     ro?.observe(canvas);
+    let resolutionQuery: MediaQueryList | null = null;
+    const onViewportChange = () => {
+      updateSize();
+      watchResolution();
+      scheduleRender();
+    };
+    const watchResolution = () => {
+      const query = '(resolution: ' + (window.devicePixelRatio || 1) + 'dppx)';
+      if (typeof window.matchMedia !== 'function' || resolutionQuery?.media === query) return;
+      resolutionQuery?.removeEventListener('change', onViewportChange);
+      resolutionQuery = window.matchMedia(query);
+      resolutionQuery.addEventListener('change', onViewportChange);
+    };
+    watchResolution();
+    window.addEventListener('resize', onViewportChange);
+    window.addEventListener('focus', onViewportChange);
+    window.visualViewport?.addEventListener('resize', onViewportChange);
 
     const onPointerLeave = () => {
       if (dragNodeRef.current || isPanningRef.current) return;
@@ -2284,7 +2402,7 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
         if (W < 1 || H < 1) return;
       }
       const rawDpr = window.devicePixelRatio || 1;
-      const dpr = Math.min(rawDpr, 2);
+      const dpr = Math.max(1, Math.min(rawDpr, 4));
 
       if (Math.abs(rawDpr - lastDprRef.current) > 0.01) {
         lastDprRef.current = rawDpr;
@@ -2296,8 +2414,8 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
         }
       }
 
-      const targetW = Math.max(1, Math.floor(W * dpr));
-      const targetH = Math.max(1, Math.floor(H * dpr));
+      const targetW = Math.max(1, Math.round(W * dpr));
+      const targetH = Math.max(1, Math.round(H * dpr));
       if (canvas.width !== targetW || canvas.height !== targetH) {
         canvas.width = targetW;
         canvas.height = targetH;
@@ -2339,10 +2457,17 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
       }
 
       ctx.save();
-      ctx.scale(dpr, dpr);
+      let pixelScale = canvasPixelScale.get(ctx);
+      if (!pixelScale) {
+        pixelScale = { x: dpr, y: dpr };
+        canvasPixelScale.set(ctx, pixelScale);
+      }
+      pixelScale.x = canvas.width / W;
+      pixelScale.y = canvas.height / H;
+      ctx.setTransform(pixelScale.x, 0, 0, pixelScale.y, 0, 0);
 
       const th = getCanvasTheme(themeRef.current, paletteRef.current);
-      const sizeSuffix = ':' + targetW + 'x' + targetH;
+      const sizeSuffix = ':' + targetW + 'x' + targetH + ':' + dpr;
       const bgKey = paletteRef.current + ':' + themeRef.current + sizeSuffix;
       if (!backdropRef.current || backdropRef.current.key !== bgKey) {
         const prev = backdropRef.current;
@@ -2425,25 +2550,35 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
         ctx.fill();
 
         if (!hasChain) {
-          const fontSize = Math.round(Math.max(14, Math.min(18, 16 / Math.sqrt(cam.zoom))) * 2) / 2;
-          const headerFont = '700 ' + fontSize + 'px ' + FONT_FAMILY;
-          const countFont = '600 ' + (fontSize * 0.68).toFixed(1) + 'px ' + FONT_FAMILY;
+          const headerFont = screenFont('600 16px ' + FONT_FAMILY, cam.zoom, 14);
+          const countFont = screenFont('500 11px ' + FONT_FAMILY, cam.zoom, 11);
           const headerText = projName;
           const countText = String(count);
-          const tw = measureTextCached(ctx, headerText, headerFont);
-          const cw = measureTextCached(ctx, countText, countFont);
-          const pw = tw + cw + 7;
+          const tw = measureTextCached(ctx, headerText, headerFont) / cam.zoom;
+          const digitWidth = tabularDigitWidth(ctx, countFont) / cam.zoom;
+          const cw = digitWidth * countText.length;
+          const gap = 7 / cam.zoom;
+          const pw = tw + cw + gap;
           const hx = cx - pw / 2;
           const baseY = minY - 40;
 
+          ctx.save();
           ctx.textAlign = 'left';
           ctx.textBaseline = 'alphabetic';
-          ctx.font = headerFont;
           ctx.fillStyle = th.clusterText;
-          ctx.fillText(headerText, hx, baseY);
-          ctx.font = countFont;
+          fillCrispText(ctx, headerText, hx, baseY, headerFont);
           ctx.fillStyle = th.clusterCount;
-          ctx.fillText(countText, hx + tw + 7, baseY);
+          ctx.textAlign = 'center';
+          for (let i = 0; i < countText.length; i++) {
+            fillCrispText(
+              ctx,
+              countText[i],
+              hx + tw + gap + (i + 0.5) * digitWidth,
+              baseY,
+              countFont
+            );
+          }
+          ctx.restore();
 
           ctx.fillStyle = tint.a;
           drawRoundedRect(ctx, hx, baseY + 5, Math.max(tw * 0.56, 30), 2.5, 1.25);
@@ -2451,7 +2586,7 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
 
           placedOverviewBoxes.push({
             x1: hx,
-            y1: baseY - fontSize,
+            y1: baseY - fontSizeOf(headerFont) / cam.zoom,
             x2: hx + pw,
             y2: baseY + 9,
           });
@@ -2828,13 +2963,14 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
       if (edgeLabelCandidates.length > 0) {
         edgeLabelCandidates.sort((a, b) => b.priority - a.priority);
         const placedEdgeLabels: Box[] = [];
-        const tSamples = [0.5, 0.42, 0.58, 0.35, 0.65];
-        const normalOffsets = [0, -14, 14, -26, 26, -42, 42];
+        const tSamples = [0.5, 0.42, 0.58, 0.35, 0.65, 0.25, 0.75];
+        const normalOffsets = [0, -14, 14, -26, 26, -42, 42, -56, 56];
 
         for (const item of edgeLabelCandidates) {
+          if (cam.zoom < 0.4 && !item.isHover) break;
           if (!item.isHover && placedEdgeLabels.length >= 10) break;
-          const fontSize = 10.5;
-          const font = '500 ' + fontSize + 'px ' + FONT_FAMILY;
+          const font = screenFont('500 11px ' + FONT_FAMILY, cam.zoom, 11);
+          const unit = 1 / cam.zoom;
           ctx.font = font;
 
           const dx = item.x1 - item.x0;
@@ -2843,15 +2979,15 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
           const nx = -dy / len;
           const ny = dx / len;
 
-          const maxWidths = [128, 86];
+          const maxWidths = [150, 100];
           let chosen: Box | null = null;
           let chosenText = '';
           let chosenPw = 0;
-          const ph = 18;
+          const ph = 20 * unit;
 
           outer: for (const mw of maxWidths) {
             const ell = ellipsizeToWidth(ctx, item.text, font, mw);
-            const pw = Math.ceil(ell.width + 14);
+            const pw = Math.ceil(ell.width + 14) * unit;
             for (const t of tSamples) {
               const inv = 1 - t;
               const bx =
@@ -2859,18 +2995,18 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
               const by =
                 inv * inv * item.y0 + 2 * inv * t * item.cpy + t * t * item.y1;
               for (const noff of normalOffsets) {
-                const px = bx + nx * noff;
-                const py = by + ny * noff;
+                const px = bx + nx * noff * Math.max(1, unit);
+                const py = by + ny * noff * Math.max(1, unit);
                 const box: Box = {
                   x1: px - pw / 2,
                   y1: py - ph / 2,
                   x2: px + pw / 2,
                   y2: py + ph / 2,
                 };
-                if (chainObstacleBoxes.some((cb) => boxesOverlap(box, cb, 5))) {
+                if (chainObstacleBoxes.some((cb) => boxesOverlap(box, cb, 3 * unit))) {
                   continue;
                 }
-                if (placedEdgeLabels.some((lb) => boxesOverlap(box, lb, 5))) {
+                if (placedEdgeLabels.some((lb) => boxesOverlap(box, lb, 3 * unit))) {
                   continue;
                 }
                 chosen = box;
@@ -2881,40 +3017,34 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
             }
           }
 
-          if (!chosen) continue;
+          if (!chosen) {
+            // Preserve default relation labels even in a dense chain.
+            const ell = ellipsizeToWidth(ctx, item.text, font, 100);
+            chosenPw = Math.ceil(ell.width + 14) * unit;
+            const px = 0.25 * item.x0 + 0.5 * item.cpx + 0.25 * item.x1;
+            const py = 0.25 * item.y0 + 0.5 * item.cpy + 0.25 * item.y1;
+            chosen = {
+              x1: px - chosenPw / 2,
+              y1: py - ph / 2,
+              x2: px + chosenPw / 2,
+              y2: py + ph / 2,
+            };
+            chosenText = ell.text;
+          }
           placedEdgeLabels.push(chosen);
 
           ctx.save();
           drawRoundedRect(ctx, chosen.x1, chosen.y1, chosenPw, ph, ph / 2);
-          ctx.fillStyle = th.chainLabelBg;
+          ctx.fillStyle = th.dark ? 'rgba(28, 31, 44, 0.97)' : 'rgba(255, 255, 255, 0.97)';
           ctx.fill();
-          ctx.strokeStyle = th.panelBorder;
-          ctx.lineWidth = 0.85;
+          ctx.strokeStyle = hexA(item.color, th.dark ? 0.30 : 0.22);
+          ctx.lineWidth = unit;
           ctx.stroke();
 
-          const rg = ctx.createLinearGradient(chosen.x1, 0, chosen.x2, 0);
-          rg.addColorStop(0, item.color);
-          rg.addColorStop(1, hexA(item.color, 0.3));
-          ctx.fillStyle = rg;
-          drawRoundedRect(
-            ctx,
-            chosen.x1 + chosenPw * 0.24,
-            chosen.y2 - 2.0,
-            chosenPw * 0.52,
-            1.5,
-            0.75
-          );
-          ctx.fill();
-
-          ctx.font = font;
-          ctx.fillStyle = item.isHover ? th.chainText : th.text2;
+          ctx.fillStyle = item.isHover ? th.chainText : th.labelText;
           ctx.textAlign = 'center';
           ctx.textBaseline = 'middle';
-          ctx.fillText(
-            chosenText,
-            chosen.x1 + chosenPw / 2,
-            chosen.y1 + ph / 2 - 0.5
-          );
+          fillCrispText(ctx, chosenText, chosen.x1 + chosenPw / 2, chosen.y1 + ph / 2, font);
           ctx.restore();
         }
       }
@@ -3103,14 +3233,17 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
             ctx.fill();
 
             ctx.beginPath();
-            ctx.rect(x + pill.leftPad - 1, y + 1, Math.max(10, w - pill.leftPad - 8), h - 2);
+            const clipEnd = Math.max(0, w - pill.leftPad - 6 / cam.zoom);
+            ctx.rect(x + pill.leftPad - 1, y + 1, clipEnd + 1, h - 2);
             ctx.clip();
-            ctx.font = pill.font;
-            ctx.globalAlpha = pill.alpha * Math.max(0, (appear - 0.35) / 0.65);
+            const displayFont = screenFont(pill.font, cam.zoom, pill.root ? 13 : 12);
             ctx.fillStyle = th.chainText;
+            ctx.globalAlpha = pill.alpha * Math.max(0, (appear - 0.35) / 0.65);
             ctx.textAlign = 'left';
             ctx.textBaseline = 'middle';
-            ctx.fillText(pill.title, x + pill.leftPad, 0.5);
+            const available = Math.max(12, Math.floor((pill.w - pill.leftPad - 8 / cam.zoom) * cam.zoom));
+            const displayTitle = ellipsizeToWidth(ctx, pill.title, displayFont, available).text;
+            fillCrispText(ctx, displayTitle, x + pill.leftPad, 0, displayFont);
             ctx.restore();
           }
 
@@ -3224,7 +3357,7 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
             }
           }
           const scale =
-            0.9 + 0.1 * ease * (isHovered || isSelected ? 1.03 : 1 + 0.035 * hoverReveal);
+            0.9 + 0.1 * ease * (isHovered ? 1.03 : 1 + 0.035 * hoverReveal);
           const w = n.pillW;
           const h = n.pillH;
           const x = -w / 2;
@@ -3305,16 +3438,27 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
           ctx.fill();
 
           const textX = x + n.pillLeftPad;
-          const availW = w - n.pillLeftPad - 10;
+          const availW = w - n.pillLeftPad - 12;
           ctx.save();
           ctx.beginPath();
-          ctx.rect(textX - 1, y + 1, Math.max(10, availW), h - 2);
+          ctx.rect(textX - 1, y + 1, Math.max(10, availW + 2), h - 2);
           ctx.clip();
-          ctx.font = n.pillFont;
+          let displayFont = screenFont(n.pillFont, cam.zoom, hop === 0 ? 13 : 12);
           ctx.fillStyle = th.chainText;
           ctx.textAlign = 'left';
           ctx.textBaseline = 'middle';
-          ctx.fillText(n.pillTitle, textX, 0.5);
+          if (cam.zoom < 0.4) {
+            const fitHeight = Math.max(8, Math.floor(h * cam.zoom - 3));
+            if (fitHeight < fontSizeOf(displayFont)) {
+              displayFont = (hop === 0 ? '600 ' : '500 ') + fitHeight + 'px ' + FONT_FAMILY;
+            }
+          }
+          {
+            const available = Math.max(12, Math.floor(availW * cam.zoom));
+            const fitted = ellipsizeToWidth(ctx, n.title, displayFont, available);
+            if (isHovered && fitted.truncated) hoveredTruncatedNode = n;
+            fillCrispText(ctx, fitted.text, textX, 0, displayFont);
+          }
           ctx.restore();
 
           ctx.restore();
@@ -3324,11 +3468,12 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
       // 8b. Full-text hover tooltip when hovering a truncated chain pill
       if (hoveredTruncatedNode) {
         const n = hoveredTruncatedNode;
-        const tipFont = '500 12px ' + FONT_FAMILY;
+        const tipFont = '500 13px ' + FONT_FAMILY;
+        const tipUnit = 1 / cam.zoom;
         ctx.font = tipFont;
-        const tw = measureTextCached(ctx, n.title, ctx.font);
-        const pw = Math.ceil(tw + 22);
-        const ph = 28;
+        const tw = measureTextCached(ctx, n.title, ctx.font) * tipUnit;
+        const pw = Math.ceil(tw + 22 * tipUnit);
+        const ph = 30 * tipUnit;
         const tx = n.x - pw / 2;
         const ty = n.y - n.pillH / 2 - ph - 8;
 
@@ -3344,13 +3489,13 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
         ctx.fillStyle = th.chainText;
         ctx.textAlign = 'center';
         ctx.textBaseline = 'middle';
-        ctx.fillText(n.title, tx + pw / 2, ty + ph / 2 + 0.5);
+        fillCrispText(ctx, n.title, tx + pw / 2, ty + ph / 2, tipFont);
         ctx.restore();
       }
 
       // 9. Overview Key Labels (cached layout; recomputed only when structure/hover/filter/zoomBucket changes)
       if (!hasChain) {
-        const fontSize = Math.round(Math.max(10.5, Math.min(11.8, 11 / Math.sqrt(cam.zoom))) * 2) / 2;
+        const fontSize = Math.round(Math.max(11, Math.min(14, 12 + (cam.zoom - 1) * 2)));
         const maxPerProj = cam.zoom > 1.25 ? 8 : cam.zoom > 0.95 ? 4 : 3;
         const cacheKey =
           dragNodeRef.current
@@ -3366,6 +3511,8 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
               (pFilter || '') +
               '|' +
               fontSize +
+              '|' +
+              Math.round(cam.zoom * 20) +
               '|' +
               maxPerProj +
               '|' +
@@ -3413,9 +3560,10 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
             if (!isForced && pCnt >= maxPerProj) continue;
 
             const font = (isForced ? 600 : 500) + ' ' + fontSize + 'px ' + FONT_FAMILY;
-            const ell = ellipsizeToWidth(ctx, n.title, font, isForced ? 220 : 152);
-            const pw = Math.ceil(ell.width + 16);
-            const ph = Math.ceil(fontSize + 8);
+            const unit = 1 / cam.zoom;
+            const ell = ellipsizeToWidth(ctx, n.title, font, isForced ? 240 : 172);
+            const pw = Math.ceil(ell.width + 16) * unit;
+            const ph = Math.ceil(fontSize + 8) * unit;
 
             const offsets = [
               { x: n.x - pw / 2, y: n.y + n.radius + 6 },
@@ -3479,6 +3627,7 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
           ) {
             continue;
           }
+          if (cam.zoom < 0.45 && !isForced) continue;
           let hoverLabelAlpha = 1;
           if (preview && !preview.chain && preview.pills.has(n.id)) continue;
           for (const hp of exitingPreviews) {
@@ -3512,7 +3661,7 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
           ctx.fillStyle = isForced ? th.chainText : th.labelText;
           ctx.textAlign = 'center';
           ctx.textBaseline = 'middle';
-          ctx.fillText(text, chosen.x1 + pw / 2, chosen.y1 + ph / 2 + 0.5);
+          fillCrispText(ctx, text, chosen.x1 + pw / 2, chosen.y1 + ph / 2, font);
           ctx.restore();
         }
       }
@@ -3549,6 +3698,10 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
       resetHoverPreview();
       resetHoverPreviewRef.current = () => {};
       ro?.disconnect();
+      resolutionQuery?.removeEventListener('change', onViewportChange);
+      window.removeEventListener('resize', onViewportChange);
+      window.removeEventListener('focus', onViewportChange);
+      window.visualViewport?.removeEventListener('resize', onViewportChange);
       canvas.removeEventListener('pointerleave', onPointerLeave);
       canvas.removeEventListener('pointerdown', wrapPointerDown);
       canvas.removeEventListener('pointermove', wrapPointerMove);

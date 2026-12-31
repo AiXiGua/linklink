@@ -590,7 +590,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     ? (urlChanged ? '地址已更改；测试新地址不会使用原有密钥' : '留空保持原有密钥不变；输入新值则覆盖')
                     : '输入 API Key（本地模型可填 not-needed）'
                 }
-                className="w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-mono text-slate-800 focus:outline-none focus:border-indigo-400 focus:ring-2 focus:ring-indigo-100"
+                className="w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-[13px] text-slate-800 focus:outline-none focus:border-indigo-400 focus:ring-2 focus:ring-indigo-100"
               />
             </div>
 
@@ -605,7 +605,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 value={embeddingModel}
                 onChange={(e) => { setEmbeddingModel(e.target.value); formRevision.current += 1; setFeedback(null); setTestLines([]); }}
                 placeholder="选填，留空则不使用语义关联"
-                className="w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-mono text-slate-800 focus:outline-none focus:border-indigo-400 focus:ring-2 focus:ring-indigo-100"
+                className="w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-[13px] text-slate-800 focus:outline-none focus:border-indigo-400 focus:ring-2 focus:ring-indigo-100"
               />
             </div>
 

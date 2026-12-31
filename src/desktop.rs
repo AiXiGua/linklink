@@ -16,7 +16,7 @@ use windows_sys::Win32::System::Threading::{
     CreateEventW, CreateMutexW, OpenEventW, SetEvent, WaitForSingleObject, EVENT_MODIFY_STATE,
     INFINITE,
 };
-use wry::{WebContext, WebViewBuilder};
+use wry::{WebContext, WebViewBuilder, WebViewBuilderExtWindows};
 
 use crate::lifecycle::{self, InstanceDecision, LaunchFlags};
 

@@ -492,6 +492,8 @@ interface PreviewPill {
   start: number;
   root: boolean;
   alpha: number;
+  ox: number;
+  oy: number;
 }
 
 interface PreviewLink {
@@ -1629,15 +1631,16 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
           id: n.id, w: n.pillW, h: n.pillH, font: n.pillFont,
           title: n.pillTitle, leftPad: n.pillLeftPad, glyphR: n.glyphRadius,
           dx: 0, dy: 0, x: n.x, y: n.y, start, root: center, alpha: 1,
+          ox: 0, oy: 0,
         };
       }
-      const h = center ? 36 : 31;
-      const font = center ? '600 13px ' + FONT_FAMILY : '500 12px ' + FONT_FAMILY;
+      const h = center ? 30 : 26;
+      const font = center ? '600 12px ' + FONT_FAMILY : '500 11px ' + FONT_FAMILY;
       const glyphR = center ? 8.6 : 7.6;
       const leftPad = Math.ceil(h / 2 + glyphR + 10);
       const maxW = Math.max(
         110,
-        Math.min(center ? 310 : 265, (canvasSizeRef.current.w - 110) / 3)
+        Math.min(center ? 220 : 176, (canvasSizeRef.current.w - 110) / 3)
       );
       const minW = Math.min(center ? 140 : 120, maxW);
       const ell = ellipsizeToWidth(ctx, n.title, font, Math.max(40, maxW - leftPad - 16));
@@ -1646,6 +1649,7 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
         w: Math.ceil(Math.max(minW, Math.min(maxW, leftPad + ell.width + 16))),
         h, font, title: ell.text, leftPad, glyphR,
         dx: 0, dy: 0, x: 0, y: 0, start, root: center, alpha: 0,
+        ox: 0, oy: 0,
       };
     };
 
@@ -1770,17 +1774,15 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
     const addPreviewNeighbors = (hp: HoverPreview, id: string, now: number, initial: boolean) => {
       const neighbors = previewNeighbors(id, hp.chain);
       const selectedNeighbors = (hp.chain || initial
-        ? neighbors.slice(0, 10)
-        : neighbors.filter((v) => !hp.pills.has(v.node.id)).slice(0, 10));
+        ? neighbors
+        : neighbors.filter((v) => !hp.pills.has(v.node.id)));
       const count = selectedNeighbors.length;
       const stagger = count <= 1 ? 100 : Math.min(100, 900 / (count - 1));
       let index = 0;
       for (const { node, edge } of selectedNeighbors) {
         let pill = hp.pills.get(node.id);
         if (!pill) {
-          if (!hp.chain && hp.pills.size >= 13) continue;
           pill = makePreviewPill(node, false, hp.chain, now + index * stagger);
-          if (!hp.chain && !placePreviewPill(hp, pill, node)) continue;
           hp.pills.set(node.id, pill);
         }
         hp.links.push({
@@ -1792,6 +1794,55 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
           retiredAt: null,
         });
         index++;
+      }
+    };
+
+    const nudgeOverviewPills = (hp: HoverPreview) => {
+      if (hp.chain) return;
+      const pills = [...hp.pills.values()];
+      for (const pill of pills) {
+        pill.ox = 0;
+        pill.oy = 0;
+      }
+      const gapX = 10;
+      const gapY = 8;
+      for (let iter = 0; iter < 24; iter++) {
+        let moved = false;
+        for (let i = 0; i < pills.length; i++) {
+          for (let j = i + 1; j < pills.length; j++) {
+            const a = pills[i];
+            const b = pills[j];
+            const na = nodeMapRef.current.get(a.id);
+            const nb = nodeMapRef.current.get(b.id);
+            if (!na || !nb) continue;
+            const ax = na.x + a.ox;
+            const ay = na.y + a.oy;
+            const bx = nb.x + b.ox;
+            const by = nb.y + b.oy;
+            const overlapX = (a.w + b.w) / 2 + gapX - Math.abs(bx - ax);
+            const overlapY = (a.h + b.h) / 2 + gapY - Math.abs(by - ay);
+            if (overlapX <= 0 || overlapY <= 0) continue;
+            moved = true;
+            const moveA = a.root ? 0 : b.root ? 1 : 0.5;
+            const moveB = a.root ? 1 : b.root ? 0 : 0.5;
+            // Prefer the cheaper vertical separation so wide pills stay near their nodes.
+            if (overlapY <= overlapX + 18) {
+              const dir = by === ay ? (j % 2 === 0 ? 1 : -1) : by > ay ? 1 : -1;
+              a.oy -= dir * overlapY * moveA;
+              b.oy += dir * overlapY * moveB;
+            } else {
+              const dir = bx === ax ? (j % 2 === 0 ? 1 : -1) : bx > ax ? 1 : -1;
+              a.ox -= dir * overlapX * moveA;
+              b.ox += dir * overlapX * moveB;
+            }
+          }
+        }
+        if (!moved) break;
+      }
+      const limit = 110;
+      for (const pill of pills) {
+        pill.ox = Math.max(-limit, Math.min(limit, pill.ox));
+        pill.oy = Math.max(-limit, Math.min(limit, pill.oy));
       }
     };
 
@@ -1814,6 +1865,7 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
             }
           }
           addPreviewNeighbors(preview, id, now, false);
+          nudgeOverviewPills(preview);
         }
         scheduleRenderRef.current();
         return;
@@ -1828,6 +1880,7 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
       const rootPill = makePreviewPill(n, true, chain, now);
       hp.pills.set(id, rootPill);
       addPreviewNeighbors(hp, id, now, true);
+      nudgeOverviewPills(hp);
       preview = hp;
       scheduleRenderRef.current();
     };
@@ -1911,16 +1964,14 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
 
     const hitTestPreviewPill = (wx: number, wy: number): PreviewPill | null => {
       if (!preview || preview.chain) return null;
-      const cam = camRef.current;
-      const sx = (wx - cam.x) * cam.zoom + canvasSizeRef.current.w / 2;
-      const sy = (wy - cam.y) * cam.zoom + canvasSizeRef.current.h / 2;
       const pills = [...preview.pills.values()];
       for (let i = pills.length - 1; i >= 0; i--) {
         const pill = pills[i];
-        if (pill.alpha < 0.15) continue;
+        const n = nodeMapRef.current.get(pill.id);
+        if (!n || pill.alpha < 0.15) continue;
         if (
-          Math.abs(sx - pill.x) <= pill.w / 2 + 3 &&
-          Math.abs(sy - pill.y) <= pill.h / 2 + 3
+          Math.abs(wx - (n.x + pill.ox)) <= pill.w / 2 + 3 &&
+          Math.abs(wy - (n.y + pill.oy)) <= pill.h / 2 + 3
         ) return pill;
       }
       return null;
@@ -2089,12 +2140,20 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
           const chainOpen = Boolean(
             queryRef.current && queryRef.current.nodes.length > 0
           );
+          if (chainOpen && hop === undefined) {
+            // Faded background nodes read as blank space: return to the overview.
+            pendingLabelNodeRef.current = null;
+            openedEdgeRef.current = null;
+            openedNodeRef.current = null;
+            onSelectNodeRef.current(null);
+          } else {
           pendingLabelNodeRef.current =
             chainOpen && hop !== undefined && hop > 0
               ? wasDraggingNode.id
               : null;
           openedEdgeRef.current = null;
           onSelectNodeRef.current(wasDraggingNode);
+          }
         } else {
           const rect = canvas.getBoundingClientRect();
           const sx = e.clientX - rect.left;
@@ -2476,10 +2535,24 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
         const spr = getSprite(n.kind, r, dpr);
         const drawSize = (Math.round(r * 2) / 2 + spr.pad) * 2;
 
-        ctx.save();
-        ctx.globalAlpha = n.alpha;
+        let iconAlpha = n.alpha;
+        if (!hasChain) {
+          for (const hp of hoverPreviews) {
+            if (hp.chain) continue;
+            const pill = hp.pills.get(n.id);
+            if (!pill) continue;
+            const opacity = previewOpacity(hp, now, reduceMotion);
+            const appear = reduceMotion
+              ? 1
+              : previewEase((now - pill.start - (pill.root ? 0 : 300)) / (pill.root ? 320 : 300));
+            iconAlpha *= 1 - appear * opacity;
+          }
+        }
 
-        if ((isHovered || isSelected) && !hasChain) {
+        ctx.save();
+        ctx.globalAlpha = iconAlpha;
+
+        if ((isHovered || isSelected) && !hasChain && iconAlpha > 0.2) {
           const haloColor = th.kinds[n.kind].a;
           const haloR = r * 2.5;
           const hGrad = ctx.createRadialGradient(n.x, n.y, r * 0.5, n.x, n.y, haloR);
@@ -2699,14 +2772,8 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
             y1,
           });
         }
-        const openedEdge = openedEdgeRef.current;
-        const openedNode = openedNodeRef.current;
-        const labelOpened =
-          Boolean(ae) &&
-          ((openedEdge && e.id === openedEdge) ||
-            (openedNode &&
-              (fromNode.id === openedNode || toNode.id === openedNode)));
-        if (reveal > 0.85 && labelOpened) {
+        // Focused chain shows relation descriptions by default, as before.
+        if (ae && reveal > 0.6) {
           edgeLabelCandidates.push({
             id: e.id,
             from: fromNode.id,
@@ -2720,7 +2787,7 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
             text: labelText,
             color: fromG.a,
             priority: hop === 1 ? 2 : 1,
-            isHover: true,
+            isHover: false,
           });
         }
       }
@@ -2870,17 +2937,20 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
             pill.h = n.pillH;
             pill.alpha = opacity;
           } else {
-            pill.x = origin.x + pill.dx;
-            pill.y = origin.y + pill.dy;
+            // Expand at the node's real overview position; a small dodge only separates overlapping pills.
+            const spread = reduceMotion
+              ? 1
+              : previewEase((now - pill.start - (pill.root ? 0 : 300)) / (pill.root ? 320 : 300));
+            pill.x = n.x + pill.ox * spread;
+            pill.y = n.y + pill.oy * spread;
             const appear = reduceMotion
               ? 1
-              : previewEase((now - pill.start - (pill.root ? 0 : 130)) / (pill.root ? 160 : 220));
+              : previewEase((now - pill.start - (pill.root ? 0 : 300)) / (pill.root ? 320 : 300));
             pill.alpha = appear * opacity;
           }
         }
 
         ctx.save();
-        if (!hp.chain) ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
         ctx.lineCap = 'round';
         for (const link of hp.links) {
           const from = hp.pills.get(link.from);
@@ -2888,7 +2958,8 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
           const fromN = nodeMapRef.current.get(link.from);
           const toN = nodeMapRef.current.get(link.to);
           if (!from || !to || !fromN || !toN) continue;
-          let reveal = reduceMotion ? 1 : previewEase((now - link.start) / 190);
+          const lineDelay = hp.chain ? 0 : 180;
+          let reveal = reduceMotion ? 1 : previewEase((now - link.start - lineDelay) / 220);
           if (reveal <= 0.01) continue;
           let linkAlpha = opacity;
           if (link.retiredAt !== null) {
@@ -2897,13 +2968,62 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
             if (linkAlpha <= 0.001) continue;
           }
           reveal *= 1 - exitProgress * 0.75;
-          let { p0, p1 } = previewConnection(from, to);
-          const dx = p1.x - p0.x;
-          const dy = p1.y - p0.y;
-          const dist = Math.hypot(dx, dy) || 1;
-          const curve = Math.min(16, dist * 0.06) / (hp.chain ? Math.max(cam.zoom, 0.3) : 1);
-          let cpx = (p0.x + p1.x) / 2 - (dy / dist) * curve;
-          let cpy = (p0.y + p1.y) / 2 + (dx / dist) * curve;
+          let p0: { x: number; y: number };
+          let p1: { x: number; y: number };
+          let cpx: number;
+          let cpy: number;
+          const realEdge = !hp.chain && link.edgeId
+            ? simEdgesRef.current.find((edge) => edge.id === link.edgeId)
+            : undefined;
+          if (realEdge) {
+            const s = realEdge.sourceNode;
+            const t = realEdge.targetNode;
+            const mx = (s.x + t.x) / 2;
+            const my = (s.y + t.y) / 2;
+            const edx = t.x - s.x;
+            const edy = t.y - s.y;
+            const edist = Math.hypot(edx, edy) || 1;
+            const sameProj = s.projIndex === t.projIndex;
+            const ecurve = realEdge.curveOffset * (sameProj ? 0.85 : 1.15);
+            cpx = mx - (edy / edist) * ecurve;
+            cpy = my + (edx / edist) * ecurve;
+            const forward = link.from === s.id;
+            const aNode = forward ? s : t;
+            const bNode = forward ? t : s;
+            const aPill = forward ? from : to;
+            const bPill = forward ? to : from;
+            const trim = (node: SimNode, pill: PreviewPill, towardX: number, towardY: number) => {
+              const cx = pill.x;
+              const cy = pill.y;
+              const vx = towardX - cx;
+              const vy = towardY - cy;
+              const len = Math.hypot(vx, vy) || 1;
+              const ux = vx / len;
+              const uy = vy / len;
+              const morph = pill.alpha;
+              const hw = (node.radius + (pill.w / 2 - node.radius) * morph);
+              const hh = (node.radius + (pill.h / 2 - node.radius) * morph);
+              const tx = Math.abs(ux) < 1e-4 ? Infinity : hw / Math.abs(ux);
+              const ty = Math.abs(uy) < 1e-4 ? Infinity : hh / Math.abs(uy);
+              const d = Math.min(tx, ty);
+              return { x: cx + ux * d, y: cy + uy * d };
+            };
+            const start = trim(aNode, aPill, cpx, cpy);
+            const end = trim(bNode, bPill, cpx, cpy);
+            // Grow outward from the hovered node (link.from).
+            p0 = start;
+            p1 = end;
+          } else {
+            const conn = previewConnection(from, to);
+            p0 = conn.p0;
+            p1 = conn.p1;
+            const dx = p1.x - p0.x;
+            const dy = p1.y - p0.y;
+            const dist = Math.hypot(dx, dy) || 1;
+            const curve = Math.min(16, dist * 0.06) / (hp.chain ? Math.max(cam.zoom, 0.3) : 1);
+            cpx = (p0.x + p1.x) / 2 - (dy / dist) * curve;
+            cpy = (p0.y + p1.y) / 2 + (dx / dist) * curve;
+          }
           const existing = hp.chain && link.edgeId ? chainGeometry.get(link.edgeId) : undefined;
           if (existing) {
             const start = { x: existing.x0, y: existing.y0 };
@@ -2942,8 +3062,10 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
             const n = nodeMapRef.current.get(pill.id);
             if (!n || pill.alpha <= 0.01) continue;
             const appear = Math.min(1, pill.alpha / Math.max(opacity, 0.001));
-            const scale = 0.88 + 0.12 * appear;
-            const { w, h } = pill;
+            const icon = Math.max(n.radius * 2.1, 14);
+            const w = icon + (pill.w - icon) * appear;
+            const h = icon + (pill.h - icon) * appear;
+            const scale = 1;
             const x = -w / 2;
             const y = -h / 2;
             const kg = th.kinds[n.kind];
@@ -2984,12 +3106,96 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
             ctx.rect(x + pill.leftPad - 1, y + 1, Math.max(10, w - pill.leftPad - 8), h - 2);
             ctx.clip();
             ctx.font = pill.font;
+            ctx.globalAlpha = pill.alpha * Math.max(0, (appear - 0.35) / 0.65);
             ctx.fillStyle = th.chainText;
             ctx.textAlign = 'left';
             ctx.textBaseline = 'middle';
             ctx.fillText(pill.title, x + pill.leftPad, 0.5);
             ctx.restore();
           }
+
+          // Redraw real relation lines in the gaps, so stacked pills do not hide them.
+          ctx.save();
+          ctx.beginPath();
+          ctx.rect(-4000, -4000, 8000, 8000);
+          for (const pill of hp.pills.values()) {
+            if (pill.alpha <= 0.05) continue;
+            const appear = Math.min(1, pill.alpha / Math.max(opacity, 0.001));
+            const n = nodeMapRef.current.get(pill.id);
+            if (!n) continue;
+            const icon = Math.max(n.radius * 2.1, 14);
+            const w = icon + (pill.w - icon) * appear;
+            const h = icon + (pill.h - icon) * appear;
+            ctx.rect(pill.x - w / 2 - 1, pill.y - h / 2 - 1, w + 2, h + 2);
+          }
+          ctx.clip('evenodd');
+          ctx.lineCap = 'round';
+          for (const link of hp.links) {
+            const from = hp.pills.get(link.from);
+            const to = hp.pills.get(link.to);
+            const fromN = nodeMapRef.current.get(link.from);
+            const toN = nodeMapRef.current.get(link.to);
+            if (!from || !to || !fromN || !toN) continue;
+            let reveal = reduceMotion ? 1 : previewEase((now - link.start - 180) / 220);
+            if (reveal <= 0.01) continue;
+            let linkAlpha = opacity;
+            if (link.retiredAt !== null) {
+              if (reduceMotion) continue;
+              linkAlpha *= 1 - previewEase((now - link.retiredAt) / 200);
+              if (linkAlpha <= 0.001) continue;
+            }
+            reveal *= 1 - exitProgress * 0.75;
+            const realEdge = link.edgeId
+              ? simEdgesRef.current.find((edge) => edge.id === link.edgeId)
+              : undefined;
+            if (!realEdge) continue;
+            const sN = realEdge.sourceNode;
+            const tN = realEdge.targetNode;
+            const mx = (sN.x + tN.x) / 2;
+            const my = (sN.y + tN.y) / 2;
+            const edx = tN.x - sN.x;
+            const edy = tN.y - sN.y;
+            const edist = Math.hypot(edx, edy) || 1;
+            const sameProj = sN.projIndex === tN.projIndex;
+            const ecurve = realEdge.curveOffset * (sameProj ? 0.85 : 1.15);
+            const cpx = mx - (edy / edist) * ecurve;
+            const cpy = my + (edx / edist) * ecurve;
+            const forward = link.from === sN.id;
+            const aNode = forward ? sN : tN;
+            const bNode = forward ? tN : sN;
+            const aPill = forward ? from : to;
+            const bPill = forward ? to : from;
+            const trim = (node: SimNode, pill: PreviewPill, towardX: number, towardY: number) => {
+              const cx = pill.x;
+              const cy = pill.y;
+              const vx = towardX - cx;
+              const vy = towardY - cy;
+              const len = Math.hypot(vx, vy) || 1;
+              const ux = vx / len;
+              const uy = vy / len;
+              const morph = pill.alpha;
+              const hw = node.radius + (pill.w / 2 - node.radius) * morph;
+              const hh = node.radius + (pill.h / 2 - node.radius) * morph;
+              const tx = Math.abs(ux) < 1e-4 ? Infinity : hw / Math.abs(ux);
+              const ty = Math.abs(uy) < 1e-4 ? Infinity : hh / Math.abs(uy);
+              const d = Math.min(tx, ty);
+              return { x: cx + ux * d, y: cy + uy * d };
+            };
+            const p0 = trim(aNode, aPill, cpx, cpy);
+            const p1 = trim(bNode, bPill, cpx, cpy);
+            const fromG = th.kinds[fromN.kind];
+            const toG = th.kinds[toN.kind];
+            const grad = ctx.createLinearGradient(p0.x, p0.y, p1.x, p1.y);
+            grad.addColorStop(0, fromG.a);
+            grad.addColorStop(1, toG.b);
+            ctx.strokeStyle = grad;
+            ctx.lineWidth = 2.1;
+            ctx.globalAlpha = linkAlpha * 0.9;
+            if (link.kind === 'supersedes') ctx.setLineDash([6, 4]);
+            strokeQuadPartial(ctx, p0.x, p0.y, cpx, cpy, p1.x, p1.y, reveal);
+            ctx.setLineDash([]);
+          }
+          ctx.restore();
         }
         ctx.restore();
       };

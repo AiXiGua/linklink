@@ -915,20 +915,6 @@ pub struct UpdaterClient {
     routes: Arc<Mutex<Vec<String>>>,
 }
 
-fn native_roots() -> Vec<reqwest::Certificate> {
-    let loaded = rustls_native_certs::load_native_certs();
-    let mut certs = Vec::new();
-    for cert in loaded.certs {
-        let mut check = rustls::RootCertStore::empty();
-        if check.add(cert.clone()).is_ok() {
-            if let Ok(c) = reqwest::Certificate::from_der(cert.as_ref()) {
-                certs.push(c);
-            }
-        }
-    }
-    certs
-}
-
 impl UpdaterClient {
     pub fn new(cfg: &ProxyConfig, timeout_secs: u64, data_dir: Option<&Path>) -> Result<Self, NetError> {
         let resolver = resolve(cfg).map_err(|e| NetError::new("config", e))?;
@@ -940,28 +926,36 @@ impl UpdaterClient {
         use_system_certs: bool,
         timeout_secs: u64,
         data_dir: Option<&Path>,
-        extra_roots: Vec<reqwest::Certificate>,
+        extra_roots: Vec<rustls::pki_types::CertificateDer<'static>>,
     ) -> Result<Self, NetError> {
         let resolver = Arc::new(resolver);
         let r = resolver.clone();
         let proxy = reqwest::Proxy::custom(move |url| {
             r.decide(url).proxy.map(|p| p.connection_url())
         });
-        let mut builder = reqwest::Client::builder()
+        // Only the updater has a system trust toggle. Keep its bundled roots in both modes.
+        let mut roots = rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        if use_system_certs {
+            roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+        }
+        for cert in extra_roots {
+            roots.add(cert).map_err(|e| NetError::new("config", e.to_string()))?;
+        }
+        // Use the same ring provider as reqwest's rustls-tls-native-roots feature.
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let tls = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .map_err(|e| NetError::new("config", e.to_string()))?
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let client = reqwest::Client::builder()
+            .use_preconfigured_tls(tls)
             .user_agent(format!("linklink/{}", env!("CARGO_PKG_VERSION")))
             .timeout(Duration::from_secs(timeout_secs))
             .connect_timeout(Duration::from_secs(timeout_secs.min(15)))
             .redirect(reqwest::redirect::Policy::none())
-            .proxy(proxy);
-        if use_system_certs {
-            for c in native_roots() {
-                builder = builder.add_root_certificate(c);
-            }
-        }
-        for c in extra_roots {
-            builder = builder.add_root_certificate(c);
-        }
-        let client = builder
+            .proxy(proxy)
             .build()
             .map_err(|e| NetError::new("config", format!("初始化 HTTP 客户端失败：{}", sanitize_text(&e.to_string()))))?;
         let secrets = Arc::new(resolver.secrets());
@@ -1725,7 +1719,7 @@ mod integration_tests {
 
     fn client(cfg: &ProxyConfig, dir: &Path, trust: bool, timeout: u64) -> UpdaterClient {
         let roots = if trust {
-            vec![reqwest::Certificate::from_der(CA).unwrap()]
+            vec![rustls::pki_types::CertificateDer::from(CA)]
         } else {
             vec![]
         };

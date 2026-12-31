@@ -16,7 +16,7 @@ mime_guess = "2"
 percent-encoding = "2"
 redb = "2.4"
 regex = "1.11"
-reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls", "socks"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls-native-roots", "socks"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 rust-embed = "8.7"
 rustls = { version = "0.23", default-features = false, features = ["std"] }
@@ -32,6 +32,8 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ulid = "1.2"
 url = "2"
 urlencoding = "2.1"
+# Keep bundled roots for the updater's separate system trust toggle.
+webpki-roots = "1"
 
 [target.'cfg(windows)'.dependencies]
 rfd = { version = "0.18", default-features = false }

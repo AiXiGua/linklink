@@ -401,6 +401,81 @@ function hashStr(s: string): number {
   return (h >>> 0) / 4294967295;
 }
 
+function quadPoint(
+  x0: number,
+  y0: number,
+  cpx: number,
+  cpy: number,
+  x1: number,
+  y1: number,
+  t: number
+) {
+  const inv = 1 - t;
+  return {
+    x: inv * inv * x0 + 2 * inv * t * cpx + t * t * x1,
+    y: inv * inv * y0 + 2 * inv * t * cpy + t * t * y1,
+  };
+}
+
+function strokeQuadPartial(
+  ctx: CanvasRenderingContext2D,
+  x0: number,
+  y0: number,
+  cpx: number,
+  cpy: number,
+  x1: number,
+  y1: number,
+  progress: number,
+  fromEnd = false
+) {
+  const p = Math.max(0, Math.min(1, progress));
+  ctx.beginPath();
+  if (p >= 0.999) {
+    ctx.moveTo(x0, y0);
+    ctx.quadraticCurveTo(cpx, cpy, x1, y1);
+    ctx.stroke();
+    return;
+  }
+  const steps = 16;
+  const startT = fromEnd ? 1 : 0;
+  const start = quadPoint(x0, y0, cpx, cpy, x1, y1, startT);
+  ctx.moveTo(start.x, start.y);
+  for (let i = 1; i <= steps; i++) {
+    const t = fromEnd ? 1 - (p * i) / steps : (p * i) / steps;
+    const pt = quadPoint(x0, y0, cpx, cpy, x1, y1, t);
+    ctx.lineTo(pt.x, pt.y);
+  }
+  ctx.stroke();
+}
+
+function distToQuad(
+  px: number,
+  py: number,
+  x0: number,
+  y0: number,
+  cpx: number,
+  cpy: number,
+  x1: number,
+  y1: number
+) {
+  let best = Infinity;
+  let prev = { x: x0, y: y0 };
+  for (let i = 1; i <= 18; i++) {
+    const pt = quadPoint(x0, y0, cpx, cpy, x1, y1, i / 18);
+    const dx = pt.x - prev.x;
+    const dy = pt.y - prev.y;
+    const len2 = dx * dx + dy * dy || 1;
+    let u = ((px - prev.x) * dx + (py - prev.y) * dy) / len2;
+    u = Math.max(0, Math.min(1, u));
+    const qx = prev.x + dx * u;
+    const qy = prev.y + dy * u;
+    const d = Math.hypot(px - qx, py - qy);
+    if (d < best) best = d;
+    prev = pt;
+  }
+  return best;
+}
+
 function graphStructureKey(graph: GraphData): string {
   const nIds = graph.nodes.map((n) => n.id).sort().join(',');
   const eIds = graph.edges.map((e) => JSON.stringify([e.id, e.source, e.target, e.label, e.weight, e.semantic?.relation?.kind])).sort().join(',');
@@ -471,6 +546,26 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
   const chainLayoutRef = useRef<ChainLayoutMode>(chainLayout);
   const pausedRef = useRef<boolean>(paused);
   const chainStartTimeRef = useRef<number>(0);
+  const openedEdgeRef = useRef<string | null>(null);
+  const openedNodeRef = useRef<string | null>(null);
+  const pendingLabelNodeRef = useRef<string | null>(null);
+  const hoverEdgeRef = useRef<string | null>(null);
+  const pointerScreenRef = useRef({ x: 0, y: 0 });
+  const chainEdgeHitsRef = useRef<
+    Array<{
+      id: string;
+      from: string;
+      to: string;
+      text: string;
+      color: string;
+      x0: number;
+      y0: number;
+      cpx: number;
+      cpy: number;
+      x1: number;
+      y1: number;
+    }>
+  >([]);
   const scheduleRenderRef = useRef<() => void>(() => {});
   const canvasSizeRef = useRef<{ w: number; h: number }>({ w: 0, h: 0 });
   const fontGenRef = useRef<number>(0);
@@ -917,6 +1012,19 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
   useEffect(() => {
     queryRef.current = queryResult;
     chainStartTimeRef.current = performance.now();
+    const pendingLabel = pendingLabelNodeRef.current;
+    pendingLabelNodeRef.current = null;
+    openedEdgeRef.current = null;
+    hoverEdgeRef.current = null;
+    if (
+      pendingLabel &&
+      queryResult &&
+      queryResult.seeds.includes(pendingLabel)
+    ) {
+      openedNodeRef.current = pendingLabel;
+    } else {
+      openedNodeRef.current = null;
+    }
     const hopMap = new Map<string, number>();
     const seedOrder = new Map<string, number>();
     const activeEdgeMap = new Map<
@@ -1421,10 +1529,33 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
         return;
       }
 
+      pointerScreenRef.current = { x: sx, y: sy };
       const world = screenToWorld(sx, sy);
       const hit = hitTestNode(world.x, world.y);
       hoverIdRef.current = hit ? hit.id : null;
-      canvas.style.cursor = hit ? 'pointer' : 'grab';
+      let edgeHit: string | null = null;
+      if (!hit && queryRef.current && queryRef.current.nodes.length > 0) {
+        const thresh = 8 / Math.max(cam.zoom, 0.2);
+        let best = thresh;
+        for (const edge of chainEdgeHitsRef.current) {
+          const d = distToQuad(
+            world.x,
+            world.y,
+            edge.x0,
+            edge.y0,
+            edge.cpx,
+            edge.cpy,
+            edge.x1,
+            edge.y1
+          );
+          if (d < best) {
+            best = d;
+            edgeHit = edge.id;
+          }
+        }
+      }
+      hoverEdgeRef.current = edgeHit;
+      canvas.style.cursor = hit || edgeHit ? 'pointer' : 'grab';
     };
 
     const onPointerUp = (e: PointerEvent) => {
@@ -1439,9 +1570,51 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
 
       if (!movedDuringDragRef.current) {
         if (wasDraggingNode) {
+          const hop = queryDerivedRef.current.hopMap.get(wasDraggingNode.id);
+          const chainOpen = Boolean(
+            queryRef.current && queryRef.current.nodes.length > 0
+          );
+          pendingLabelNodeRef.current =
+            chainOpen && hop !== undefined && hop > 0
+              ? wasDraggingNode.id
+              : null;
+          openedEdgeRef.current = null;
           onSelectNodeRef.current(wasDraggingNode);
         } else {
-          onSelectNodeRef.current(null);
+          const rect = canvas.getBoundingClientRect();
+          const sx = e.clientX - rect.left;
+          const sy = e.clientY - rect.top;
+          const world = screenToWorld(sx, sy);
+          let edgeId: string | null = null;
+          if (queryRef.current && queryRef.current.nodes.length > 0) {
+            const thresh = 8 / Math.max(camRef.current.zoom, 0.2);
+            let best = thresh;
+            for (const edge of chainEdgeHitsRef.current) {
+              const d = distToQuad(
+                world.x,
+                world.y,
+                edge.x0,
+                edge.y0,
+                edge.cpx,
+                edge.cpy,
+                edge.x1,
+                edge.y1
+              );
+              if (d < best) {
+                best = d;
+                edgeId = edge.id;
+              }
+            }
+          }
+          if (edgeId) {
+            openedEdgeRef.current =
+              openedEdgeRef.current === edgeId ? null : edgeId;
+            openedNodeRef.current = null;
+          } else {
+            openedEdgeRef.current = null;
+            openedNodeRef.current = null;
+            onSelectNodeRef.current(null);
+          }
         }
       }
     };
@@ -1458,11 +1631,13 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
     };
     const wrapPointerMove = (e: PointerEvent) => {
       const prevHover = hoverIdRef.current;
+      const prevEdge = hoverEdgeRef.current;
       onPointerMove(e);
       if (
         isPanningRef.current ||
         dragNodeRef.current !== null ||
-        hoverIdRef.current !== prevHover
+        hoverIdRef.current !== prevHover ||
+        hoverEdgeRef.current !== prevEdge
       ) {
         scheduleRender();
       }
@@ -1807,6 +1982,32 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
         }
       }
 
+      const relatedOrder = new Map<string, number>();
+      if (qr && hasChain) {
+        const related = [...qr.nodes]
+          .filter((qn) => qn.hop > 0)
+          .sort(
+            (a, b) =>
+              a.hop - b.hop ||
+              (seedOrder.get(a.id) ?? 99) - (seedOrder.get(b.id) ?? 99) ||
+              a.id.localeCompare(b.id)
+          );
+        related.forEach((qn, i) => relatedOrder.set(qn.id, i));
+      }
+      const relatedCount = relatedOrder.size;
+      const stagger =
+        relatedCount <= 1
+          ? 100
+          : Math.min(110, Math.max(36, 980 / (relatedCount - 1)));
+      const lineDur = 190;
+      const pillLag = 130;
+      const pillDur = 220;
+      const sequenceEnd =
+        relatedCount === 0
+          ? 220
+          : (relatedCount - 1) * stagger + pillLag + pillDur;
+      const easeOut = (t: number) => 1 - Math.pow(1 - Math.max(0, Math.min(1, t)), 3);
+
       // 5. Active Chain & Hovered Edges (refined thin 2.0-2.6px core + soft glow)
       const edgeLabelCandidates: Array<{
         x0: number;
@@ -1819,7 +2020,11 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
         color: string;
         priority: number;
         isHover: boolean;
+        id: string;
+        from: string;
+        to: string;
       }> = [];
+      chainEdgeHitsRef.current = [];
 
       for (const e of edges) {
         const ae = activeEdgeMap.get(e.id);
@@ -1872,10 +2077,19 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
         const cpy = sameCol ? my : my + (dx / dist) * curve;
 
         const hop = ae ? ae.hop : 1;
-        const edgeDelay = hop === 1 ? 120 : 360;
-        const reveal = ae
-          ? Math.min(Math.max((elapsed - edgeDelay) / 300, 0), 1)
-          : 1;
+        const growFromEnd = Boolean(
+          ae && (hopMap.get(fromNode.id) ?? 0) > (hopMap.get(toNode.id) ?? 0)
+        );
+        let reveal = 1;
+        if (ae) {
+          const childId =
+            (hopMap.get(ae.to) ?? 0) === 0 ? ae.from : ae.to;
+          const idx = relatedOrder.get(childId) ?? 0;
+          const lineStart = idx * stagger;
+          reveal = reduceMotion
+            ? 1
+            : easeOut((elapsed - lineStart) / lineDur);
+        }
         if (reveal <= 0.01) continue;
 
         const fromG = th.kinds[fromNode.kind];
@@ -1890,28 +2104,22 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
         ctx.lineCap = 'round';
 
         if (ae) {
-          ctx.beginPath();
-          ctx.moveTo(x0, y0);
-          ctx.quadraticCurveTo(cpx, cpy, x1, y1);
           ctx.strokeStyle = hexA(fromG.a, th.dark ? 0.18 : 0.10);
           ctx.lineWidth = coreW * 3.2;
-          ctx.globalAlpha = reveal;
-          ctx.stroke();
+          ctx.globalAlpha = Math.min(1, reveal * 1.15);
+          strokeQuadPartial(ctx, x0, y0, cpx, cpy, x1, y1, reveal, growFromEnd);
         }
 
-        ctx.beginPath();
-        ctx.moveTo(x0, y0);
-        ctx.quadraticCurveTo(cpx, cpy, x1, y1);
         if (e.kind === 'supersedes') ctx.setLineDash([6, 4]);
         ctx.strokeStyle = band;
         ctx.lineWidth = coreW;
-        ctx.globalAlpha = (ae ? (hop === 2 ? 0.78 : 0.94) : 0.75) * reveal;
-        ctx.stroke();
+        ctx.globalAlpha = ae ? (hop === 2 ? 0.78 : 0.94) : 0.75;
+        strokeQuadPartial(ctx, x0, y0, cpx, cpy, x1, y1, reveal, growFromEnd);
         ctx.setLineDash([]);
 
-        if (ae && reveal > 0.35 && !reduceMotion) {
+        if (ae && reveal > 0.98 && !reduceMotion) {
           const period = hop === 1 ? 2100 : 2600;
-          const t = ((elapsed - edgeDelay) % period) / period;
+          const t = (elapsed % period) / period;
           const inv = 1 - t;
           const px = inv * inv * x0 + 2 * inv * t * cpx + t * t * x1;
           const py = inv * inv * y0 + 2 * inv * t * cpy + t * t * y1;
@@ -1934,26 +2142,48 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
         }
         ctx.restore();
 
-        const isHoveredChainEdge =
-          Boolean(hoverId) &&
-          (fromNode.id === hoverId || toNode.id === hoverId);
-        if (
-          reveal > 0.6 &&
-          (hop === 1 || hop === 2 || isHoverEdge || isHoveredChainEdge)
-        ) {
+        const labelText = e.semantic?.relation
+          ? `未核实 · ${{ depends_on: '依赖', solves: '解决', supports: '支持' }[e.semantic.relation.kind]}`
+          : e.semantic
+          ? `推断 · ${e.semantic.concept}`
+          : e.label;
+        if (ae && reveal > 0.2) {
+          chainEdgeHitsRef.current.push({
+            id: e.id,
+            from: fromNode.id,
+            to: toNode.id,
+            text: labelText,
+            color: fromG.a,
+            x0,
+            y0,
+            cpx,
+            cpy,
+            x1,
+            y1,
+          });
+        }
+        const openedEdge = openedEdgeRef.current;
+        const openedNode = openedNodeRef.current;
+        const labelOpened =
+          Boolean(ae) &&
+          ((openedEdge && e.id === openedEdge) ||
+            (openedNode &&
+              (fromNode.id === openedNode || toNode.id === openedNode)));
+        if (reveal > 0.85 && labelOpened) {
           edgeLabelCandidates.push({
+            id: e.id,
+            from: fromNode.id,
+            to: toNode.id,
             x0,
             y0,
             x1,
             y1,
             cpx,
             cpy,
-            text: e.semantic?.relation
-              ? `未核实 · ${{ depends_on: '依赖', solves: '解决', supports: '支持' }[e.semantic.relation.kind]}`
-              : e.semantic ? `推断 · ${e.semantic.concept}` : e.label,
+            text: labelText,
             color: fromG.a,
-            priority: isHoveredChainEdge || isHoverEdge ? 3 : hop === 1 ? 2 : 1,
-            isHover: Boolean(isHoverEdge || isHoveredChainEdge),
+            priority: hop === 1 ? 2 : 1,
+            isHover: true,
           });
         }
       }
@@ -1977,15 +2207,17 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
 
       const chainReveal = (n: SimNode) => {
         const hop = hopMap.get(n.id) ?? 2;
-        const delay =
-          hop === 0 ? (seedOrder.get(n.id) ?? 0) * 90 : hop === 1 ? 240 : 460;
+        if (reduceMotion) {
+          return { hop, localT: 1000, ease: 1 };
+        }
+        if (hop === 0) {
+          const localT = elapsed;
+          return { hop, localT, ease: easeOut(localT / 180) };
+        }
+        const idx = relatedOrder.get(n.id) ?? 0;
+        const delay = idx * stagger + pillLag;
         const localT = Math.max(0, elapsed - delay);
-        const reveal = Math.min(localT / 260, 1);
-        return {
-          hop,
-          localT,
-          ease: 1 - Math.pow(1 - reveal, 3),
-        };
+        return { hop, localT, ease: easeOut(localT / pillDur) };
       };
 
       // 7. Edge Reason Labels (midpoint offset along normal; collision-checked against all pills/nodes)
@@ -2108,20 +2340,55 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
           ctx.scale(scale, scale);
           ctx.globalAlpha = ease;
 
-          if (hop === 0 && localT < 800 && !reduceMotion) {
-            const prog = localT / 800;
-            const pad = 4 + prog * 18;
-            drawRoundedRect(
-              ctx,
-              x - pad,
-              y - pad * 0.6,
-              w + pad * 2,
-              h + pad * 1.2,
-              radius + pad * 0.6
-            );
-            ctx.strokeStyle = hexA(kg.a, (1 - prog) * 0.36);
-            ctx.lineWidth = 1.5;
+          if (hop === 0) {
+            const flow = reduceMotion ? 0.15 : (now / 2400) % 1;
+            const angle = flow * Math.PI * 2;
+            const glowPad = 3.2;
+            const gx0 = x - glowPad;
+            const gy0 = y - glowPad;
+            const gw = w + glowPad * 2;
+            const gh = h + glowPad * 2;
+            const gr = radius + glowPad;
+            let border: CanvasGradient;
+            if (typeof ctx.createConicGradient === 'function') {
+              const cg = ctx.createConicGradient(angle, 0, 0);
+              cg.addColorStop(0, hexA(th.accentA, 0.15));
+              cg.addColorStop(0.18, th.accentA);
+              cg.addColorStop(0.36, th.accentB);
+              cg.addColorStop(0.5, th.dark ? '#F4F6FF' : '#FFFFFF');
+              cg.addColorStop(0.64, th.accentB);
+              cg.addColorStop(0.82, th.accentA);
+              cg.addColorStop(1, hexA(th.accentA, 0.15));
+              border = cg;
+            } else {
+              const lg = ctx.createLinearGradient(
+                Math.cos(angle) * w,
+                Math.sin(angle) * h,
+                -Math.cos(angle) * w,
+                -Math.sin(angle) * h
+              );
+              lg.addColorStop(0, th.accentA);
+              lg.addColorStop(0.5, th.accentB);
+              lg.addColorStop(1, th.accentA);
+              border = lg;
+            }
+            ctx.save();
+            drawRoundedRect(ctx, gx0 - 5, gy0 - 5, gw + 10, gh + 10, gr + 5);
+            ctx.strokeStyle = border;
+            ctx.globalAlpha = ease * (th.dark ? 0.34 : 0.22);
+            ctx.lineWidth = 12;
             ctx.stroke();
+            drawRoundedRect(ctx, gx0 - 2, gy0 - 2, gw + 4, gh + 4, gr + 2);
+            ctx.strokeStyle = border;
+            ctx.globalAlpha = ease * (th.dark ? 0.55 : 0.38);
+            ctx.lineWidth = 5.5;
+            ctx.stroke();
+            drawRoundedRect(ctx, gx0, gy0, gw, gh, gr);
+            ctx.strokeStyle = border;
+            ctx.globalAlpha = ease * (th.dark ? 1 : 0.96);
+            ctx.lineWidth = 2.6;
+            ctx.stroke();
+            ctx.restore();
           }
 
           if (!th.dark) {
@@ -2218,6 +2485,60 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
         ctx.textBaseline = 'middle';
         ctx.fillText(n.title, tx + pw / 2, ty + ph / 2 + 0.5);
         ctx.restore();
+      }
+
+      // 8c. Light relation tooltip on hover, without pinning the label open.
+      if (hasChain) {
+        const hoverEdgeId = hoverEdgeRef.current;
+        let tipText = '';
+        let tipColor = th.accentA;
+        if (hoverEdgeId && hoverEdgeId !== openedEdgeRef.current) {
+          const hit = chainEdgeHitsRef.current.find((edge) => edge.id === hoverEdgeId);
+          if (hit) {
+            tipText = hit.text;
+            tipColor = hit.color;
+          }
+        } else if (
+          hoverId &&
+          hoverId !== openedNodeRef.current &&
+          (hopMap.get(hoverId) ?? 0) > 0
+        ) {
+          const labels = chainEdgeHitsRef.current
+            .filter((edge) => edge.from === hoverId || edge.to === hoverId)
+            .map((edge) => edge.text);
+          if (labels.length > 0) {
+            tipText = labels.slice(0, 2).join(' · ');
+            tipColor = chainEdgeHitsRef.current.find(
+              (edge) => edge.from === hoverId || edge.to === hoverId
+            )?.color || th.accentA;
+          }
+        }
+        if (tipText) {
+          const font = '500 11px ' + FONT_FAMILY;
+          ctx.font = font;
+          const ell = ellipsizeToWidth(ctx, tipText, font, 220);
+          const pw = Math.ceil(ell.width + 16);
+          const ph = 20;
+          let tx = pointerScreenRef.current.x + 14;
+          let ty = pointerScreenRef.current.y + 16;
+          ctx.save();
+          ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+          if (tx + pw > W - 8) tx = pointerScreenRef.current.x - pw - 12;
+          if (ty + ph > H - 8) ty = pointerScreenRef.current.y - ph - 10;
+          drawRoundedRect(ctx, tx, ty, pw, ph, ph / 2);
+          ctx.fillStyle = th.chainLabelBg;
+          ctx.globalAlpha = 0.94;
+          ctx.fill();
+          ctx.strokeStyle = hexA(tipColor, 0.45);
+          ctx.lineWidth = 1;
+          ctx.stroke();
+          ctx.globalAlpha = 1;
+          ctx.fillStyle = th.text2;
+          ctx.textAlign = 'center';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(ell.text, tx + pw / 2, ty + ph / 2);
+          ctx.restore();
+        }
       }
 
       // 9. Overview Key Labels (cached layout; recomputed only when structure/hover/filter/zoomBucket changes)
@@ -2385,6 +2706,8 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
 
       // Demand-driven rAF: stop completely when settled (0% idle CPU)
       const needsChainPulse = hasChain && !reduceMotion && !pausedRef.current;
+      const needsReveal =
+        hasChain && !reduceMotion && elapsed < sequenceEnd + 40;
       const needsBackdropFade = prevBackdropRef.current !== null;
       if (animating || needsBackdropFade || needsChainPulse) {
         rafId = requestAnimationFrame(render);

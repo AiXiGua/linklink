@@ -1,9 +1,8 @@
-//! Read-only transcript queries. One redb snapshot per page, no model calls or
-//! persistent copy of transcript text. Only user and assistant turns are visible.
+//! Read-only history, one redb snapshot per page. Only user and assistant turns are visible.
 use super::{Message, Session, Store, MESSAGES, SESSIONS};
 use crate::redact::redact;
-use redb::ReadableTable;
-use regex::RegexBuilder;
+#[path = "history_search.rs"]
+mod search;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -15,14 +14,7 @@ use serde_json::{json, Value};
     deny_unknown_fields
 )]
 pub enum Query {
-    SessionSearch {
-        query: String,
-        project: Option<String>,
-        source: Option<String>,
-        #[serde(default)]
-        offset: usize,
-        limit: Option<usize>,
-    },
+    SessionSearch(search::Search),
     SessionRead {
         session_id: String,
         project: Option<String>,
@@ -83,105 +75,39 @@ fn visit_messages(
 }
 
 impl Query {
-    pub fn execute(self, store: &Store) -> Result<Value, Error> {
-        let (project, limit) = match &self {
-            Self::SessionSearch { project, limit, .. }
-            | Self::SessionRead { project, limit, .. } => (project.as_deref(), limit.unwrap_or(8)),
-        };
-        if !(1..=20).contains(&limit) || project.is_some_and(|p| p.trim().is_empty()) {
-            return Err(Error::Invalid);
+    pub fn embedding_text(&self) -> Result<Option<String>, Error> {
+        if let Self::SessionSearch(search) = self {
+            search.validate()?;
+            return Ok(search.vector_text());
         }
+        Ok(None)
+    }
+
+    pub fn execute(
+        self,
+        store: &Store,
+        vector: Option<&crate::vectors::Query>,
+    ) -> Result<Value, Error> {
         let tx = store.db.begin_read().map_err(|_| Error::Database)?;
-        let sessions = tx.open_table(SESSIONS).map_err(|_| Error::Database)?;
-        let mut items = Vec::new();
         match &self {
-            Self::SessionSearch {
-                query,
-                source,
-                offset,
-                ..
-            } => {
-                let q = query.trim();
-                if q.is_empty()
-                    || query.chars().count() > 128
-                    || source.as_ref().is_some_and(|s| s.trim().is_empty())
-                {
-                    return Err(Error::Invalid);
-                }
-                let pattern = RegexBuilder::new(&regex::escape(q))
-                    .case_insensitive(true)
-                    .build()
-                    .map_err(|_| Error::Invalid)?;
-                let mut candidates = Vec::new();
-                for row in sessions.iter().map_err(|_| Error::Database)? {
-                    let (_, bytes) = row.map_err(|_| Error::Database)?;
-                    let s: Session =
-                        serde_json::from_slice(bytes.value()).map_err(|_| Error::Database)?;
-                    if visible(&s, project) && source.as_ref().is_none_or(|src| *src == s.source) {
-                        candidates.push(s);
-                    }
-                }
-                candidates
-                    .sort_unstable_by(|a, b| b.updated_at.cmp(&a.updated_at).then(a.id.cmp(&b.id)));
-                let mut skipped = 0;
-                let mut has_more = false;
-                for s in candidates {
-                    let mut accept = |field: &str, text: &str, turn: Option<(usize, &Message)>| {
-                        // Most turns do not match. Avoid running every redaction
-                        // regex on those, then verify hits against the safe text.
-                        if !pattern.is_match(text) {
-                            return true;
-                        }
-                        let clean = redact(text);
-                        let Some(found) = pattern.find(&clean) else {
-                            return true;
-                        };
-                        if skipped < *offset {
-                            skipped += 1;
-                            return true;
-                        }
-                        if items.len() == limit {
-                            has_more = true;
-                            return false;
-                        }
-                        let start = clean[..found.start()].chars().count().saturating_sub(60);
-                        let mut hit = metadata(&s);
-                        hit["field"] = json!(field);
-                        hit["snippet"] =
-                            json!(clean.chars().skip(start).take(260).collect::<String>());
-                        if let Some((index, m)) = turn {
-                            hit["role"] = json!(m.role);
-                            hit["message_id"] = json!(m.id);
-                            hit["created_at"] = json!(m.created_at);
-                            hit["offset"] = json!(index);
-                            hit["char_offset"] = json!(start);
-                        }
-                        items.push(hit);
-                        true
-                    };
-                    if !accept("title", &s.title, None) || !accept("summary", &s.summary, None) {
-                        break;
-                    }
-                    visit_messages(&tx, &s.id, |i, m| {
-                        accept("message", &m.content, Some((i, &m)))
-                    })?;
-                    if has_more {
-                        break;
-                    }
-                }
-                Ok(
-                    json!({"items":items,"next_offset":has_more.then(||offset.saturating_add(limit))}),
-                )
-            }
+            Self::SessionSearch(search) => search.search(&tx, vector),
             Self::SessionRead {
                 session_id,
                 offset,
                 char_offset,
-                ..
+                project,
+                limit,
             } => {
-                if session_id.trim().is_empty() {
+                let mut items = Vec::new();
+                let limit = limit.unwrap_or(8);
+                let project = project.as_deref();
+                if !(1..=20).contains(&limit)
+                    || project.is_some_and(|p| p.trim().is_empty())
+                    || session_id.trim().is_empty()
+                {
                     return Err(Error::Invalid);
                 }
+                let sessions = tx.open_table(SESSIONS).map_err(|_| Error::Database)?;
                 let bytes = sessions
                     .get(session_id.as_str())
                     .map_err(|_| Error::Database)?
@@ -226,6 +152,11 @@ impl Query {
                     return Err(Error::Invalid);
                 }
                 let mut session = metadata(&s);
+                let labels = search::linked(&tx, Some(&s.project), Some(&s.id))?;
+                search::classify(
+                    &mut session,
+                    labels.get(&s.id).map(Vec::as_slice).unwrap_or_default(),
+                );
                 session["summary"] =
                     json!(redact(&s.summary).chars().take(1000).collect::<String>());
                 Ok(json!({"session":session,"items":items,"next":next}))
@@ -240,7 +171,7 @@ mod tests {
 
     fn execute(store: &Store, name: &str, args: Value) -> Value {
         let query: Query = serde_json::from_value(json!({"tool":name,"arguments":args})).unwrap();
-        query.execute(store).unwrap()
+        query.execute(store, None).unwrap()
     }
 
     #[test]

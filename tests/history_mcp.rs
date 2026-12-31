@@ -162,4 +162,83 @@ async fn read_only_history_is_scoped_and_searches_unextracted_turns() {
     for denied in &responses[6..] {
         assert_eq!(denied["isError"], true, "{denied}");
     }
+
+    // Multiple active notes may classify one session, but a kind and a tag
+    // must be supported by the same eligible note.
+    for (kind, tag, project) in [
+        ("pitfall", "network", "alpha"),
+        ("decision", "design", "alpha"),
+        ("todo", "other", "beta"),
+    ] {
+        http.post(format!("{base}/memories"))
+            .json(&json!({
+                "source_session_id":"s","project":project,"kind":kind,
+                "title":"记录","content":"分类测试","tags":[tag]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+    }
+    for text in ["TQ-43170", "EADDRINUSE"] {
+        http.post(format!("{base}/ingest"))
+            .json(&json!({
+                "event":"assistant_text","content":text,"session_id":"s"
+            }))
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap();
+    }
+    let out = rpc(
+        command(),
+        &["--history-only", "--project", "alpha"],
+        vec![
+            call(
+                "session_search",
+                json!({"query":"端口被占用","kind":"pitfall","tag":"NETWORK"}),
+            ),
+            call(
+                "session_search",
+                json!({"query":"端口被占用","mode":"literal"}),
+            ),
+            call("session_search", json!({"kind":"decision","tag":"network"})),
+            call("session_search", json!({"kind":"decision"})),
+            call("session_search", json!({"kind":"unclassified"})),
+            call("session_read", json!({"session_id":"s"})),
+            call("session_search", json!({"query":"TQ-4317"})),
+            call("session_search", json!({"kind":"unsupported"})),
+            call(
+                "session_search",
+                json!({"query":"端口被占用","min_similarity":0.1}),
+            ),
+            call("session_search", json!({"query":"端口被占用","embed":true})),
+        ],
+    );
+    let data = |i: usize| &out[i]["structuredContent"];
+    assert_eq!(data(0)["items"][0]["match"], "concept");
+    assert_eq!(data(0)["items"][0]["snippet"], "EADDRINUSE");
+    assert_eq!(data(0)["embedding_used"], false);
+    assert_eq!(
+        data(0)["session_counts_by_kind"],
+        json!({"decision":1,"pitfall":1})
+    );
+    for i in [1, 2, 4] {
+        assert_eq!(data(i)["total_hits"], 0);
+    }
+    assert_eq!(data(3)["total_hits"], 1);
+    assert_eq!(
+        data(5)["session"]["session_kinds"],
+        json!(["decision", "pitfall"])
+    );
+    assert_eq!(
+        data(5)["session"]["session_tags"],
+        json!(["design", "network"])
+    );
+    assert_eq!(data(6)["total_hits"], 1);
+    for denied in &out[7..] {
+        assert_eq!(denied["isError"], true);
+    }
 }

@@ -12,7 +12,7 @@ const INDEX: &str = "Index builder creates the required index";
 const CN: &str = "掉线后补拉权威快照";
 const EN: &str = "Reconcile with a fresh snapshot after reconnect";
 
-fn mem(id: &str, title: &str, project: &str) -> Memory {
+pub(super) fn mem(id: &str, title: &str, project: &str) -> Memory {
     Memory {
         id: id.into(),
         kind: MemoryKind::Decision,
@@ -29,7 +29,7 @@ fn mem(id: &str, title: &str, project: &str) -> Memory {
         history: vec![],
     }
 }
-fn runtime(url: &str, model: &str, queries: bool, judge: bool) -> Runtime {
+pub(super) fn runtime(url: &str, model: &str, queries: bool, judge: bool) -> Runtime {
     Runtime::new(Provider::configure(|k| {
         match k {
             "URL" => url,
@@ -169,7 +169,7 @@ fn configuration_and_dimensions_fail_closed() {
 }
 
 type Calls = Arc<Mutex<Vec<Value>>>;
-async fn mock() -> (String, Calls) {
+pub(super) async fn mock() -> (String, Calls) {
     let calls: Calls = Default::default();
     let embeddings = calls.clone();
     let chat = calls.clone();

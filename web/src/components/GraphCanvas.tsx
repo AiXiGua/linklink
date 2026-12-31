@@ -1,5 +1,6 @@
 import React, { useEffect, useRef } from 'react';
 import {
+  EdgeKind,
   GraphData,
   GraphEdge,
   GraphNode,
@@ -476,6 +477,141 @@ function distToQuad(
   return best;
 }
 
+interface PreviewPill {
+  id: string;
+  w: number;
+  h: number;
+  font: string;
+  title: string;
+  leftPad: number;
+  glyphR: number;
+  dx: number;
+  dy: number;
+  x: number;
+  y: number;
+  start: number;
+  root: boolean;
+  alpha: number;
+}
+
+interface PreviewLink {
+  edgeId?: string;
+  from: string;
+  to: string;
+  kind: EdgeKind;
+  start: number;
+  retiredAt: number | null;
+}
+
+interface HoverPreview {
+  root: string;
+  chain: boolean;
+  started: number;
+  glow: string;
+  prevGlow: string | null;
+  glowAt: number;
+  pills: Map<string, PreviewPill>;
+  links: PreviewLink[];
+  exitAt: number | null;
+}
+
+const previewEase = (t: number) =>
+  1 - Math.pow(1 - Math.max(0, Math.min(1, t)), 3);
+
+function previewOpacity(p: HoverPreview, now: number, reduced: boolean): number {
+  if (p.exitAt === null) return 1;
+  if (reduced) return 0;
+  return 1 - previewEase((now - p.exitAt) / 200);
+}
+
+function previewGlow(p: HoverPreview, id: string, now: number, reduced: boolean): number {
+  const t = reduced ? 1 : previewEase((now - p.glowAt) / 160);
+  if (p.glow === id) return t;
+  if (p.prevGlow === id) return 1 - t;
+  return 0;
+}
+
+function drawFlowingPillGlow(
+  ctx: CanvasRenderingContext2D,
+  th: CanvasTheme,
+  w: number,
+  h: number,
+  now: number,
+  reduceMotion: boolean,
+  ease: number
+) {
+  const x = -w / 2;
+  const y = -h / 2;
+  const radius = h / 2;
+  const flow = reduceMotion ? 0.15 : (now / 2400) % 1;
+  const angle = flow * Math.PI * 2;
+  const glowPad = 3.2;
+  const gx0 = x - glowPad;
+  const gy0 = y - glowPad;
+  const gw = w + glowPad * 2;
+  const gh = h + glowPad * 2;
+  const gr = radius + glowPad;
+  let border: CanvasGradient;
+  if (typeof ctx.createConicGradient === 'function') {
+    const cg = ctx.createConicGradient(angle, 0, 0);
+    cg.addColorStop(0, hexA(th.accentA, 0.15));
+    cg.addColorStop(0.18, th.accentA);
+    cg.addColorStop(0.36, th.accentB);
+    cg.addColorStop(0.5, th.dark ? '#F4F6FF' : '#FFFFFF');
+    cg.addColorStop(0.64, th.accentB);
+    cg.addColorStop(0.82, th.accentA);
+    cg.addColorStop(1, hexA(th.accentA, 0.15));
+    border = cg;
+  } else {
+    const lg = ctx.createLinearGradient(
+      Math.cos(angle) * w,
+      Math.sin(angle) * h,
+      -Math.cos(angle) * w,
+      -Math.sin(angle) * h
+    );
+    lg.addColorStop(0, th.accentA);
+    lg.addColorStop(0.5, th.accentB);
+    lg.addColorStop(1, th.accentA);
+    border = lg;
+  }
+  ctx.save();
+  drawRoundedRect(ctx, gx0 - 5, gy0 - 5, gw + 10, gh + 10, gr + 5);
+  ctx.strokeStyle = border;
+  ctx.globalAlpha = ease * (th.dark ? 0.34 : 0.22);
+  ctx.lineWidth = 12;
+  ctx.stroke();
+  drawRoundedRect(ctx, gx0 - 2, gy0 - 2, gw + 4, gh + 4, gr + 2);
+  ctx.strokeStyle = border;
+  ctx.globalAlpha = ease * (th.dark ? 0.55 : 0.38);
+  ctx.lineWidth = 5.5;
+  ctx.stroke();
+  drawRoundedRect(ctx, gx0, gy0, gw, gh, gr);
+  ctx.strokeStyle = border;
+  ctx.globalAlpha = ease * (th.dark ? 1 : 0.96);
+  ctx.lineWidth = 2.6;
+  ctx.stroke();
+  ctx.restore();
+}
+
+function previewConnection(a: PreviewPill, b: PreviewPill) {
+  const dx = b.x - a.x;
+  const dy = b.y - a.y;
+  if (Math.abs(dy) > (a.h + b.h) / 2 + 8) {
+    const clamp = (v: number, w: number) =>
+      Math.max(-Math.max(0, w / 2 - 20), Math.min(Math.max(0, w / 2 - 20), v));
+    const dir = Math.sign(dy);
+    return {
+      p0: { x: a.x + clamp(dx * 0.24, a.w), y: a.y + dir * a.h / 2 },
+      p1: { x: b.x - clamp(dx * 0.24, b.w), y: b.y - dir * b.h / 2 },
+    };
+  }
+  const dir = dx >= 0 ? 1 : -1;
+  return {
+    p0: { x: a.x + dir * a.w / 2, y: a.y },
+    p1: { x: b.x - dir * b.w / 2, y: b.y },
+  };
+}
+
 function graphStructureKey(graph: GraphData): string {
   const nIds = graph.nodes.map((n) => n.id).sort().join(',');
   const eIds = graph.edges.map((e) => JSON.stringify([e.id, e.source, e.target, e.label, e.weight, e.semantic?.relation?.kind])).sort().join(',');
@@ -566,6 +702,7 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
       y1: number;
     }>
   >([]);
+  const resetHoverPreviewRef = useRef<() => void>(() => {});
   const scheduleRenderRef = useRef<() => void>(() => {});
   const canvasSizeRef = useRef<{ w: number; h: number }>({ w: 0, h: 0 });
   const fontGenRef = useRef<number>(0);
@@ -1010,6 +1147,7 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
   }, []);
 
   useEffect(() => {
+    resetHoverPreviewRef.current();
     queryRef.current = queryResult;
     chainStartTimeRef.current = performance.now();
     const pendingLabel = pendingLabelNodeRef.current;
@@ -1435,7 +1573,311 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
       };
     };
 
-    const hitTestNode = (wx: number, wy: number): SimNode | null => {
+    let preview: HoverPreview | null = null;
+    let exitingPreviews: HoverPreview[] = [];
+    let previewTarget: string | null = null;
+    let intentTimer = 0;
+    let leaveTimer = 0;
+    let previewDrag: {
+      preview: HoverPreview;
+      pill: PreviewPill;
+      nodeX: number;
+      nodeY: number;
+      dx: number;
+      dy: number;
+    } | null = null;
+
+    const cancelIntent = () => {
+      if (intentTimer) window.clearTimeout(intentTimer);
+      intentTimer = 0;
+    };
+    const cancelLeave = () => {
+      if (leaveTimer) window.clearTimeout(leaveTimer);
+      leaveTimer = 0;
+    };
+    const allHoverPreviews = () =>
+      preview ? [...exitingPreviews, preview] : exitingPreviews;
+
+    const dismissPreview = () => {
+      if (preview) {
+        if (!reduceMotion) {
+          preview.exitAt = performance.now();
+          exitingPreviews.push(preview);
+          if (exitingPreviews.length > 3) exitingPreviews.shift();
+        }
+        preview = null;
+      }
+      scheduleRenderRef.current();
+    };
+
+    const toScreen = (n: SimNode) => {
+      const cam = camRef.current;
+      return {
+        x: (n.x - cam.x) * cam.zoom + canvasSizeRef.current.w / 2,
+        y: (n.y - cam.y) * cam.zoom + canvasSizeRef.current.h / 2,
+      };
+    };
+
+    const makePreviewPill = (
+      n: SimNode,
+      center: boolean,
+      chain: boolean,
+      start: number
+    ): PreviewPill => {
+      if (chain) {
+        return {
+          id: n.id, w: n.pillW, h: n.pillH, font: n.pillFont,
+          title: n.pillTitle, leftPad: n.pillLeftPad, glyphR: n.glyphRadius,
+          dx: 0, dy: 0, x: n.x, y: n.y, start, root: center, alpha: 1,
+        };
+      }
+      const h = center ? 36 : 31;
+      const font = center ? '600 13px ' + FONT_FAMILY : '500 12px ' + FONT_FAMILY;
+      const glyphR = center ? 8.6 : 7.6;
+      const leftPad = Math.ceil(h / 2 + glyphR + 10);
+      const maxW = Math.max(
+        110,
+        Math.min(center ? 310 : 265, (canvasSizeRef.current.w - 110) / 3)
+      );
+      const minW = Math.min(center ? 140 : 120, maxW);
+      const ell = ellipsizeToWidth(ctx, n.title, font, Math.max(40, maxW - leftPad - 16));
+      return {
+        id: n.id,
+        w: Math.ceil(Math.max(minW, Math.min(maxW, leftPad + ell.width + 16))),
+        h, font, title: ell.text, leftPad, glyphR,
+        dx: 0, dy: 0, x: 0, y: 0, start, root: center, alpha: 0,
+      };
+    };
+
+    const previewNeighbors = (id: string, chain: boolean) => {
+      const found = new Map<string, SimEdge>();
+      const origin = nodeMapRef.current.get(id);
+      if (!origin) return [] as Array<{ node: SimNode; edge: SimEdge }>;
+      for (const e of simEdgesRef.current) {
+        if (e.source !== id && e.target !== id) continue;
+        // In a focused chain, follow the connections already displayed there.
+        if (chain && !queryDerivedRef.current.activeEdgeMap.has(e.id)) continue;
+        const other = e.source === id ? e.target : e.source;
+        if (other === id) continue;
+        const n = nodeMapRef.current.get(other);
+        if (!n) continue;
+        if (chain && !queryDerivedRef.current.hopMap.has(other)) continue;
+        if (
+          (kindFilterRef.current && n.kind !== kindFilterRef.current) ||
+          (projectFilterRef.current && n.project !== projectFilterRef.current)
+        ) continue;
+        const prev = found.get(other);
+        if (!prev || e.weight > prev.weight) found.set(other, e);
+      }
+      return [...found.entries()]
+        .map(([other, edge]) => ({ node: nodeMapRef.current.get(other)!, edge }))
+        .sort((a, b) => b.edge.weight - a.edge.weight || a.node.id.localeCompare(b.node.id));
+    };
+
+    const placePreviewPill = (hp: HoverPreview, pill: PreviewPill, n: SimNode) => {
+      const root = nodeMapRef.current.get(hp.root);
+      const rootPill = hp.pills.get(hp.root);
+      if (!root || !rootPill) return false;
+      const origin = toScreen(root);
+      const W = canvasSizeRef.current.w;
+      const H = canvasSizeRef.current.h;
+      const desired = Math.atan2(n.y - root.y, n.x - root.x);
+      const horizontal = chainLayoutRef.current === 'horizontal';
+      let best: { dx: number; dy: number; score: number } | null = null;
+
+      const candidates: Array<{ x: number; y: number }> = [];
+      const rowStep = 94;
+      for (let ring = 1; ring <= 2; ring++) {
+        for (let row = -3; row <= 3; row++) {
+          for (const col of [-2, -1, 0, 1, 2]) {
+            if (row === 0 && col === 0) continue;
+            if (Math.max(Math.abs(row), Math.abs(col)) > ring + 1) continue;
+            if (ring === 2 && Math.max(Math.abs(row), Math.abs(col)) <= 2) continue;
+            const x =
+              col === 0
+                ? 0
+                : Math.sign(col) *
+                  (rootPill.w / 2 + pill.w / 2 + 64 +
+                    (Math.abs(col) - 1) * (pill.w + 36));
+            const y = row * rowStep;
+            candidates.push({ x, y });
+          }
+        }
+      }
+
+      for (const c of candidates) {
+        const rawX = origin.x + c.x;
+        const rawY = origin.y + c.y;
+        const minX = 14 + pill.w / 2;
+        const maxX = W - 14 - pill.w / 2;
+        const minY = 76 + pill.h / 2;
+        const maxY = H - 86 - pill.h / 2;
+        if (minX > maxX || minY > maxY) continue;
+        const x = Math.max(minX, Math.min(maxX, rawX));
+        const y = Math.max(minY, Math.min(maxY, rawY));
+        const dx = x - origin.x;
+        const dy = y - origin.y;
+        let overlap = false;
+        for (const other of hp.pills.values()) {
+          if (
+            Math.abs(dx - other.dx) < (pill.w + other.w) / 2 + 16 &&
+            Math.abs(dy - other.dy) < (pill.h + other.h) / 2 + 16
+          ) {
+            overlap = true;
+            break;
+          }
+        }
+        if (overlap) continue;
+        let crossed = 0;
+        for (const other of hp.pills.values()) {
+          if (other.id === hp.root) continue;
+          for (let step = 1; step < 10; step++) {
+            const t = step / 10;
+            if (
+              Math.abs(dx * t - other.dx) < other.w / 2 + 8 &&
+              Math.abs(dy * t - other.dy) < other.h / 2 + 8
+            ) {
+              crossed++;
+              break;
+            }
+          }
+        }
+        let sameSide = 0;
+        for (const other of hp.pills.values()) {
+          if (other.id === hp.root) continue;
+          if (Math.abs(dx) > 40 && Math.sign(other.dx) === Math.sign(dx) && Math.abs(other.dx) > 40) sameSide++;
+          if (Math.abs(dy) > 40 && Math.sign(other.dy) === Math.sign(dy) && Math.abs(other.dy) > 40) sameSide++;
+        }
+        const angle = Math.atan2(dy * 2.2, dx);
+        let diff = Math.abs(angle - desired);
+        if (diff > Math.PI) diff = Math.PI * 2 - diff;
+        const distance = Math.hypot(dx / 300, dy / 150);
+        const score =
+          diff * 0.75 +
+          distance * 1.05 +
+          crossed * 3 +
+          sameSide * 0.22 +
+          Math.hypot(x - rawX, y - rawY) / 120 +
+          (horizontal && dx < -10 ? 1.8 : 0);
+        if (!best || score < best.score) best = { dx, dy, score };
+      }
+      if (!best) return false;
+      pill.dx = best.dx;
+      pill.dy = best.dy;
+      return true;
+    };
+
+    const addPreviewNeighbors = (hp: HoverPreview, id: string, now: number, initial: boolean) => {
+      const neighbors = previewNeighbors(id, hp.chain);
+      const selectedNeighbors = (hp.chain || initial
+        ? neighbors.slice(0, 10)
+        : neighbors.filter((v) => !hp.pills.has(v.node.id)).slice(0, 10));
+      const count = selectedNeighbors.length;
+      const stagger = count <= 1 ? 100 : Math.min(100, 900 / (count - 1));
+      let index = 0;
+      for (const { node, edge } of selectedNeighbors) {
+        let pill = hp.pills.get(node.id);
+        if (!pill) {
+          if (!hp.chain && hp.pills.size >= 13) continue;
+          pill = makePreviewPill(node, false, hp.chain, now + index * stagger);
+          if (!hp.chain && !placePreviewPill(hp, pill, node)) continue;
+          hp.pills.set(node.id, pill);
+        }
+        hp.links.push({
+          edgeId: edge.id,
+          from: id,
+          to: node.id,
+          kind: edge.kind,
+          start: now + index * stagger,
+          retiredAt: null,
+        });
+        index++;
+      }
+    };
+
+    const activatePreview = (id: string) => {
+      const n = nodeMapRef.current.get(id);
+      if (!n) return;
+      const chain = Boolean(queryRef.current && queryRef.current.nodes.length > 0);
+      if (chain && !queryDerivedRef.current.hopMap.has(id)) return;
+      const now = performance.now();
+
+      if (preview && preview.chain === chain && preview.pills.has(id)) {
+        if (preview.glow !== id) {
+          preview.prevGlow = preview.glow;
+          preview.glow = id;
+          preview.glowAt = now;
+          if (chain) {
+            // Keep the existing chain visible; animate only the hovered pill's connections.
+            for (const link of preview.links) {
+              if (link.retiredAt === null) link.retiredAt = now;
+            }
+          }
+          addPreviewNeighbors(preview, id, now, false);
+        }
+        scheduleRenderRef.current();
+        return;
+      }
+
+      dismissPreview();
+      const hp: HoverPreview = {
+        root: id, chain, started: now,
+        glow: id, prevGlow: null, glowAt: now,
+        pills: new Map(), links: [], exitAt: null,
+      };
+      const rootPill = makePreviewPill(n, true, chain, now);
+      hp.pills.set(id, rootPill);
+      addPreviewNeighbors(hp, id, now, true);
+      preview = hp;
+      scheduleRenderRef.current();
+    };
+
+    const setPreviewTarget = (id: string | null) => {
+      if (
+        id &&
+        queryRef.current &&
+        queryRef.current.nodes.length > 0 &&
+        !queryDerivedRef.current.hopMap.has(id)
+      ) {
+        id = null;
+      }
+      if (id === previewTarget) return;
+      previewTarget = id;
+      cancelIntent();
+
+      if (!id) {
+        if (preview && !leaveTimer) {
+          // Give the pointer time to cross the gap to a related pill.
+          leaveTimer = window.setTimeout(() => {
+            leaveTimer = 0;
+            dismissPreview();
+          }, 150);
+        }
+        return;
+      }
+      cancelLeave();
+      if (preview && preview.glow === id) return;
+      intentTimer = window.setTimeout(() => {
+        intentTimer = 0;
+        if (dragNodeRef.current || isPanningRef.current) {
+          previewTarget = null;
+          return;
+        }
+        if (previewTarget === id) activatePreview(id);
+      }, 100);
+    };
+
+    const resetHoverPreview = () => {
+      cancelIntent();
+      cancelLeave();
+      preview = null;
+      exitingPreviews = [];
+      previewTarget = null;
+      previewDrag = null;
+    };
+    resetHoverPreviewRef.current = resetHoverPreview;
+
+    const baseHitTestNode = (wx: number, wy: number): SimNode | null => {
       const nodes = simNodesRef.current;
       const qr = queryRef.current;
       const activeSet =
@@ -1467,6 +1909,32 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
       return null;
     };
 
+    const hitTestPreviewPill = (wx: number, wy: number): PreviewPill | null => {
+      if (!preview || preview.chain) return null;
+      const cam = camRef.current;
+      const sx = (wx - cam.x) * cam.zoom + canvasSizeRef.current.w / 2;
+      const sy = (wy - cam.y) * cam.zoom + canvasSizeRef.current.h / 2;
+      const pills = [...preview.pills.values()];
+      for (let i = pills.length - 1; i >= 0; i--) {
+        const pill = pills[i];
+        if (pill.alpha < 0.15) continue;
+        if (
+          Math.abs(sx - pill.x) <= pill.w / 2 + 3 &&
+          Math.abs(sy - pill.y) <= pill.h / 2 + 3
+        ) return pill;
+      }
+      return null;
+    };
+
+    const hitTestNode = (wx: number, wy: number): SimNode | null => {
+      const pill = hitTestPreviewPill(wx, wy);
+      if (pill) {
+        const n = nodeMapRef.current.get(pill.id);
+        if (n) return n;
+      }
+      return baseHitTestNode(wx, wy);
+    };
+
     const onPointerDown = (e: PointerEvent) => {
       const rect = canvas.getBoundingClientRect();
       const sx = e.clientX - rect.left;
@@ -1477,6 +1945,12 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
 
       const world = screenToWorld(sx, sy);
       const hit = hitTestNode(world.x, world.y);
+      cancelIntent();
+      const pp = hitTestPreviewPill(world.x, world.y);
+      previewDrag =
+        pp && preview && hit && pp.id !== preview.root
+          ? { preview, pill: pp, nodeX: hit.x, nodeY: hit.y, dx: pp.dx, dy: pp.dy }
+          : null;
       if (hit) {
         dragNodeRef.current = hit;
         canvas.setPointerCapture(e.pointerId);
@@ -1497,6 +1971,16 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
         const dy = sy - pointerDownPosRef.current.y;
         if (Math.hypot(dx, dy) > 4) movedDuringDragRef.current = true;
         const world = screenToWorld(sx, sy);
+        if (previewDrag) {
+          const offsetX = sx - pointerDownPosRef.current.x;
+          const offsetY = sy - pointerDownPosRef.current.y;
+          world.x = previewDrag.nodeX + offsetX / cam.zoom;
+          world.y = previewDrag.nodeY + offsetY / cam.zoom;
+          if (movedDuringDragRef.current) {
+            previewDrag.pill.dx = previewDrag.dx + offsetX;
+            previewDrag.pill.dy = previewDrag.dy + offsetY;
+          }
+        }
         dragNodeRef.current.x = world.x;
         dragNodeRef.current.y = world.y;
         dragNodeRef.current.tx = world.x;
@@ -1533,6 +2017,7 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
       const world = screenToWorld(sx, sy);
       const hit = hitTestNode(world.x, world.y);
       hoverIdRef.current = hit ? hit.id : null;
+      if (e.pointerType !== 'touch') setPreviewTarget(hit ? hit.id : null);
       let edgeHit: string | null = null;
       if (!hit && queryRef.current && queryRef.current.nodes.length > 0) {
         const thresh = 8 / Math.max(cam.zoom, 0.2);
@@ -1559,6 +2044,8 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
     };
 
     const onPointerUp = (e: PointerEvent) => {
+      const wasInteracting = Boolean(dragNodeRef.current) || isPanningRef.current;
+      previewDrag = null;
       const wasDraggingNode = dragNodeRef.current;
       dragNodeRef.current = null;
       isPanningRef.current = false;
@@ -1566,6 +2053,34 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
         canvas.releasePointerCapture(e.pointerId);
       } catch {
         // ignore
+      }
+
+      if (wasInteracting && movedDuringDragRef.current) {
+        const rect = canvas.getBoundingClientRect();
+        const sx = e.clientX - rect.left;
+        const sy = e.clientY - rect.top;
+        const world = screenToWorld(sx, sy);
+        const hit =
+          sx >= 0 && sy >= 0 && sx <= rect.width && sy <= rect.height
+            ? hitTestNode(world.x, world.y)
+            : null;
+        hoverIdRef.current = hit ? hit.id : null;
+        // Re-evaluate even if the earlier intent timer was cancelled.
+        if (previewTarget === (hit ? hit.id : null) && hit && !preview) {
+          previewTarget = null;
+        }
+        setPreviewTarget(hit ? hit.id : null);
+        if (!hit && preview && !leaveTimer) {
+          previewTarget = null;
+          leaveTimer = window.setTimeout(() => {
+            leaveTimer = 0;
+            dismissPreview();
+          }, 150);
+        }
+      } else if (wasInteracting) {
+        const target = previewTarget;
+        previewTarget = null;
+        if (target) setPreviewTarget(target);
       }
 
       if (!movedDuringDragRef.current) {
@@ -1682,6 +2197,18 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
         : null;
     ro?.observe(canvas);
 
+    const onPointerLeave = () => {
+      if (dragNodeRef.current || isPanningRef.current) return;
+      cancelIntent();
+      cancelLeave();
+      previewTarget = null;
+      hoverIdRef.current = null;
+      hoverEdgeRef.current = null;
+      canvas.style.cursor = 'grab';
+      dismissPreview();
+      scheduleRender();
+    };
+    canvas.addEventListener('pointerleave', onPointerLeave);
     canvas.addEventListener('pointerdown', wrapPointerDown);
     canvas.addEventListener('pointermove', wrapPointerMove);
     canvas.addEventListener('pointerup', wrapPointerUp);
@@ -1800,13 +2327,15 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
       const viewMinY = cam.y - H / (2 * cam.zoom) - viewPad;
       const viewMaxY = cam.y + H / (2 * cam.zoom) + viewPad;
 
+      exitingPreviews = exitingPreviews.filter(
+        (hp) => hp.exitAt !== null && !reduceMotion && now - hp.exitAt < 200
+      );
+      if (preview && !nodeMapRef.current.has(preview.root)) dismissPreview();
+      const hoverPreviews = allHoverPreviews();
+      const overviewHover = !hasChain && preview && !preview.chain ? preview.root : null;
       const hoverNeighbors = new Set<string>();
-      if (hoverId && !hasChain) {
-        hoverNeighbors.add(hoverId);
-        for (const e of edges) {
-          if (e.source === hoverId) hoverNeighbors.add(e.target);
-          if (e.target === hoverId) hoverNeighbors.add(e.source);
-        }
+      if (overviewHover && preview) {
+        for (const id of preview.pills.keys()) hoverNeighbors.add(id);
       }
 
       // 2. Cluster washes & bold cluster titles (precomputed geometry, cached text metrics)
@@ -1874,9 +2403,7 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
       // 3. Background Edges (hairline, frustum-culled)
       for (const e of edges) {
         const ae = activeEdgeMap.get(e.id);
-        const isHoverEdge =
-          !hasChain && hoverId && (e.source === hoverId || e.target === hoverId);
-        if (ae || isHoverEdge) continue;
+        if (ae) continue;
 
         const s = e.sourceNode;
         const t = e.targetNode;
@@ -1902,7 +2429,7 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
         ctx.moveTo(s.x, s.y);
         ctx.quadraticCurveTo(cpx, cpy, t.x, t.y);
         if (e.kind === 'supersedes') ctx.setLineDash([4, 4]);
-        const fadeOut = hasChain || (hoverId && !isHoverEdge);
+        const fadeOut = hasChain || Boolean(overviewHover);
         ctx.strokeStyle = fadeOut
           ? th.edgeFaded
           : e.semantic
@@ -1936,9 +2463,14 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
         let targetAlpha = 1;
         if (filterMismatch) targetAlpha = 0.1;
         else if (hasChain) targetAlpha = 0.075;
-        else if (hoverId && !hoverNeighbors.has(n.id)) targetAlpha = 0.22;
+        else if (overviewHover && !hoverNeighbors.has(n.id)) targetAlpha = 0.22;
         if (n.status === 'superseded' && !isSelected) targetAlpha *= 0.65;
-        n.alpha += (targetAlpha - n.alpha) * 0.14;
+        if (reduceMotion || Math.abs(targetAlpha - n.alpha) < 0.008) {
+          n.alpha = targetAlpha;
+        } else {
+          n.alpha += (targetAlpha - n.alpha) * 0.14;
+          animating = true;
+        }
 
         const r = n.radius * (isSelected ? 1.18 : isHovered ? 1.14 : 1);
         const spr = getSprite(n.kind, r, dpr);
@@ -2025,12 +2557,14 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
         to: string;
       }> = [];
       chainEdgeHitsRef.current = [];
+      const chainGeometry = new Map<string, {
+        from: string;
+        x0: number; y0: number; cpx: number; cpy: number; x1: number; y1: number;
+      }>();
 
       for (const e of edges) {
         const ae = activeEdgeMap.get(e.id);
-        const isHoverEdge =
-          !hasChain && hoverId && (e.source === hoverId || e.target === hoverId);
-        if (!ae && !isHoverEdge) continue;
+        if (!ae) continue;
 
         const fromNode = ae
           ? nodeMapRef.current.get(ae.from) || e.sourceNode
@@ -2076,6 +2610,9 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
           : mx - (dy / dist) * curve;
         const cpy = sameCol ? my : my + (dx / dist) * curve;
 
+        if (ae) {
+          chainGeometry.set(e.id, { from: fromNode.id, x0, y0, cpx, cpy, x1, y1 });
+        }
         const hop = ae ? ae.hop : 1;
         const growFromEnd = Boolean(
           ae && (hopMap.get(fromNode.id) ?? 0) > (hopMap.get(toNode.id) ?? 0)
@@ -2315,6 +2852,152 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
         }
       }
 
+      const drawHoverPreview = (hp: HoverPreview, phase: 'all' | 'links') => {
+        const opacity = previewOpacity(hp, now, reduceMotion);
+        if (opacity <= 0.001) return;
+        const root = nodeMapRef.current.get(hp.root);
+        if (!root) return;
+        const origin = toScreen(root);
+        const exitProgress = hp.exitAt === null ? 0 : 1 - opacity;
+
+        for (const pill of hp.pills.values()) {
+          const n = nodeMapRef.current.get(pill.id);
+          if (!n) continue;
+          if (hp.chain) {
+            pill.x = n.x;
+            pill.y = n.y;
+            pill.w = n.pillW;
+            pill.h = n.pillH;
+            pill.alpha = opacity;
+          } else {
+            pill.x = origin.x + pill.dx;
+            pill.y = origin.y + pill.dy;
+            const appear = reduceMotion
+              ? 1
+              : previewEase((now - pill.start - (pill.root ? 0 : 130)) / (pill.root ? 160 : 220));
+            pill.alpha = appear * opacity;
+          }
+        }
+
+        ctx.save();
+        if (!hp.chain) ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        ctx.lineCap = 'round';
+        for (const link of hp.links) {
+          const from = hp.pills.get(link.from);
+          const to = hp.pills.get(link.to);
+          const fromN = nodeMapRef.current.get(link.from);
+          const toN = nodeMapRef.current.get(link.to);
+          if (!from || !to || !fromN || !toN) continue;
+          let reveal = reduceMotion ? 1 : previewEase((now - link.start) / 190);
+          if (reveal <= 0.01) continue;
+          let linkAlpha = opacity;
+          if (link.retiredAt !== null) {
+            if (reduceMotion) continue;
+            linkAlpha *= 1 - previewEase((now - link.retiredAt) / 200);
+            if (linkAlpha <= 0.001) continue;
+          }
+          reveal *= 1 - exitProgress * 0.75;
+          let { p0, p1 } = previewConnection(from, to);
+          const dx = p1.x - p0.x;
+          const dy = p1.y - p0.y;
+          const dist = Math.hypot(dx, dy) || 1;
+          const curve = Math.min(16, dist * 0.06) / (hp.chain ? Math.max(cam.zoom, 0.3) : 1);
+          let cpx = (p0.x + p1.x) / 2 - (dy / dist) * curve;
+          let cpy = (p0.y + p1.y) / 2 + (dx / dist) * curve;
+          const existing = hp.chain && link.edgeId ? chainGeometry.get(link.edgeId) : undefined;
+          if (existing) {
+            const start = { x: existing.x0, y: existing.y0 };
+            const end = { x: existing.x1, y: existing.y1 };
+            p0 = existing.from === link.from ? start : end;
+            p1 = existing.from === link.from ? end : start;
+            cpx = existing.cpx;
+            cpy = existing.cpy;
+          }
+          const fromG = th.kinds[fromN.kind];
+          const toG = th.kinds[toN.kind];
+          const width = hp.chain ? 1 / Math.max(cam.zoom, 0.65) : 1;
+
+          ctx.strokeStyle = hexA(hp.chain ? th.accentA : fromG.a, th.dark ? 0.24 : 0.15);
+          ctx.lineWidth = 7 * width;
+          ctx.globalAlpha = linkAlpha * Math.min(1, reveal * 1.2);
+          strokeQuadPartial(ctx, p0.x, p0.y, cpx, cpy, p1.x, p1.y, reveal);
+
+          const grad = ctx.createLinearGradient(p0.x, p0.y, p1.x, p1.y);
+          grad.addColorStop(0, hp.chain ? th.accentA : fromG.a);
+          grad.addColorStop(1, hp.chain ? th.accentB : toG.b);
+          ctx.strokeStyle = grad;
+          ctx.lineWidth = 2.3 * width;
+          ctx.globalAlpha = linkAlpha * 0.94;
+          if (link.kind === 'supersedes') ctx.setLineDash([6, 4]);
+          strokeQuadPartial(ctx, p0.x, p0.y, cpx, cpy, p1.x, p1.y, reveal);
+          ctx.setLineDash([]);
+        }
+
+        if (!hp.chain && phase === 'all') {
+          // Related pills first; the hovered pill is drawn last.
+          const pills = [...hp.pills.values()].sort(
+            (a, b) => Number(a.id === hp.glow) - Number(b.id === hp.glow)
+          );
+          for (const pill of pills) {
+            const n = nodeMapRef.current.get(pill.id);
+            if (!n || pill.alpha <= 0.01) continue;
+            const appear = Math.min(1, pill.alpha / Math.max(opacity, 0.001));
+            const scale = 0.88 + 0.12 * appear;
+            const { w, h } = pill;
+            const x = -w / 2;
+            const y = -h / 2;
+            const kg = th.kinds[n.kind];
+            ctx.save();
+            ctx.translate(pill.x, pill.y);
+            ctx.scale(scale, scale);
+            ctx.globalAlpha = pill.alpha;
+            const glow = previewGlow(hp, pill.id, now, reduceMotion) * pill.alpha;
+            if (glow > 0.01) {
+              drawFlowingPillGlow(ctx, th, w, h, now, reduceMotion, glow);
+            }
+            if (!th.dark) {
+              drawRoundedRect(ctx, x, y + 2, w, h, h / 2);
+              ctx.fillStyle = th.shadow;
+              ctx.fill();
+            }
+            drawRoundedRect(ctx, x, y, w, h, h / 2);
+            ctx.fillStyle = th.chainLabelBg;
+            ctx.fill();
+            drawRoundedRect(ctx, x, y, w, h, h / 2);
+            const lg = ctx.createLinearGradient(x, y, x + w, y + h);
+            lg.addColorStop(0, kg.a);
+            lg.addColorStop(1, kg.b);
+            ctx.strokeStyle = lg;
+            ctx.lineWidth = 1.3;
+            ctx.stroke();
+
+            const gx = x + h / 2;
+            traceShape(ctx, n.kind, gx, 0, pill.glyphR);
+            ctx.fillStyle = lg;
+            ctx.fill();
+            ctx.beginPath();
+            ctx.arc(gx, n.kind === 'pitfall' ? pill.glyphR * 0.18 : 0, 1.8, 0, Math.PI * 2);
+            ctx.fillStyle = '#FFFFFF';
+            ctx.fill();
+
+            ctx.beginPath();
+            ctx.rect(x + pill.leftPad - 1, y + 1, Math.max(10, w - pill.leftPad - 8), h - 2);
+            ctx.clip();
+            ctx.font = pill.font;
+            ctx.fillStyle = th.chainText;
+            ctx.textAlign = 'left';
+            ctx.textBaseline = 'middle';
+            ctx.fillText(pill.title, x + pill.leftPad, 0.5);
+            ctx.restore();
+          }
+        }
+        ctx.restore();
+      };
+
+      for (const hp of hoverPreviews) {
+        if (hp.chain) drawHoverPreview(hp, 'links');
+      }
+
       // 8. Chain Pills (drawn LAST so pills are NEVER covered by nodes or edges!)
       let hoveredTruncatedNode: SimNode | null = null;
       if (hasChain) {
@@ -2326,8 +3009,16 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
           const isHovered = hoverId === n.id;
           if (isHovered && n.pillTruncated) hoveredTruncatedNode = n;
 
+          let hoverReveal = 0;
+          if (preview && preview.chain) {
+            for (const link of preview.links) {
+              if (link.to !== n.id || link.retiredAt !== null) continue;
+              const t = reduceMotion ? 1 : previewEase((now - link.start - 130) / 220);
+              hoverReveal = Math.max(hoverReveal, t);
+            }
+          }
           const scale =
-            0.9 + 0.1 * ease * (isHovered || isSelected ? 1.03 : 1);
+            0.9 + 0.1 * ease * (isHovered || isSelected ? 1.03 : 1 + 0.035 * hoverReveal);
           const w = n.pillW;
           const h = n.pillH;
           const x = -w / 2;
@@ -2340,55 +3031,19 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
           ctx.scale(scale, scale);
           ctx.globalAlpha = ease;
 
-          if (hop === 0) {
-            const flow = reduceMotion ? 0.15 : (now / 2400) % 1;
-            const angle = flow * Math.PI * 2;
-            const glowPad = 3.2;
-            const gx0 = x - glowPad;
-            const gy0 = y - glowPad;
-            const gw = w + glowPad * 2;
-            const gh = h + glowPad * 2;
-            const gr = radius + glowPad;
-            let border: CanvasGradient;
-            if (typeof ctx.createConicGradient === 'function') {
-              const cg = ctx.createConicGradient(angle, 0, 0);
-              cg.addColorStop(0, hexA(th.accentA, 0.15));
-              cg.addColorStop(0.18, th.accentA);
-              cg.addColorStop(0.36, th.accentB);
-              cg.addColorStop(0.5, th.dark ? '#F4F6FF' : '#FFFFFF');
-              cg.addColorStop(0.64, th.accentB);
-              cg.addColorStop(0.82, th.accentA);
-              cg.addColorStop(1, hexA(th.accentA, 0.15));
-              border = cg;
-            } else {
-              const lg = ctx.createLinearGradient(
-                Math.cos(angle) * w,
-                Math.sin(angle) * h,
-                -Math.cos(angle) * w,
-                -Math.sin(angle) * h
+          let glow = hop === 0 ? ease : 0;
+          if (hop !== 0) {
+            for (const hp of hoverPreviews) {
+              if (!hp.chain) continue;
+              glow = Math.max(
+                glow,
+                previewGlow(hp, n.id, now, reduceMotion) * previewOpacity(hp, now, reduceMotion)
               );
-              lg.addColorStop(0, th.accentA);
-              lg.addColorStop(0.5, th.accentB);
-              lg.addColorStop(1, th.accentA);
-              border = lg;
             }
-            ctx.save();
-            drawRoundedRect(ctx, gx0 - 5, gy0 - 5, gw + 10, gh + 10, gr + 5);
-            ctx.strokeStyle = border;
-            ctx.globalAlpha = ease * (th.dark ? 0.34 : 0.22);
-            ctx.lineWidth = 12;
-            ctx.stroke();
-            drawRoundedRect(ctx, gx0 - 2, gy0 - 2, gw + 4, gh + 4, gr + 2);
-            ctx.strokeStyle = border;
-            ctx.globalAlpha = ease * (th.dark ? 0.55 : 0.38);
-            ctx.lineWidth = 5.5;
-            ctx.stroke();
-            drawRoundedRect(ctx, gx0, gy0, gw, gh, gr);
-            ctx.strokeStyle = border;
-            ctx.globalAlpha = ease * (th.dark ? 1 : 0.96);
-            ctx.lineWidth = 2.6;
-            ctx.stroke();
-            ctx.restore();
+            glow *= ease;
+          }
+          if (glow > 0.01) {
+            drawFlowingPillGlow(ctx, th, w, h, now, reduceMotion, glow);
           }
 
           if (!th.dark) {
@@ -2487,60 +3142,6 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
         ctx.restore();
       }
 
-      // 8c. Light relation tooltip on hover, without pinning the label open.
-      if (hasChain) {
-        const hoverEdgeId = hoverEdgeRef.current;
-        let tipText = '';
-        let tipColor = th.accentA;
-        if (hoverEdgeId && hoverEdgeId !== openedEdgeRef.current) {
-          const hit = chainEdgeHitsRef.current.find((edge) => edge.id === hoverEdgeId);
-          if (hit) {
-            tipText = hit.text;
-            tipColor = hit.color;
-          }
-        } else if (
-          hoverId &&
-          hoverId !== openedNodeRef.current &&
-          (hopMap.get(hoverId) ?? 0) > 0
-        ) {
-          const labels = chainEdgeHitsRef.current
-            .filter((edge) => edge.from === hoverId || edge.to === hoverId)
-            .map((edge) => edge.text);
-          if (labels.length > 0) {
-            tipText = labels.slice(0, 2).join(' · ');
-            tipColor = chainEdgeHitsRef.current.find(
-              (edge) => edge.from === hoverId || edge.to === hoverId
-            )?.color || th.accentA;
-          }
-        }
-        if (tipText) {
-          const font = '500 11px ' + FONT_FAMILY;
-          ctx.font = font;
-          const ell = ellipsizeToWidth(ctx, tipText, font, 220);
-          const pw = Math.ceil(ell.width + 16);
-          const ph = 20;
-          let tx = pointerScreenRef.current.x + 14;
-          let ty = pointerScreenRef.current.y + 16;
-          ctx.save();
-          ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-          if (tx + pw > W - 8) tx = pointerScreenRef.current.x - pw - 12;
-          if (ty + ph > H - 8) ty = pointerScreenRef.current.y - ph - 10;
-          drawRoundedRect(ctx, tx, ty, pw, ph, ph / 2);
-          ctx.fillStyle = th.chainLabelBg;
-          ctx.globalAlpha = 0.94;
-          ctx.fill();
-          ctx.strokeStyle = hexA(tipColor, 0.45);
-          ctx.lineWidth = 1;
-          ctx.stroke();
-          ctx.globalAlpha = 1;
-          ctx.fillStyle = th.text2;
-          ctx.textAlign = 'center';
-          ctx.textBaseline = 'middle';
-          ctx.fillText(ell.text, tx + pw / 2, ty + ph / 2);
-          ctx.restore();
-        }
-      }
-
       // 9. Overview Key Labels (cached layout; recomputed only when structure/hover/filter/zoomBucket changes)
       if (!hasChain) {
         const fontSize = Math.round(Math.max(10.5, Math.min(11.8, 11 / Math.sqrt(cam.zoom))) * 2) / 2;
@@ -2550,7 +3151,7 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
             ? ''
             : structureKeyRef.current +
               '|' +
-              (hoverId || '') +
+              (overviewHover || '') +
               '|' +
               (selected || '') +
               '|' +
@@ -2568,9 +3169,9 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
         if (!cacheKey || overviewLabelCacheRef.current.key !== cacheKey) {
           const labelCandidates: Array<{ node: SimNode; priority: number }> = [];
           for (const n of nodes) {
-            const isHovered = hoverId === n.id;
+            const isHovered = overviewHover === n.id;
             const isSelected = selected === n.id;
-            const isNeighbor = hoverId ? hoverNeighbors.has(n.id) : false;
+            const isNeighbor = overviewHover ? hoverNeighbors.has(n.id) : false;
             const isKey = overviewKeyIdsRef.current.has(n.id);
             const filterMismatch =
               (kFilter && n.kind !== kFilter) || (pFilter && n.project !== pFilter);
@@ -2672,7 +3273,15 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
           ) {
             continue;
           }
+          let hoverLabelAlpha = 1;
+          if (preview && !preview.chain && preview.pills.has(n.id)) continue;
+          for (const hp of exitingPreviews) {
+            if (!hp.chain && hp.pills.has(n.id)) {
+              hoverLabelAlpha = Math.min(hoverLabelAlpha, 1 - previewOpacity(hp, now, reduceMotion));
+            }
+          }
           ctx.save();
+          ctx.globalAlpha = hoverLabelAlpha;
           drawRoundedRect(ctx, chosen.x1, chosen.y1, pw, ph, ph / 2);
           ctx.fillStyle = isForced ? th.chainLabelBg : th.labelBg;
           ctx.fill();
@@ -2702,14 +3311,27 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
         }
       }
 
+      for (const hp of hoverPreviews) {
+        if (!hp.chain) drawHoverPreview(hp, 'all');
+      }
+
+      // Drop retired chain highlights once they have faded.
+      if (preview) {
+        preview.links = preview.links.filter(
+          (link) => link.retiredAt === null || (!reduceMotion && now - link.retiredAt < 200)
+        );
+      }
+
       ctx.restore();
 
       // Demand-driven rAF: stop completely when settled (0% idle CPU)
       const needsChainPulse = hasChain && !reduceMotion && !pausedRef.current;
-      const needsReveal =
-        hasChain && !reduceMotion && elapsed < sequenceEnd + 40;
+      const needsHoverAnimation =
+        hoverPreviews.length > 0 &&
+        !reduceMotion &&
+        (!pausedRef.current || exitingPreviews.length > 0);
       const needsBackdropFade = prevBackdropRef.current !== null;
-      if (animating || needsBackdropFade || needsChainPulse) {
+      if (animating || needsBackdropFade || needsChainPulse || needsHoverAnimation) {
         rafId = requestAnimationFrame(render);
       }
     };
@@ -2718,7 +3340,10 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
 
     return () => {
       if (rafId) cancelAnimationFrame(rafId);
+      resetHoverPreview();
+      resetHoverPreviewRef.current = () => {};
       ro?.disconnect();
+      canvas.removeEventListener('pointerleave', onPointerLeave);
       canvas.removeEventListener('pointerdown', wrapPointerDown);
       canvas.removeEventListener('pointermove', wrapPointerMove);
       canvas.removeEventListener('pointerup', wrapPointerUp);

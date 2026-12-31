@@ -23,6 +23,8 @@ pub struct ImportedEntry {
     pub updated_at: i64,
     pub message_count: usize,
     pub imported_at: i64,
+    #[serde(default)]
+    pub fingerprint: Option<String>,
 }
 
 pub struct Store {
@@ -141,6 +143,43 @@ impl Store {
         }
         out.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
         Ok(out)
+    }
+
+    /// Synchronize only rows owned by the rollout adapter. A restored parent
+    /// can insert a prefix, and an edited thread can drop a previous suffix.
+    pub fn sync_rollout(&self, session: &str, messages: &[Message]) -> Result<usize, String> {
+        let tx = self.db.begin_write().map_err(|e| e.to_string())?;
+        let mut changed = 0;
+        {
+            let mut table = tx.open_table(MESSAGES).map_err(|e| e.to_string())?;
+            let prefix = format!("{session}:");
+            let mut existing = std::collections::HashSet::new();
+            for row in table.range(prefix.as_str()..).map_err(|e| e.to_string())? {
+                let (key, value) = row.map_err(|e| e.to_string())?;
+                if !key.value().starts_with(&prefix) {
+                    break;
+                }
+                let m: Message = serde_json::from_slice(value.value()).map_err(|e| e.to_string())?;
+                if m.session_id == session && m.id.starts_with("msg_rollout_") {
+                    existing.insert(key.value().to_owned());
+                }
+            }
+            for msg in messages {
+                let key = format!("{prefix}{:016}:{}", msg.created_at.max(0), msg.id);
+                if existing.remove(&key) {
+                    continue;
+                }
+                let bytes = serde_json::to_vec(msg).map_err(|e| e.to_string())?;
+                table.insert(key.as_str(), bytes.as_slice()).map_err(|e| e.to_string())?;
+                changed += 1;
+            }
+            for key in existing {
+                table.remove(key.as_str()).map_err(|e| e.to_string())?;
+                changed += 1;
+            }
+        }
+        tx.commit().map_err(|e| e.to_string())?;
+        Ok(changed)
     }
 
     pub fn append_message(&self, msg: &Message) -> Result<bool, String> {
@@ -357,6 +396,7 @@ mod tests {
             updated_at: 1000,
             message_count: 1,
             imported_at: now_ms(),
+            fingerprint: None,
         };
         store.put_imported_entry(&entry).unwrap();
         let loaded = store.get_imported_entry("opencode", "ext_1").unwrap().unwrap();

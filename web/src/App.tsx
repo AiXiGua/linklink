@@ -779,7 +779,7 @@ export default function App() {
               欢迎使用连连看 · linklink
             </h1>
             <p className="text-sm text-slate-500 leading-relaxed mb-6">
-              你的本地记忆库目前还是空的。你可以导入本机 OpenCode / Grok Build 的历史会话，或先开启内置演示数据体验关系图谱的连线高亮效果。
+              你的本地记忆库目前还是空的。你可以导入本机 OpenCode / Grok Build / Codex 的历史会话，或先开启内置演示数据体验关系图谱的连线高亮效果。
             </p>
             <div className="flex flex-col sm:flex-row items-center justify-center gap-2.5">
               <button

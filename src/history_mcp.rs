@@ -25,7 +25,7 @@ pub(super) fn tools() -> Value {
                     "kind":{"type":"string","enum":["preference","decision","convention","pitfall","todo","unclassified"],
                         "description":"偏好、决策、约定、踩坑、待办、未分类"},
                     "tag":{"type":"string","minLength":1,"description":"标签精确匹配，需与 kind 来自同一条有效记忆"},
-                    "project":project,"source":{"type":"string","minLength":1,"description":"精确来源，如 opencode 或 grok_build"},
+                    "project":project,"source":{"type":"string","minLength":1,"description":"精确来源，如 codex、opencode 或 grok_build"},
                     "limit":limit,"offset":{"type":"integer","minimum":0,"maximum":10000,"default":0}}}
         },
         {

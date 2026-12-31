@@ -1125,13 +1125,15 @@ struct ImportScanQuery {
     #[serde(default)]
     grok_home: Option<String>,
     #[serde(default)]
+    codex_home: Option<String>,
+    #[serde(default)]
     opencode_url: Option<String>,
 }
 
 async fn import_scan(
     State(state): State<AppState>,
     Query(q): Query<ImportScanQuery>,
-) -> impl IntoResponse {
+) -> Result<Json<crate::import::ScanResult>, StatusCode> {
     let since_ms = q
         .since_days
         .filter(|&d| d > 0)
@@ -1140,10 +1142,13 @@ async fn import_scan(
         since_ms,
         opencode_db_path: q.opencode_db_path.filter(|s| !s.trim().is_empty()),
         grok_home: q.grok_home.filter(|s| !s.trim().is_empty()),
+        codex_home: q.codex_home.filter(|s| !s.trim().is_empty()),
         opencode_url: q.opencode_url.filter(|s| !s.trim().is_empty()),
     };
-    let result = state.import_manager.scan(&state.store, &filter);
-    Json(result)
+    let result = tokio::task::spawn_blocking(move || {
+        state.import_manager.scan(&state.store, &filter, "all")
+    }).await.map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(result))
 }
 
 #[derive(Deserialize)]
@@ -1156,6 +1161,8 @@ struct ImportStartRequest {
     opencode_db_path: Option<String>,
     #[serde(default)]
     grok_home: Option<String>,
+    #[serde(default)]
+    codex_home: Option<String>,
     #[serde(default)]
     opencode_url: Option<String>,
     #[serde(default)]
@@ -1174,6 +1181,7 @@ async fn import_start(
         since_ms,
         opencode_db_path: req.opencode_db_path.filter(|s| !s.trim().is_empty()),
         grok_home: req.grok_home.filter(|s| !s.trim().is_empty()),
+        codex_home: req.codex_home.filter(|s| !s.trim().is_empty()),
         opencode_url: req.opencode_url.filter(|s| !s.trim().is_empty()),
     };
     let generic = req.generic_json.filter(|s| !s.trim().is_empty());
@@ -1211,13 +1219,13 @@ async fn import_cancel(State(state): State<AppState>) -> impl IntoResponse {
 
 #[derive(Deserialize)]
 struct PickPathRequest {
-    /// "grok_build" or "opencode"
+    /// "codex", "grok_build" or "opencode"
     #[serde(default)]
     source: String,
 }
 
 /// Opens a native folder picker (Windows) so the user can point the importer at
-/// a Grok Build / OpenCode data directory manually.
+/// a Codex / Grok Build / OpenCode data directory manually.
 async fn import_pick_path(Json(req): Json<PickPathRequest>) -> impl IntoResponse {
     let source = req.source.clone();
     let picked = tokio::task::spawn_blocking(move || pick_folder_native(&source))
@@ -1233,6 +1241,7 @@ async fn import_pick_path(Json(req): Json<PickPathRequest>) -> impl IntoResponse
 #[cfg(windows)]
 fn pick_folder_native(source: &str) -> Result<Option<String>, String> {
     let title = match source {
+        "codex" => "选择 Codex 数据目录（.codex、sessions 或 archived_sessions）",
         "opencode" => "选择 OpenCode 数据目录（包含 opencode.db）或 opencode.db 所在的上级目录",
         _ => "选择 Grok Build 数据目录（.grok 或其中的 sessions 目录）",
     };

@@ -54,8 +54,15 @@ enum Commands {
         #[arg(short, long)]
         port: Option<u16>,
     },
-    /// 启动 stdio MCP 服务（供 OpenCode 调用，自动拉起后台守护进程）
-    Mcp,
+    /// 启动 stdio MCP 服务（供 Agent 调用，自动拉起后台守护进程）
+    Mcp {
+        /// 仅提供会话全文搜索和分段阅读，不开放记忆写入
+        #[arg(long)]
+        history_only: bool,
+        /// 限定只读查询可访问的项目名
+        #[arg(long, requires = "history_only")]
+        project: Option<String>,
+    },
     /// 安装 OpenCode v2 插件并在 opencode.json 中注册 MCP 服务
     Install,
     /// 从 OpenCode 卸载插件与 MCP 注册（保留本地记忆数据）
@@ -154,12 +161,12 @@ fn main() {
                 std::process::exit(1);
             }
         }
-        Some(Commands::Mcp) => {
+        Some(Commands::Mcp { history_only, project }) => {
             let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
             rt.block_on(async {
                 let data_dir = Config::data_dir();
                 let config = Config::load(&data_dir);
-                if let Err(e) = mcp::run_stdio_mcp(&config).await {
+                if let Err(e) = mcp::run_stdio_mcp(&config, history_only, project.as_deref()).await {
                     eprintln!("MCP 服务错误: {}", e);
                     std::process::exit(1);
                 }

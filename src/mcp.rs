@@ -1,3 +1,6 @@
+#[path = "history_mcp.rs"]
+mod history;
+
 use crate::config::Config;
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
@@ -322,8 +325,24 @@ async fn handle_tool_call(
     }
 }
 
-pub async fn run_stdio_mcp(config: &Config) -> Result<(), String> {
-    let http = reqwest::Client::builder().no_proxy()
+pub async fn run_stdio_mcp(
+    config: &Config,
+    history_only: bool,
+    project: Option<&str>,
+) -> Result<(), String> {
+    if project.is_some_and(|p| p.trim().is_empty()) {
+        return Err("项目名不能为空".into());
+    }
+    let client = reqwest::Client::builder().no_proxy();
+    let client = if history_only {
+        if !matches!(config.host.as_str(), "localhost" | "127.0.0.1" | "[::1]") {
+            return Err("历史查询仅允许连接本机守护进程".into());
+        }
+        client.redirect(reqwest::redirect::Policy::none())
+    } else {
+        client
+    };
+    let http = client
         .timeout(Duration::from_secs(15))
         .build()
         .map_err(|e| e.to_string())?;
@@ -391,7 +410,7 @@ pub async fn run_stdio_mcp(config: &Config) -> Result<(), String> {
             "tools/list" => json!({
                 "jsonrpc": "2.0",
                 "id": id,
-                "result": { "tools": tool_definitions() }
+                "result": { "tools": if history_only { history::tools() } else { tool_definitions() } }
             }),
             "tools/call" => {
                 let tool_name = params.get("name").and_then(|v| v.as_str()).unwrap_or("");
@@ -399,13 +418,23 @@ pub async fn run_stdio_mcp(config: &Config) -> Result<(), String> {
                     .get("arguments")
                     .cloned()
                     .unwrap_or_else(|| json!({}));
-                match handle_tool_call(&http, &base_url, tool_name, &tool_args).await {
-                    Ok(text) => json!({
+                let result = if history_only {
+                    history::call(&http, &base_url, tool_name, tool_args, project)
+                        .await
+                        .map(|data| json!({
+                            "content": [{"type":"text","text":data.to_string()}],
+                            "structuredContent":data
+                        }))
+                } else {
+                    handle_tool_call(&http, &base_url, tool_name, &tool_args)
+                        .await
+                        .map(|text| json!({"content": [{"type":"text","text":text}]}))
+                };
+                match result {
+                    Ok(content) => json!({
                         "jsonrpc": "2.0",
                         "id": id,
-                        "result": {
-                            "content": [{ "type": "text", "text": text }]
-                        }
+                        "result": content
                     }),
                     Err(err) => json!({
                         "jsonrpc": "2.0",

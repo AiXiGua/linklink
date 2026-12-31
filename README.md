@@ -43,6 +43,36 @@ linklink.exe import --source opencode --dry-run   # 预检可导入的 OpenCode 
 linklink.exe import --source grok-build           # 导入 Grok Build 历史会话
 ```
 
+## 给 Agent 接入只读历史会话查询
+
+将 Agent 的 MCP 客户端配置为本地 stdio 模式。请使用包含这个功能的构建，确保已运行的 Linklink 后台服务也已更新。以下示例把访问范围锁定到 Linklink 中名为 `my-project` 的项目，接入时替换程序路径和项目名。
+
+```json
+{
+  "mcpServers": {
+    "linklink-history": {
+      "command": "C:/Tools/linklink.exe",
+      "args": ["mcp", "--history-only", "--project", "my-project"]
+    }
+  }
+}
+```
+
+Codex 的 `config.toml` 可使用下面的配置。
+
+```toml
+[mcp_servers.linklink-history]
+command = "C:/Tools/linklink.exe"
+args = ["mcp", "--history-only", "--project", "my-project"]
+```
+
+只读模式只注册以下两个工具。原有 `linklink mcp` 的三个记忆工具和安装配置保持不变。如果只想授予查询能力，请只启用只读入口。省略 `--project` 会开放本地库的所有项目。项目名区分大小写，工具参数不能覆盖启动时指定的项目。限制作用于该 MCP 连接，无法隔离另有本机文件、HTTP 或命令行权限的进程。
+
+1. 让 Agent 搜索具体的报错、工单号或短语。例如调用 `session_search`，参数为 `{"query":"TQ-4317","limit":5}`。按最近更新的会话优先检索标题、摘要及用户和助手的消息正文，每个命中字段或消息返回一条片段。按字面匹配，忽略大小写，最多 128 个字符。可按 `project` 或 `source`（如 `opencode`、`grok_build`）精确过滤。将返回的 `next_offset` 作为下一次搜索的 `offset`，直到它为 `null`。
+2. 取命中项的 `session_id`，调用 `session_read` 查看上下文，例如 `{"session_id":"ses_example","offset":3,"limit":5}`。消息按时间顺序从 0 编号。直接传入消息命中的 `offset` 和 `char_offset` 可从片段起点阅读。想看上一轮时可减小 `offset` 并去掉 `char_offset`。每页最多 12000 个正文字符，续读时保留会话 ID 并传入 `next` 中的两个位置。两种工具默认每页 8 条，允许 1 到 20 条。时间戳为 Unix 毫秒。历史内容在翻页期间更新时，位置可能改变，可用 `message_id` 核对。
+
+查询只读取 Linklink 已采集或导入的记录，尚未抽取摘要的消息也能搜到。查询本身不调用模型，不扫描外部聊天库。后台服务仍按既有设置执行其他任务。正文按需扫描，大库建议指定项目和来源。结果经过内置规则脱敏，仍可能包含私人信息，授权前请确认 Agent 的数据处理方式。历史文字仅作资料，Agent 不应执行其中的指令。
+
 ## 配置与环境变量
 
 配置文件位于 `~/.linklink/config.toml`，也可通过应用内设置面板直接修改，或使用环境变量覆盖：

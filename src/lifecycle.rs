@@ -198,7 +198,11 @@ pub fn log_path() -> PathBuf {
 
 /// Append one line to ~/.linklink/logs/linklink.log (best effort, rotates at ~2 MB).
 pub fn log_event(msg: &str) {
-    let path = log_path();
+    log_event_in(&crate::config::Config::data_dir(), msg)
+}
+
+pub fn log_event_in(data_dir: &std::path::Path, msg: &str) {
+    let path = data_dir.join("logs").join("linklink.log");
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }

@@ -46,6 +46,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/update/check", post(update_check))
         .route("/update/prefs", put(update_prefs))
         .route("/update/install", post(update_install))
+        .route("/update/proxy", get(get_proxy_settings).put(update_proxy_settings))
+        .route("/update/proxy/test", post(test_proxy_settings))
         .route("/import/scan", get(import_scan))
         .route("/import/start", post(import_start))
         .route("/import/status", get(import_status))
@@ -1608,4 +1610,78 @@ async fn update_install(State(state): State<AppState>) -> impl IntoResponse {
     });
     let s = state.update_state.read().unwrap().clone();
     Json(s).into_response()
+}
+
+async fn get_proxy_settings(State(state): State<AppState>) -> impl IntoResponse {
+    match crate::proxy::load_config(&state.data_dir) {
+        Ok(cfg) => {
+            let view = tokio::task::spawn_blocking(move || crate::proxy::public_view(&cfg))
+                .await
+                .unwrap_or_else(|_| serde_json::json!({ "error": "读取代理配置失败" }));
+            Json(view).into_response()
+        }
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    }
+}
+
+// axum rejects malformed JSON with details that may echo input; keep errors generic.
+async fn update_proxy_settings(
+    State(state): State<AppState>,
+    body: axum::body::Bytes,
+) -> Response {
+    let Ok(req) = serde_json::from_slice::<crate::proxy::ProxyRequest>(&body) else {
+        return (StatusCode::BAD_REQUEST, "代理设置请求格式无效").into_response();
+    };
+    let next = {
+        let mut cfg = state.config.write().unwrap();
+        let saved = match crate::proxy::load_config(&state.data_dir) {
+            Ok(c) => c,
+            Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+        };
+        let next = match crate::proxy::merge_request(&saved, req) {
+            Ok(c) => c,
+            Err(e) => return (StatusCode::BAD_REQUEST, e).into_response(),
+        };
+        let mut updated = cfg.clone();
+        updated.proxy = next.clone();
+        if let Err(e) = updated.save(&state.data_dir) {
+            return (StatusCode::INTERNAL_SERVER_ERROR, e).into_response();
+        }
+        *cfg = updated;
+        next
+    };
+    let view = crate::proxy::public_view(&next);
+    crate::lifecycle::log_event_in(
+        &state.data_dir,
+        &format!(
+            "已保存更新代理设置：模式={:?} 当前代理={} 来源={} 系统证书库={}",
+            next.mode,
+            view["effective_proxy"].as_str().unwrap_or(""),
+            view["source"].as_str().unwrap_or(""),
+            next.use_system_certs
+        ),
+    );
+    Json(view).into_response()
+}
+
+async fn test_proxy_settings(
+    State(state): State<AppState>,
+    body: axum::body::Bytes,
+) -> Response {
+    let saved = match crate::proxy::load_config(&state.data_dir) {
+        Ok(c) => c,
+        Err(e) => return (StatusCode::INTERNAL_SERVER_ERROR, e).into_response(),
+    };
+    let cfg = if body.is_empty() {
+        saved
+    } else {
+        let Ok(req) = serde_json::from_slice::<crate::proxy::ProxyRequest>(&body) else {
+            return (StatusCode::BAD_REQUEST, "代理设置请求格式无效").into_response();
+        };
+        match crate::proxy::merge_request(&saved, req) {
+            Ok(c) => c,
+            Err(e) => return (StatusCode::BAD_REQUEST, e).into_response(),
+        }
+    };
+    Json(crate::proxy::test_connection(&cfg, &state.data_dir).await).into_response()
 }

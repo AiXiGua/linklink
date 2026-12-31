@@ -1,22 +1,26 @@
 [package]
 name = "linklink"
-version = "0.4.4"
+version = "0.4.5"
 edition = "2021"
 description = "连连看 (linklink) - 纯 Rust 本地 Agent 记忆服务与关系图谱桌面应用"
 
 [dependencies]
 axum = { version = "0.8", features = ["macros"] }
+base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4.5", features = ["derive"] }
 dirs = "6"
 futures-util = "0.3"
 jieba-rs = "0.7"
 mime_guess = "2"
+percent-encoding = "2"
 redb = "2.4"
 regex = "1.11"
-reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls", "socks"] }
 rusqlite = { version = "0.32", features = ["bundled"] }
 rust-embed = "8.7"
+rustls = { version = "0.23", default-features = false, features = ["std"] }
+rustls-native-certs = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
@@ -26,6 +30,7 @@ toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 ulid = "1.2"
+url = "2"
 urlencoding = "2.1"
 
 [target.'cfg(windows)'.dependencies]
@@ -38,11 +43,13 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Console",
     "Win32_System_Threading",
     "Win32_UI_WindowsAndMessaging",
+    "Win32_System_Registry",
 ] }
 wry = "0.50"
 
 [dev-dependencies]
 tempfile = "3"
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring"] }
 tower = { version = "0.5", features = ["util"] }
 
 [profile.release]

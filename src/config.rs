@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use crate::proxy::ProxyConfig;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -13,6 +14,8 @@ pub struct Config {
     pub auto_check_updates: bool,
     #[serde(default)]
     pub llm: LlmConfig,
+    #[serde(default)]
+    pub proxy: ProxyConfig,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -88,6 +91,7 @@ impl Default for Config {
             extract_debounce_secs: default_debounce_secs(),
             auto_check_updates: default_auto_check_updates(),
             llm: LlmConfig::default(),
+            proxy: ProxyConfig::default(),
         }
     }
 }
@@ -108,7 +112,9 @@ impl Config {
         let config_path = data_dir.join("config.toml");
         let mut cfg = if let Ok(text) = std::fs::read_to_string(&config_path) {
             toml::from_str::<Config>(&text).unwrap_or_else(|e| {
-                tracing::warn!("config.toml 解析失败，使用默认配置: {}", e);
+                // Do not print the TOML error itself: it can contain a line with credentials.
+                let _ = e;
+                tracing::warn!("config.toml 解析失败，使用默认配置");
                 Config::default()
             })
         } else {
@@ -190,6 +196,8 @@ max_tokens = {}
             self.llm.api_key,
             self.llm.max_tokens,
         );
+        let proxy = toml::to_string(&self.proxy).map_err(std::io::Error::other)?;
+        let content = format!("{}\n[proxy]\n{}", content, proxy);
         std::fs::write(config_path, content)
     }
 

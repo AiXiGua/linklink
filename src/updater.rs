@@ -6,8 +6,9 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
-const DEFAULT_LATEST_API_URL: &str =
+pub const LATEST_RELEASE_API: &str =
     "https://api.github.com/repos/AiXiGua/linklink/releases/latest";
+const DEFAULT_LATEST_API_URL: &str = LATEST_RELEASE_API;
 const AUTO_CHECK_INTERVAL_MS: i64 = 24 * 60 * 60 * 1000;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -283,14 +284,6 @@ fn update_api_url() -> String {
         .unwrap_or_else(|| DEFAULT_LATEST_API_URL.to_string())
 }
 
-fn build_http_client(timeout_secs: u64) -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
-        .user_agent(format!("linklink/{}", env!("CARGO_PKG_VERSION")))
-        .timeout(Duration::from_secs(timeout_secs))
-        .build()
-        .map_err(|e| format!("初始化 HTTP 客户端失败: {e}"))
-}
-
 pub async fn check_for_updates(
     update_state: Arc<RwLock<UpdateState>>,
     data_dir: PathBuf,
@@ -324,54 +317,55 @@ pub async fn check_for_updates(
     }
 
     let url = update_api_url();
-    let client = match build_http_client(15) {
-        Ok(c) => c,
-        Err(msg) => {
-            let mut s = update_state.write().unwrap();
-            s.status = UpdateStatus::Error;
-            s.error = Some(msg);
-            return s.clone();
-        }
-    };
-
-    let resp = match client
-        .get(&url)
-        .header("Accept", "application/vnd.github+json")
-        .send()
+    let dir = data_dir.clone();
+    let built = tokio::task::spawn_blocking(move || crate::proxy::UpdaterClient::from_dir(&dir, 15))
         .await
-    {
-        Ok(r) => r,
+        .unwrap_or_else(|_| Err(crate::proxy::NetError {
+            category: "config".into(),
+            message: "初始化更新连接失败".into(),
+        }));
+    let fail = |msg: String| -> UpdateState {
+        let mut s = update_state.write().unwrap();
+        s.status = UpdateStatus::Error;
+        s.error = Some(msg);
+        s.clone()
+    };
+    let client = match built {
+        Ok(c) => c,
         Err(e) => {
-            let mut s = update_state.write().unwrap();
-            s.status = UpdateStatus::Error;
-            s.error = Some(format!("无法连接 GitHub（请检查网络）：{e}"));
-            return s.clone();
+            let msg = crate::proxy::ui_error("检查更新失败", &e);
+            crate::lifecycle::log_event_in(&data_dir, &msg);
+            return fail(msg);
         }
     };
 
-    let status_code = resp.status();
-    if status_code == reqwest::StatusCode::FORBIDDEN
-        || status_code == reqwest::StatusCode::TOO_MANY_REQUESTS
-    {
-        let mut s = update_state.write().unwrap();
-        s.status = UpdateStatus::Error;
-        s.error = Some("GitHub API 访问频率受限，请稍后再试".to_string());
-        return s.clone();
-    }
-    if !status_code.is_success() {
-        let mut s = update_state.write().unwrap();
-        s.status = UpdateStatus::Error;
-        s.error = Some(format!("检查更新失败（HTTP {}）", status_code.as_u16()));
-        return s.clone();
-    }
-
-    let release: GitHubRelease = match resp.json().await {
+    let resp = match client.get(&url, Some("application/vnd.github+json")).await {
         Ok(r) => r,
         Err(e) => {
-            let mut s = update_state.write().unwrap();
-            s.status = UpdateStatus::Error;
-            s.error = Some(format!("解析发布信息失败：{e}"));
-            return s.clone();
+            let msg = crate::proxy::ui_error("检查更新失败", &e);
+            client.log_error("更新网络请求", &msg);
+            return fail(msg);
+        }
+    };
+
+    let body = match resp.bytes().await {
+        Ok(b) => b,
+        Err(e) => {
+            let msg = crate::proxy::ui_error("检查更新失败", &client.body_error(e));
+            client.log_error("更新网络请求", &msg);
+            return fail(msg);
+        }
+    };
+    let release: GitHubRelease = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(_) => {
+            let e = crate::proxy::NetError {
+                category: "response".into(),
+                message: "GitHub 返回的内容不是有效的发布信息，可能被企业代理或登录页面拦截".into(),
+            };
+            let msg = crate::proxy::ui_error("解析发布信息失败", &e);
+            client.log_error("更新网络请求", &msg);
+            return fail(msg);
         }
     };
 
@@ -473,16 +467,27 @@ async fn perform_install(
 ) -> Result<(), String> {
     use futures_util::StreamExt;
 
-    let client = build_http_client(300)?;
+    let dir = data_dir.clone();
+    let client = tokio::task::spawn_blocking(move || crate::proxy::UpdaterClient::from_dir(&dir, 300))
+        .await
+        .unwrap_or_else(|_| Err(crate::proxy::NetError {
+            category: "config".into(),
+            message: "初始化更新连接失败".into(),
+        }))
+        .map_err(|e| {
+            let msg = crate::proxy::ui_error("下载更新包失败", &e);
+            crate::lifecycle::log_event_in(&data_dir, &msg);
+            msg
+        })?;
 
     let resp = client
-        .get(asset_url)
-        .send()
+        .get(asset_url, None)
         .await
-        .map_err(|e| format!("下载更新包失败：{e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("下载更新包失败（HTTP {}）", resp.status().as_u16()));
-    }
+        .map_err(|e| {
+            let msg = crate::proxy::ui_error("下载更新包失败", &e);
+            client.log_error("更新网络请求", &msg);
+            msg
+        })?;
 
     let total = resp.content_length();
     {
@@ -495,7 +500,11 @@ async fn perform_install(
     let mut bytes = Vec::with_capacity(total.unwrap_or(0) as usize);
     let mut stream = resp.bytes_stream();
     while let Some(chunk) = stream.next().await {
-        let chunk = chunk.map_err(|e| format!("下载中断：{e}"))?;
+        let chunk = chunk.map_err(|e| {
+            let msg = crate::proxy::ui_error("下载中断", &client.body_error(e));
+            client.log_error("更新网络请求", &msg);
+            msg
+        })?;
         bytes.extend_from_slice(&chunk);
         let mut s = update_state.write().unwrap();
         s.downloaded_bytes = bytes.len() as u64;
@@ -513,20 +522,21 @@ async fn perform_install(
     let sha_url = sha256_url
         .ok_or_else(|| "发布页缺少 SHA256SUMS.txt，已中止更新以保障安全".to_string())?;
     let sums_resp = client
-        .get(sha_url)
-        .send()
+        .get(sha_url, None)
         .await
-        .map_err(|e| format!("下载校验文件失败：{e}"))?;
-    if !sums_resp.status().is_success() {
-        return Err(format!(
-            "下载校验文件失败（HTTP {}）",
-            sums_resp.status().as_u16()
-        ));
-    }
+        .map_err(|e| {
+            let msg = crate::proxy::ui_error("下载校验文件失败", &e);
+            client.log_error("更新网络请求", &msg);
+            msg
+        })?;
     let sums_text = sums_resp
         .text()
         .await
-        .map_err(|e| format!("读取校验文件失败：{e}"))?;
+        .map_err(|e| {
+            let msg = crate::proxy::ui_error("读取校验文件失败", &client.body_error(e));
+            client.log_error("更新网络请求", &msg);
+            msg
+        })?;
     let expected = parse_sha256_for_asset(&sums_text, asset_name)
         .ok_or_else(|| format!("SHA256SUMS.txt 中未找到 {} 的校验值", asset_name))?;
     if !verify_sha256(&bytes, &expected) {
@@ -538,7 +548,10 @@ async fn perform_install(
         s.status = UpdateStatus::Applying;
     }
     {
-        let cfg = config.read().unwrap().clone();
+        let mut cfg = config.read().unwrap().clone();
+        if let Ok(proxy) = crate::proxy::load_config(&data_dir) {
+            cfg.proxy = proxy;
+        }
         persist_compiled_llm_defaults_if_needed(&data_dir, &cfg)?;
     }
 

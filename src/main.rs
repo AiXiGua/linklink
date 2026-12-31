@@ -14,6 +14,7 @@ mod lifecycle;
 mod llm;
 mod mcp;
 mod model;
+mod proxy;
 mod redact;
 mod search;
 mod store;

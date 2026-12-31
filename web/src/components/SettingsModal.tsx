@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { ImportModal } from './ImportModal';
+import { ProxySettings } from './ProxySettings';
 import {
   PALETTES, PALETTE_META, PaletteId, ThemePref,
   setPaletteId, setThemePref, useTheme,
@@ -264,6 +265,27 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
   if (!open) return null;
 
+  const showLocalUpdateError = (message: string) => {
+    const next: UpdateState = {
+      current_version: health?.version || '',
+      latest_version: null,
+      release_notes: null,
+      release_url: null,
+      asset_name: null,
+      asset_url: null,
+      sha256_url: null,
+      downloaded_bytes: 0,
+      total_bytes: null,
+      last_checked_at: null,
+      auto_check: true,
+      ...updateState,
+      status: 'error',
+      error: message + '。请打开「设置 → 版本与更新 → 代理」检查代理设置。',
+    };
+    setUpdateState(next);
+    onUpdateChanged?.(next);
+  };
+
   const handleCheckUpdate = async () => {
     setCheckingUpdate(true);
     try {
@@ -272,9 +294,11 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         const u: UpdateState = await r.json();
         setUpdateState(u);
         onUpdateChanged?.(u);
+      } else {
+        showLocalUpdateError('检查更新失败：本地服务返回 HTTP ' + r.status);
       }
-    } catch {
-      // ignore
+    } catch (e) {
+      showLocalUpdateError('检查更新失败：无法连接本地服务（' + (e instanceof Error ? e.message : String(e)) + '）');
     } finally {
       setCheckingUpdate(false);
     }
@@ -305,9 +329,18 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         const u: UpdateState = await r.json();
         setUpdateState(u);
         onUpdateChanged?.(u);
+      } else {
+        let detail = '本地服务返回 HTTP ' + r.status;
+        try {
+          const body = await r.json();
+          if (body?.error) detail = body.error;
+        } catch {
+          // keep HTTP status
+        }
+        showLocalUpdateError('下载更新失败：' + detail);
       }
-    } catch {
-      // ignore
+    } catch (e) {
+      showLocalUpdateError('下载更新失败：无法连接本地服务（' + (e instanceof Error ? e.message : String(e)) + '）');
     } finally {
       setInstallingUpdate(false);
     }
@@ -451,7 +484,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </div>
           <div className="settings-sidebar-footer">
             <span>连连看</span>
-            <span className="font-mono">v{updateState?.current_version || health?.version || '0.4.4'}</span>
+            <span className="font-mono">v{updateState?.current_version || health?.version || '0.4.5'}</span>
             <p>所有配置仅保存在本机</p>
           </div>
         </aside>
@@ -688,7 +721,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <ArrowUpCircle className="w-4 h-4 text-indigo-600 shrink-0" />
                 <span className="text-xs font-semibold text-slate-900">当前版本</span>
                 <span className="px-2 py-0.5 rounded-full text-[10.5px] font-mono bg-slate-100 text-slate-600">
-                  v{updateState?.current_version || health?.version || '0.4.4'}
+                  v{updateState?.current_version || health?.version || '0.4.5'}
                 </span>
                 {updateState?.status === 'available' && updateState.latest_version && (
                   <span className="v3-count-chip">
@@ -729,9 +762,23 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             )}
 
             {updateState?.status === 'error' && updateState.error && (
-              <div className="p-2.5 rounded-lg text-[11px] bg-rose-50 border border-rose-200 text-rose-700 flex items-start gap-1.5">
+              <div role="alert" className="p-2.5 rounded-lg text-[11px] bg-rose-50 border border-rose-200 text-rose-700 flex items-start gap-1.5">
                 <XCircle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
-                <span className="break-all">{updateState.error}</span>
+                <div className="min-w-0 space-y-1.5">
+                  <div style={{ overflowWrap: 'anywhere' }}>{updateState.error}</div>
+                  {!updateState.error.includes('版本与更新 → 代理') && (
+                    <div>如果无法连接 GitHub，请打开「设置 → 版本与更新 → 代理」检查代理设置。</div>
+                  )}
+                  <button
+                    type="button"
+                    className="settings-link"
+                    onClick={() => {
+                      const el = document.getElementById('update-proxy-settings');
+                      el?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+                      el?.focus({ preventScroll: true });
+                    }}
+                  >打开代理设置</button>
+                </div>
               </div>
             )}
 
@@ -817,13 +864,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 
 
               <p className="settings-hint">新版本从 GitHub Releases 下载，安装前会校验 SHA-256，并保留本机的模型配置。</p>
+
+              <ProxySettings />
             </section>
 
             <section {...panelProps('about')}>
               <div className="settings-about">
                 <img src="/favicon.svg" alt="" width={42} height={42} />
                 <div>
-                  <h4>连连看 <span className="font-mono">v{health?.version || '0.4.4'}</span></h4>
+                  <h4>连连看 <span className="font-mono">v{health?.version || '0.4.5'}</span></h4>
                   <p>本地 Agent 记忆图谱，让散落的记忆连成线索。</p>
                 </div>
               </div>
@@ -833,7 +882,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                 <div><strong>{progress?.remaining ?? health?.counts.pending_jobs ?? 0}</strong><span>队列任务</span></div>
               </div>
               <dl className="settings-card settings-info">
-                <div><dt>软件版本</dt><dd className="font-mono">v{health?.version || '0.4.4'}</dd></div>
+                <div><dt>软件版本</dt><dd className="font-mono">v{health?.version || '0.4.5'}</dd></div>
                 <div><dt>本机监听地址</dt><dd className="font-mono">http://{settings?.host || '127.0.0.1'}:{settings?.port || 3320}</dd></div>
                 <div><dt>数据目录</dt><dd className="font-mono">{settings?.data_dir || '~/.linklink'}</dd></div>
                 <div><dt>配置文件</dt><dd className="font-mono">{settings?.data_dir ? settings.data_dir.replace(/[\\/]+$/, '') + (settings.data_dir.includes('\\') ? '\\' : '/') + 'config.toml' : '~/.linklink/config.toml'}</dd></div>

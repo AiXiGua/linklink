@@ -1022,3 +1022,36 @@ html .settings-dialog button[role="switch"] > span { background: #fff !important
 @media (max-width: 440px) {
   html .settings-dialog .settings-nav-item { flex: 1 0 auto; }
 }
+
+
+/* Updater proxy settings */
+html .settings-dialog .proxy-settings { margin-top: 16px; display: flex; flex-direction: column; gap: 14px; scroll-margin-top: 12px; outline: none; }
+.proxy-heading { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.proxy-fields { border: 0; padding: 0; margin: 0; min-width: 0; display: flex; flex-direction: column; gap: 11px; }
+.proxy-muted { color: var(--v3-text-2); font-size: 11px; }
+.proxy-description { margin: 0; color: var(--v3-text-2); font-size: 11.5px; line-height: 1.7; }
+html .settings-dialog .proxy-modes { grid-template-columns: repeat(3, minmax(0, 1fr)); display: grid; }
+html .settings-dialog .proxy-modes button { padding: 6px 8px; flex-direction: row !important; }
+.proxy-manual { display: flex; flex-direction: column; gap: 9px; }
+.proxy-manual label { display: flex; flex-direction: column; gap: 4px; min-width: 0; font-size: 12px; font-weight: 500; color: var(--v3-text); }
+.proxy-manual label em { font-style: normal; font-weight: 400; color: var(--v3-text-2); }
+.proxy-manual input { width: 100%; padding: 7px 11px; }
+.proxy-manual small, .proxy-cert small { display: block; font-size: 11px; line-height: 1.6; font-weight: 400; color: var(--v3-text-2); }
+.proxy-credentials { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+.proxy-password-actions { display: flex; align-items: center; gap: 8px; font-size: 11px; color: var(--v3-text-2); }
+.proxy-cert { display: flex; align-items: flex-start; gap: 9px; padding-top: 10px; border-top: 1px solid var(--v3-divider); cursor: pointer; font-size: 12px; color: var(--v3-text); }
+.proxy-cert input { margin-top: 2px; }
+.proxy-cert strong { font-weight: 500; }
+.proxy-effective { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 9px 11px; border-radius: 9px; background: var(--v3-panel-solid); border: 1px solid var(--v3-panel-border); }
+.proxy-effective code, .proxy-test-route code { font-size: 11.5px; overflow-wrap: anywhere; }
+.proxy-tag { margin-left: auto; padding: 2px 7px; border-radius: 99px; background: var(--v3-accent-soft); color: var(--v3-accent); font-size: 10.5px; }
+.proxy-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+html .settings-dialog .proxy-button { display: inline-flex; align-items: center; justify-content: center; gap: 6px; padding: 7px 12px; border-radius: 8px; border: 1px solid var(--v3-input-border); background: var(--v3-panel-solid); color: var(--v3-text); font-size: 11.5px; font-weight: 500; }
+html .settings-dialog .proxy-button:hover:not(:disabled) { border-color: var(--v3-accent-border); }
+html .settings-dialog .proxy-button.proxy-primary { background: #4F5AE6; border-color: transparent; color: #fff; }
+html .settings-dialog .proxy-button:disabled, html .settings-dialog .proxy-fields:disabled .proxy-button { opacity: .55; }
+.proxy-result { padding: 10px 11px; border-radius: 9px; font-size: 11.5px; line-height: 1.65; overflow-wrap: anywhere; }
+.proxy-success { background: var(--v3-success-bg); color: var(--v3-success); }
+.proxy-error { background: var(--v3-danger-bg); color: var(--v3-danger); }
+.proxy-test-route { margin-top: 3px; color: var(--v3-text-2); }
+@media (max-width: 600px) { .proxy-credentials { grid-template-columns: minmax(0, 1fr); } }

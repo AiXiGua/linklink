@@ -8,20 +8,21 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{HashMap, HashSet},
-    sync::{Arc, RwLock},
+    sync::{Arc, Mutex, RwLock},
     time::{Duration, Instant},
 };
 use tokio::sync::{broadcast, Semaphore};
 
 const MAX_BYTES: usize = 16_384;
 const BUDGET: usize = 8;
+static DIMENSION_CHANGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-struct Provider {
+pub(crate) struct Provider {
     client: Client,
     url: String,
     key: String,
     model: String,
-    dims: usize,
+    dims: std::sync::atomic::AtomicUsize,
     threshold: f64,
     queries: bool,
     judge: Option<String>,
@@ -40,7 +41,23 @@ fn revision(m: &Memory) -> String {
 
 impl Provider {
     fn configure(get: impl Fn(&str) -> String) -> Option<Self> {
-        let base = get("URL");
+        Self::from_settings(&crate::config::EmbeddingConfig {
+            enabled: true,
+            base_url: get("URL"),
+            model: get("MODEL"),
+            api_key: get("API_KEY"),
+            queries: get("QUERIES") == "1",
+            relations: get("RELATIONS") == "1",
+            relation_model: get("RELATION_MODEL"),
+            detected_dimensions: get("DIMENSIONS").parse().unwrap_or(4096),
+        })
+    }
+
+    pub fn from_settings(cfg: &crate::config::EmbeddingConfig) -> Option<Self> {
+        if !cfg.enabled {
+            return None;
+        }
+        let base = cfg.base_url.clone();
         let url = Url::parse(base.trim()).ok()?;
         if !url.username().is_empty()
             || url.password().is_some()
@@ -50,27 +67,21 @@ impl Provider {
         {
             return None;
         }
-        if url.scheme() != "https"
-            && !(url.scheme() == "http"
-                && matches!(url.host_str(), Some("localhost" | "127.0.0.1" | "[::1]")))
-        {
+        if url.scheme() != "https" && url.scheme() != "http" {
             return None;
         }
         let url = url.as_str().trim_end_matches('/').to_owned();
-        let dims = get("DIMENSIONS").parse().ok()?;
-        let model = get("MODEL");
-        let threshold = match get("THRESHOLD").as_str() {
-            "" => 0.82,
-            v => v.parse::<f64>().ok()?,
-        };
+        let dims = if (2..=8192).contains(&cfg.detected_dimensions) { cfg.detected_dimensions } else { 4096 };
+        let model = cfg.model.clone();
+        let threshold = 0.82;
         if !(2..=8192).contains(&dims)
             || model.trim().is_empty()
             || !(0.5..=1.).contains(&threshold)
         {
             return None;
         }
-        let fingerprint = digest(&("openai-v1", &url, &model, dims, get("REVISION")));
-        let judge = get("RELATION_MODEL");
+        let fingerprint = digest(&("openai-v1", &url, &model));
+        let judge = cfg.relation_model.clone();
         Some(Self {
             client: Client::builder()
                 .no_proxy()
@@ -79,12 +90,12 @@ impl Provider {
                 .build()
                 .ok()?,
             url,
-            key: get("API_KEY"),
+            key: cfg.api_key.clone(),
             model,
-            dims,
+            dims: std::sync::atomic::AtomicUsize::new(dims),
             threshold,
-            queries: get("QUERIES") == "1",
-            judge: (get("RELATIONS") == "1" && !judge.trim().is_empty()).then_some(judge),
+            queries: cfg.queries,
+            judge: (cfg.relations && !judge.trim().is_empty()).then_some(judge),
             fingerprint,
         })
     }
@@ -123,7 +134,15 @@ impl Provider {
             return None;
         }
         let v: Vec<f32> = serde_json::from_value(data[0]["embedding"].clone()).ok()?;
-        normalize(v, self.dims)
+        let detected = v.len();
+        if !(2..=8192).contains(&detected) {
+            return None;
+        }
+        let previous = self.dims.swap(detected, std::sync::atomic::Ordering::SeqCst);
+        if previous != detected {
+            DIMENSION_CHANGED.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        normalize(v, detected)
     }
 
     async fn judge(&self, a: &Memory, b: &Memory) -> Option<Option<Relation>> {
@@ -342,39 +361,80 @@ impl Query {
 }
 
 pub struct Runtime {
-    provider: Option<Provider>,
+    provider: RwLock<Option<Arc<Provider>>>,
     snapshot: RwLock<Arc<Snapshot>>,
     permits: Semaphore,
     query_retry: RwLock<Option<Instant>>,
     status: RwLock<&'static str>,
+    last_error: RwLock<Option<String>>,
+    pending: std::sync::atomic::AtomicUsize,
+    wake: tokio::sync::Notify,
+    persist: Mutex<Option<(Arc<std::sync::RwLock<crate::config::Config>>, std::path::PathBuf)>>,
 }
 impl Runtime {
     pub fn disabled() -> Self {
         Self {
-            provider: None,
+            provider: RwLock::new(None),
             snapshot: Default::default(),
             permits: Semaphore::new(2),
             query_retry: Default::default(),
             status: RwLock::new("disabled"),
+            last_error: RwLock::new(None),
+            pending: std::sync::atomic::AtomicUsize::new(0),
+            wake: tokio::sync::Notify::new(),
+            persist: Mutex::new(None),
         }
     }
-    pub fn from_env() -> Self {
-        let get =
-            |name: &str| std::env::var(format!("LINKLINK_EMBEDDING_{name}")).unwrap_or_default();
-        if get("ENABLED") != "1" {
-            return Self::disabled();
-        }
-        Self::new(Provider::configure(get))
+    pub fn from_settings(cfg: &crate::config::EmbeddingConfig) -> Self {
+        let runtime = Self::disabled();
+        runtime.apply_settings(cfg);
+        runtime
     }
     fn new(provider: Option<Provider>) -> Self {
-        Self {
-            status: RwLock::new(if provider.is_some() {
-                "indexing"
-            } else {
-                "invalid"
-            }),
-            provider,
-            ..Self::disabled()
+        let runtime = Self::disabled();
+        *runtime.provider.write().unwrap() = provider.map(Arc::new);
+        let enabled = runtime.provider().is_some();
+        *runtime.status.write().unwrap() = if enabled { "indexing" } else { "disabled" };
+        runtime
+    }
+    fn provider(&self) -> Option<Arc<Provider>> {
+        self.provider.read().unwrap().clone()
+    }
+    pub fn attach_persist(
+        &self,
+        config: Arc<std::sync::RwLock<crate::config::Config>>,
+        data_dir: std::path::PathBuf,
+    ) {
+        *self.persist.lock().unwrap() = Some((config, data_dir));
+    }
+    pub fn apply_settings(&self, cfg: &crate::config::EmbeddingConfig) {
+        let next = if cfg.enabled {
+            Provider::from_settings(cfg).map(Arc::new)
+        } else {
+            None
+        };
+        let invalid = cfg.enabled && next.is_none();
+        *self.provider.write().unwrap() = next;
+        *self.status.write().unwrap() = if invalid {
+            "invalid"
+        } else if cfg.enabled {
+            "indexing"
+        } else {
+            "disabled"
+        };
+        if !cfg.enabled {
+            *self.snapshot.write().unwrap() = Arc::new(Snapshot::default());
+        }
+        self.wake.notify_waiters();
+    }
+    fn remember_dimension(&self, dims: usize) {
+        let Some((config, dir)) = self.persist.lock().unwrap().clone() else {
+            return;
+        };
+        let mut cfg = config.write().unwrap();
+        if cfg.embedding.detected_dimensions != dims {
+            cfg.embedding.detected_dimensions = dims;
+            let _ = cfg.save(&dir);
         }
     }
     pub fn snapshot(&self) -> Arc<Snapshot> {
@@ -384,12 +444,15 @@ impl Runtime {
         json!({
             "state": *self.status.read().unwrap(),
             "indexed": self.snapshot().rows.len(),
-            "queries": self.provider.as_ref().is_some_and(|p|p.queries),
-            "relations": self.provider.as_ref().is_some_and(|p|p.judge.is_some())
+            "queries": self.provider().as_ref().is_some_and(|p| p.queries),
+            "relations": self.provider().as_ref().is_some_and(|p| p.judge.is_some()),
+            "pending": self.pending.load(std::sync::atomic::Ordering::Relaxed),
+            "last_error": self.last_error.read().unwrap().clone(),
+            "dimensions": self.provider().map(|p| p.dims.load(std::sync::atomic::Ordering::SeqCst)),
         })
     }
     pub async fn query(&self, text: &str) -> Option<Query> {
-        let p = self.provider.as_ref().filter(|p| p.queries)?;
+        let p = self.provider().filter(|p| p.queries)?;
         let snapshot = self.snapshot();
         if snapshot.rows.is_empty() || text.trim().is_empty() || text.len() > 2048 {
             return None;
@@ -450,7 +513,10 @@ impl Worker {
         );
     }
     async fn step(&mut self, store: &Store, runtime: &Runtime) -> Option<(bool, bool)> {
-        let p = runtime.provider.as_ref()?;
+        let Some(p) = runtime.provider() else {
+            runtime.pending.store(0, std::sync::atomic::Ordering::Relaxed);
+            return Some((false, false));
+        };
         let mut memories = store.list_memories().ok()?;
         memories.retain(|m| {
             m.status == MemoryStatus::Active && m.title.len() + m.content.len() + 1 <= MAX_BYTES
@@ -463,7 +529,7 @@ impl Worker {
         self.rows.retain(|id, r| {
             let keep = revisions.get(id.as_str()) == Some(&r.revision)
                 && r.provider == p.fingerprint
-                && r.vector.len() == p.dims
+                && r.vector.len() == p.dims.load(std::sync::atomic::Ordering::SeqCst)
                 && (r.vector.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>() - 1.).abs() < 0.001;
             if !keep {
                 changes.push((format!("m:{id}"), None))
@@ -489,9 +555,13 @@ impl Worker {
             let input = format!("{}\n{}", m.title, m.content);
             let Some(vector) = p.embed(&input).await else {
                 self.fail(key.clone());
+                *runtime.last_error.write().unwrap() = Some("向量请求失败".into());
                 pending.insert(key);
                 continue;
             };
+            if DIMENSION_CHANGED.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                runtime.remember_dimension(p.dims.load(std::sync::atomic::Ordering::SeqCst));
+            }
             if !current(store, m) {
                 continue;
             }
@@ -599,6 +669,7 @@ impl Worker {
             });
         }
         self.retries.retain(|k, _| pending.contains(k));
+        runtime.pending.store(pending.len(), std::sync::atomic::Ordering::Relaxed);
         let changed = !changes.is_empty();
         if changed {
             store.update_vectors(&changes).ok()?
@@ -626,10 +697,17 @@ fn current(store: &Store, m: &Memory) -> bool {
     })
 }
 
+
+pub async fn test_embedding(cfg: &crate::config::EmbeddingConfig) -> Result<usize, String> {
+    let provider = Provider::from_settings(cfg).ok_or_else(|| "Embedding 配置无效，请检查 Base URL 和模型".to_string())?;
+    let vector = provider
+        .embed("linklink embedding connection test")
+        .await
+        .ok_or_else(|| "连接失败，未返回有效向量".to_string())?;
+    Ok(vector.len())
+}
+
 pub fn spawn(runtime: Arc<Runtime>, store: Arc<Store>, events: broadcast::Sender<LiveEvent>) {
-    if runtime.provider.is_none() {
-        return;
-    }
     let mut updates = events.subscribe();
     tokio::spawn(async move {
         let mut worker = Worker::load(&store);
@@ -650,7 +728,10 @@ pub fn spawn(runtime: Arc<Runtime>, store: Arc<Store>, events: broadcast::Sender
                 event=updates.recv()=>if matches!(event,Ok(LiveEvent::MemoryUpdated{..})|Err(_)){break}
                 }
             }
-            tokio::time::sleep(Duration::from_millis(350)).await;
+            tokio::select! {
+                _ = tokio::time::sleep(Duration::from_millis(350)) => {}
+                _ = runtime.wake.notified() => {}
+            }
         }
     });
 }

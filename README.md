@@ -15,6 +15,7 @@
   - **Grok Build**：优先只读扫描 `~/.grok/agent-host-daemon/`（`projects/<项目>/agent-transcripts/<会话>/<会话>.jsonl` 转录 + `sessions/<会话>/meta.json` 元数据），旧版 `sessions/<项目>/<会话>/summary.json` 与 `updates.jsonl` 作为兼容回退。自动检查 `GROK_HOME`、`%USERPROFILE%\.grok` 等候选位置，也可在导入窗口手动选择目录。
   - **通用 JSON**：支持导入自定义会话 JSON 文件。
   - 支持按项目/时间范围筛选、去重（按来源与会话 ID 幂等跳过）、敏感信息脱敏、后台限速抽取队列与实时进度条。
+- **语义关联设置**：设置左侧「语义关联」可开启向量语义关联（默认关闭），填写 Embedding Base URL 和模型。API Key 选填，内网服务通常不需要。维度由首次向量响应自动识别并保存，不读取 LINKLINK_EMBEDDING_* 环境变量。保存后立即生效。
 - **可视化模型设置（无需重启）**：点击右上角设置图标即可配置 OpenAI 兼容 LLM 接口（Base URL / Model / API Key / Max Tokens），支持一键测试连接，保存后立即写入 `~/.linklink/config.toml` 并唤醒后台整理任务。
 - **单文件、零运行时依赖**：静态链接 CRT（`+crt-static`），内置 `redb` 存储与 `jieba-rs` 检索，无需安装 Node、Python 或外部数据库。
 

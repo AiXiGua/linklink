@@ -26,6 +26,7 @@ pub struct ImportedEntry {
 pub struct Store {
     db: Database,
     queue_runtime: std::sync::Mutex<queue::QueueRuntime>,
+    counts_cache: std::sync::RwLock<StoreCounts>,
 }
 
 #[derive(Debug, Clone, Default, serde::Serialize)]
@@ -66,6 +67,7 @@ impl Store {
         Ok(Self {
             db,
             queue_runtime: std::sync::Mutex::new(runtime),
+            counts_cache: std::sync::RwLock::new(StoreCounts::default()),
         })
     }
 
@@ -258,6 +260,16 @@ impl Store {
             }
         }
         Ok(out)
+    }
+
+    pub fn cached_counts(&self) -> StoreCounts {
+        self.counts_cache.read().unwrap().clone()
+    }
+
+    pub fn refresh_counts_cache(&self) {
+        if let Ok(counts) = self.counts() {
+            *self.counts_cache.write().unwrap() = counts;
+        }
     }
 
     pub fn counts(&self) -> Result<StoreCounts, String> {

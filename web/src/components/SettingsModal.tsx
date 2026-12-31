@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { ImportModal } from './ImportModal';
+import { SemanticSettings } from './SemanticSettings';
 import { ProxySettings } from './ProxySettings';
 import {
   PALETTES, PALETTE_META, PaletteId, ThemePref,
@@ -21,10 +22,11 @@ import {
 } from 'lucide-react';
 import { HealthResponse, SettingsResponse, UpdateState } from '../types';
 
-export type SettingsSection = 'model' | 'appearance' | 'import' | 'updates' | 'about';
+export type SettingsSection = 'model' | 'semantic' | 'appearance' | 'import' | 'updates' | 'about';
 
 const SECTIONS = [
   { id: 'model', label: '模型', icon: Cpu, desc: '配置用于后台整理记忆的 OpenAI 兼容模型。' },
+  { id: 'semantic', label: '语义关联', icon: Sparkles, desc: '配置可选的向量语义关联。默认关闭，保存后立即生效。' },
   { id: 'appearance', label: '外观', icon: Palette, desc: '选择喜欢的配色与显示模式，切换后立即生效并自动保存。' },
   { id: 'import', label: '导入', icon: Database, desc: '严格只读扫描本机数据，自动去重与脱敏，并在后台限速整理为长期记忆。' },
   { id: 'updates', label: '版本与更新', icon: ArrowUpCircle, desc: '从 GitHub 获取连连看的新版本与更新说明。' },
@@ -625,6 +627,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </div>
 
 
+            </section>
+
+            <section {...panelProps('semantic')}>
+              <SemanticSettings open={open && section === 'semantic'} />
             </section>
 
             <section {...panelProps('appearance')}>

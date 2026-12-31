@@ -333,3 +333,122 @@ mod tests {
         assert!(acquired, "lock/port not handed off after old process exit");
     }
 }
+
+/// Desktop watchdog decision: declare the backend offline only after repeated
+/// failed probes that span at least min_span. A single slow response must not
+/// replace the UI.
+#[derive(Debug, Clone)]
+pub struct OfflineDetector {
+    down: bool,
+    misses: u32,
+    first_fail: Option<Instant>,
+    min_misses: u32,
+    min_span: Duration,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HealthTransition {
+    None,
+    WentDown,
+    Recovered,
+}
+
+impl OfflineDetector {
+    pub fn new(min_misses: u32, min_span: Duration) -> Self {
+        Self {
+            down: false,
+            misses: 0,
+            first_fail: None,
+            min_misses: min_misses.max(1),
+            min_span,
+        }
+    }
+
+    pub fn is_down(&self) -> bool {
+        self.down
+    }
+
+    pub fn observe(&mut self, ok: bool, now: Instant) -> HealthTransition {
+        if ok {
+            self.misses = 0;
+            self.first_fail = None;
+            if self.down {
+                self.down = false;
+                return HealthTransition::Recovered;
+            }
+            return HealthTransition::None;
+        }
+        self.misses = self.misses.saturating_add(1);
+        let since = *self.first_fail.get_or_insert(now);
+        if !self.down
+            && self.misses >= self.min_misses
+            && now.saturating_duration_since(since) >= self.min_span
+        {
+            self.down = true;
+            return HealthTransition::WentDown;
+        }
+        HealthTransition::None
+    }
+}
+
+/// Show the empty-library import prompt only after the graph has loaded
+/// successfully and is actually empty. Unknown or still-loading stats must not
+/// open it, and a reload must not treat the initial empty graph as no data.
+pub fn should_show_empty_import_prompt(
+    graph_loaded: bool,
+    node_count: usize,
+    demo: bool,
+    filtered: bool,
+) -> bool {
+    graph_loaded && node_count == 0 && !demo && !filtered
+}
+
+#[cfg(test)]
+mod offline_tests {
+    use super::*;
+
+    #[test]
+    fn offline_requires_repeated_failures_over_span() {
+        let start = Instant::now();
+        let mut short = OfflineDetector::new(3, Duration::from_secs(9));
+        assert_eq!(short.observe(false, start), HealthTransition::None);
+        assert_eq!(short.observe(false, start + Duration::from_secs(1)), HealthTransition::None);
+        assert_eq!(short.observe(false, start + Duration::from_secs(2)), HealthTransition::None);
+        assert!(!short.is_down());
+        assert_eq!(
+            short.observe(false, start + Duration::from_secs(9)),
+            HealthTransition::WentDown
+        );
+        assert!(short.is_down());
+        assert_eq!(
+            short.observe(true, start + Duration::from_secs(10)),
+            HealthTransition::Recovered
+        );
+        assert!(!short.is_down());
+    }
+
+    #[test]
+    fn success_resets_failure_streak() {
+        let start = Instant::now();
+        let mut d = OfflineDetector::new(3, Duration::from_secs(9));
+        assert_eq!(d.observe(false, start), HealthTransition::None);
+        assert_eq!(d.observe(false, start + Duration::from_secs(5)), HealthTransition::None);
+        assert_eq!(d.observe(true, start + Duration::from_secs(6)), HealthTransition::None);
+        assert_eq!(d.observe(false, start + Duration::from_secs(12)), HealthTransition::None);
+        assert_eq!(d.observe(false, start + Duration::from_secs(16)), HealthTransition::None);
+        assert!(!d.is_down());
+        assert_eq!(
+            d.observe(false, start + Duration::from_secs(21)),
+            HealthTransition::WentDown
+        );
+    }
+
+    #[test]
+    fn empty_import_prompt_waits_for_loaded_graph() {
+        assert!(!should_show_empty_import_prompt(false, 0, false, false));
+        assert!(should_show_empty_import_prompt(true, 0, false, false));
+        assert!(!should_show_empty_import_prompt(true, 3, false, false));
+        assert!(!should_show_empty_import_prompt(true, 0, true, false));
+        assert!(!should_show_empty_import_prompt(true, 0, false, true));
+    }
+}

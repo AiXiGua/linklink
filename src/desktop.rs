@@ -93,28 +93,37 @@ fn create_tray_icon_rgba() -> Icon {
 }
 
 fn is_server_alive(base_url: &str) -> bool {
+    probe_health(base_url).0
+}
+
+fn probe_health(base_url: &str) -> (bool, u128, String) {
     let url = format!("{}/api/health", base_url);
+    let started = Instant::now();
     let rt = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
     {
         Ok(r) => r,
-        Err(_) => return false,
+        Err(_) => return (false, started.elapsed().as_millis(), "runtime".into()),
     };
-    rt.block_on(async {
+    let result = rt.block_on(async {
         let client = reqwest::Client::builder()
             .no_proxy()
-            .timeout(Duration::from_millis(450))
+            .timeout(Duration::from_millis(1500))
             .build()
-            .ok()?;
-        let resp = client.get(&url).send().await.ok()?;
+            .map_err(|e| e.to_string())?;
+        let resp = client.get(&url).send().await.map_err(|e| e.to_string())?;
         if resp.status().is_success() {
-            Some(())
+            Ok(())
         } else {
-            None
+            Err(format!("HTTP {}", resp.status().as_u16()))
         }
-    })
-    .is_some()
+    });
+    let ms = started.elapsed().as_millis();
+    match result {
+        Ok(()) => (true, ms, String::new()),
+        Err(err) => (false, ms, err),
+    }
 }
 
 
@@ -438,6 +447,9 @@ pub fn run_desktop_app(port_override: Option<u16>, launch: LaunchFlags) {
     let ipc_proxy = event_loop.create_proxy();
     let mut builder = WebViewBuilder::with_web_context(&mut web_context)
         .with_background_color(bg)
+        .with_additional_browser_args(
+            "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --enable-features=RemoveRedirectionBitmap --proxy-bypass-list=127.0.0.1;localhost;[::1];<local>",
+        )
         .with_devtools(cfg!(debug_assertions))
         .with_ipc_handler(move |req: wry::http::Request<String>| {
             if req.body().trim() == "retry" {
@@ -481,41 +493,38 @@ pub fn run_desktop_app(port_override: Option<u16>, launch: LaunchFlags) {
     if _webview_guard.is_some() {
         let proxy = event_loop.create_proxy();
         let sup = Arc::clone(&server);
-        let initially_ok = backend_ok;
+        let _initially_ok = backend_ok;
         std::thread::spawn(move || {
-            let mut up = initially_ok;
-            let mut misses = 0u32;
+            let mut detector = lifecycle::OfflineDetector::new(3, Duration::from_secs(9));
             loop {
-                std::thread::sleep(Duration::from_millis(if up { 1000 } else { 1500 }));
-                if sup.alive() {
-                    misses = 0;
-                    if !up {
-                        up = true;
-                        lifecycle::log_event("后端恢复，重新加载界面");
+                std::thread::sleep(Duration::from_millis(if detector.is_down() { 1500 } else { 1000 }));
+                let (ok, ms, err) = probe_health(&sup.base_url);
+                if !ok {
+                    lifecycle::log_event(&format!("健康检查失败 耗时={}ms {}", ms, err));
+                } else if ms > 1000 {
+                    lifecycle::log_event(&format!("健康检查偏慢 耗时={}ms", ms));
+                }
+                match detector.observe(ok, Instant::now()) {
+                    lifecycle::HealthTransition::WentDown => {
+                        lifecycle::log_event("后端无法访问，显示重连提示并尝试恢复");
+                        let _ = proxy.send_event(UserEvent::BackendDown);
+                    }
+                    lifecycle::HealthTransition::Recovered => {
+                        lifecycle::log_event("后端恢复，保留当前界面");
                         let _ = proxy.send_event(UserEvent::BackendUp);
                     }
-                    continue;
+                    lifecycle::HealthTransition::None => {}
                 }
-                misses += 1;
-                if up && misses < 2 {
-                    continue;
-                }
-                if up {
-                    up = false;
-                    lifecycle::log_event("后端无法访问，显示内置离线页面并尝试恢复");
-                    let _ = proxy.send_event(UserEvent::BackendDown);
-                }
-                if sup.recover() {
-                    misses = 0;
-                    up = true;
-                    lifecycle::log_event("后端恢复，重新加载界面");
-                    let _ = proxy.send_event(UserEvent::BackendUp);
+                if detector.is_down() && !ok {
+                    let _ = sup.recover();
                 }
             }
         });
     }
 
+    let showing_offline = Arc::new(AtomicBool::new(!backend_ok));
     let url_for_fallback = base_url.clone();
+
     let has_webview = _webview_guard.is_some();
 
     event_loop.run(move |event, _, control_flow| {
@@ -544,15 +553,33 @@ pub fn run_desktop_app(port_override: Option<u16>, launch: LaunchFlags) {
             Event::UserEvent(UserEvent::BackendDown) => {
                 if let Some(wv) = _webview_guard.as_ref() {
                     if server.alive() {
-                        let _ = wv.load_url(&url_for_fallback);
+                        if showing_offline.load(Ordering::SeqCst) {
+                            showing_offline.store(false, Ordering::SeqCst);
+                            let _ = wv.load_url(&url_for_fallback);
+                        } else {
+                            let _ = wv.evaluate_script(
+                                "window.__linklinkBackendDown=false;window.dispatchEvent(new CustomEvent('linklink-backend',{detail:{down:false}}));",
+                            );
+                        }
                     } else {
-                        let _ = wv.load_html(&offline_page_html(&url_for_fallback, false));
+                        // Keep the current page and state. The UI shows an overlay.
+                        // Only fall back to the built-in page if the app never loaded.
+                        let _ = wv.evaluate_script(
+                            "window.__linklinkBackendDown=true;window.dispatchEvent(new CustomEvent('linklink-backend',{detail:{down:true}}));",
+                        );
                     }
                 }
             }
             Event::UserEvent(UserEvent::BackendUp) => {
                 if let Some(wv) = _webview_guard.as_ref() {
-                    let _ = wv.load_url(&url_for_fallback);
+                    if showing_offline.load(Ordering::SeqCst) {
+                        showing_offline.store(false, Ordering::SeqCst);
+                        let _ = wv.load_url(&url_for_fallback);
+                    } else {
+                        let _ = wv.evaluate_script(
+                            "window.__linklinkBackendDown=false;window.dispatchEvent(new CustomEvent('linklink-backend',{detail:{down:false}}));",
+                        );
+                    }
                 }
             }
             _ => {}

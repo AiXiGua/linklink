@@ -19,6 +19,7 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
+import { shouldShowEmptyImportPrompt } from './emptyPrompt';
 import { DetailCard } from './components/DetailCard';
 import { GraphCanvas } from './components/GraphCanvas';
 import { ImportModal } from './components/ImportModal';
@@ -73,6 +74,8 @@ export default function App() {
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [updateInfo, setUpdateInfo] = useState<UpdateState | null>(null);
   const [importOpen, setImportOpen] = useState(false);
+  const [graphLoaded, setGraphLoaded] = useState(false);
+  const [backendDown, setBackendDown] = useState(() => Boolean((window as unknown as { __linklinkBackendDown?: boolean }).__linklinkBackendDown));
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [controlsExpanded, setControlsExpanded] = useState(false);
   const controlsRef = useRef<HTMLDivElement | null>(null);
@@ -154,11 +157,21 @@ export default function App() {
 
   useEffect(() => {
     chainRequest.current++;
-    setGraph({ nodes: [], edges: [], projects: [], demo: demoMode });
+    setGraphLoaded(false);
     setSelectedNodeId(null);
     setDetail(null);
     setQueryResult(null);
   }, [scope, demoMode]);
+
+  useEffect(() => {
+    (window as unknown as { __linklinkAppReady?: boolean }).__linklinkAppReady = true;
+    const onBackend = (ev: Event) => {
+      const down = Boolean((ev as CustomEvent<{ down?: boolean }>).detail?.down);
+      setBackendDown(down);
+    };
+    window.addEventListener('linklink-backend', onBackend);
+    return () => window.removeEventListener('linklink-backend', onBackend);
+  }, []);
 
   const fetchGraph = useCallback(async () => {
     const request = ++graphRequest.current;
@@ -167,7 +180,10 @@ export default function App() {
       const res = await fetch(`/api/graph?${qs.toString()}`);
       if (res.ok) {
         const data: GraphData = await res.json();
-        if (request === graphRequest.current) setGraph(data);
+        if (request === graphRequest.current) {
+          setGraph(data);
+          setGraphLoaded(true);
+        }
       }
     } catch {
       // ignore
@@ -338,7 +354,12 @@ export default function App() {
 
   const embedding = !demoMode ? health?.embedding : undefined;
   const vectorMode = embedding && embedding.state !== 'disabled';
-  const isEmptyReal = !demoMode && !semanticOnly && !projectFilter && graph.nodes.length === 0;
+  const isEmptyReal = shouldShowEmptyImportPrompt(
+    graphLoaded,
+    graph.nodes.length,
+    demoMode,
+    semanticOnly || Boolean(projectFilter),
+  );
   const { pref: themePref, mode: themeMode, palette, chainLayout } = useTheme();
   const themeTitle =
     themePref === 'light'
@@ -349,6 +370,15 @@ export default function App() {
 
   return (
     <div className="relative h-screen w-screen overflow-hidden v3-ambient text-slate-800 select-none">
+      {backendDown && (
+        <div className="fixed inset-0 z-[80] flex items-center justify-center bg-black/25 p-6" role="alertdialog" aria-live="assertive">
+          <div className="glass-panel max-w-md w-full rounded-3xl p-7 text-center">
+            <div className="mx-auto mb-4 h-8 w-8 animate-spin rounded-full border-2 border-indigo-200 border-t-indigo-600" />
+            <h1 className="mb-2 text-lg font-bold">正在重新连接本地服务…</h1>
+            <p className="text-sm leading-relaxed opacity-80">本地服务暂时没有响应，正在自动重试。当前界面会保留，恢复后自动关闭此提示。</p>
+          </div>
+        </div>
+      )}
       {/* Main Full-Bleed Canvas or List View */}
       {viewMode === 'graph' ? (
         <GraphCanvas

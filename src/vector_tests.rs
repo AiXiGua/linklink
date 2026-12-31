@@ -148,14 +148,14 @@ fn legacy_pointers_preserve_upstream_order_and_project_filter() {
 }
 #[test]
 fn configuration_and_dimensions_fail_closed() {
+    assert!(runtime("http://example.org/v1", "mock", true, true).provider().is_some());
     for url in [
-        "http://example.org/v1",
         "https://key@example.org/v1",
         "file:///tmp",
         "https://example.com/?token=secret",
         "",
     ] {
-        assert!(runtime(url, "mock", true, true).provider.is_none())
+        assert!(runtime(url, "mock", true, true).provider().is_none())
     }
     for v in [
         vec![0., 0.],

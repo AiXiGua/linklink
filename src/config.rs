@@ -16,6 +16,58 @@ pub struct Config {
     pub llm: LlmConfig,
     #[serde(default)]
     pub proxy: ProxyConfig,
+    #[serde(default)]
+    pub embedding: EmbeddingConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EmbeddingConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub api_key: String,
+    #[serde(default)]
+    pub queries: bool,
+    #[serde(default)]
+    pub relations: bool,
+    #[serde(default)]
+    pub relation_model: String,
+    /// Detected from the embedding response. Defaults to 4096 until the first success.
+    #[serde(default = "default_embedding_dimensions")]
+    pub detected_dimensions: usize,
+}
+
+fn default_embedding_dimensions() -> usize {
+    4096
+}
+
+impl Default for EmbeddingConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            base_url: String::new(),
+            model: String::new(),
+            api_key: String::new(),
+            queries: false,
+            relations: false,
+            relation_model: String::new(),
+            detected_dimensions: 4096,
+        }
+    }
+}
+
+impl EmbeddingConfig {
+    pub fn masked_api_key(&self) -> String {
+        if self.api_key.trim().is_empty() {
+            String::new()
+        } else {
+            "****".into()
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -92,6 +144,7 @@ impl Default for Config {
             auto_check_updates: default_auto_check_updates(),
             llm: LlmConfig::default(),
             proxy: ProxyConfig::default(),
+            embedding: EmbeddingConfig::default(),
         }
     }
 }
@@ -198,6 +251,8 @@ max_tokens = {}
         );
         let proxy = toml::to_string(&self.proxy).map_err(std::io::Error::other)?;
         let content = format!("{}\n[proxy]\n{}", content, proxy);
+        let embedding = toml::to_string(&self.embedding).map_err(std::io::Error::other)?;
+        let content = format!("{}\n[embedding]\n{}", content, embedding);
         std::fs::write(config_path, content)
     }
 

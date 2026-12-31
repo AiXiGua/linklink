@@ -41,6 +41,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/settings", get(get_settings))
         .route("/settings/llm", put(update_llm_settings))
         .route("/settings/llm/test", post(test_llm_settings))
+        .route("/settings/embedding", get(get_embedding_settings).put(update_embedding_settings))
+        .route("/settings/embedding/test", post(test_embedding_settings))
         .route("/settings/theme", get(get_theme).put(update_theme))
         .route("/update/status", get(update_status))
         .route("/update/check", post(update_check))
@@ -60,7 +62,29 @@ pub fn build_router(state: AppState) -> Router {
         .nest("/api", api)
         .fallback(static_handler)
         .layer(middleware::from_fn(localhost_guard))
+        .layer(middleware::from_fn(log_slow_requests))
         .with_state(state)
+}
+
+fn graph_build_limit() -> &'static tokio::sync::Semaphore {
+    static LIMIT: std::sync::OnceLock<tokio::sync::Semaphore> = std::sync::OnceLock::new();
+    LIMIT.get_or_init(|| tokio::sync::Semaphore::new(2))
+}
+
+async fn log_slow_requests(req: Request, next: Next) -> Response {
+    let path = req.uri().path().to_string();
+    let started = std::time::Instant::now();
+    let response = next.run(req).await;
+    let elapsed = started.elapsed();
+    if elapsed > std::time::Duration::from_secs(1) && path != "/api/events" {
+        crate::lifecycle::log_event(&format!(
+            "慢请求 {} {} ms status={}",
+            path,
+            elapsed.as_millis(),
+            response.status().as_u16()
+        ));
+    }
+    response
 }
 
 async fn localhost_guard(req: Request, next: Next) -> Response {
@@ -98,7 +122,9 @@ async fn localhost_guard(req: Request, next: Next) -> Response {
 }
 
 async fn health(State(state): State<AppState>) -> impl IntoResponse {
-    let counts = state.store.counts().unwrap_or_default();
+    // Watchdog and UI poll this endpoint. Serve cached counts so the probe never
+    // waits on redb or a long write.
+    let counts = state.store.cached_counts();
     let cfg = state.config.read().unwrap().clone();
     Json(serde_json::json!({
         "status": "ok",
@@ -117,6 +143,115 @@ async fn health(State(state): State<AppState>) -> impl IntoResponse {
         },
         "counts": counts,
     }))
+}
+
+
+fn embedding_public(cfg: &crate::config::EmbeddingConfig, state: &AppState) -> serde_json::Value {
+    let status = state.vectors.status();
+    serde_json::json!({
+        "enabled": cfg.enabled,
+        "base_url": cfg.base_url,
+        "model": cfg.model,
+        "api_key_masked": cfg.masked_api_key(),
+        "api_key_set": !cfg.api_key.trim().is_empty(),
+        "queries": cfg.queries,
+        "relations": cfg.relations,
+        "relation_model": cfg.relation_model,
+        "detected_dimensions": cfg.detected_dimensions,
+        "status": status,
+    })
+}
+
+async fn get_embedding_settings(State(state): State<AppState>) -> impl IntoResponse {
+    let cfg = state.config.read().unwrap().embedding.clone();
+    Json(embedding_public(&cfg, &state))
+}
+
+#[derive(Deserialize)]
+struct EmbeddingSettingsRequest {
+    #[serde(default)]
+    enabled: bool,
+    #[serde(default)]
+    base_url: String,
+    #[serde(default)]
+    model: String,
+    #[serde(default)]
+    api_key: Option<String>,
+    #[serde(default)]
+    clear_api_key: bool,
+    #[serde(default)]
+    queries: bool,
+    #[serde(default)]
+    relations: bool,
+    #[serde(default)]
+    relation_model: String,
+}
+
+fn merge_embedding(saved: &crate::config::EmbeddingConfig, req: EmbeddingSettingsRequest) -> crate::config::EmbeddingConfig {
+    let mut next = saved.clone();
+    next.enabled = req.enabled;
+    next.base_url = req.base_url.trim().to_string();
+    next.model = req.model.trim().to_string();
+    next.queries = req.queries;
+    next.relations = req.relations;
+    next.relation_model = req.relation_model.trim().to_string();
+    if req.clear_api_key {
+        next.api_key.clear();
+    } else if let Some(key) = req.api_key {
+        if !key.trim().is_empty() {
+            next.api_key = key.trim().to_string();
+        }
+    }
+    if next.detected_dimensions == 0 {
+        next.detected_dimensions = 4096;
+    }
+    next
+}
+
+async fn update_embedding_settings(
+    State(state): State<AppState>,
+    Json(req): Json<EmbeddingSettingsRequest>,
+) -> Response {
+    let saved = state.config.read().unwrap().embedding.clone();
+    let next = merge_embedding(&saved, req);
+    if next.enabled && (next.base_url.is_empty() || next.model.is_empty()) {
+        return (StatusCode::BAD_REQUEST, "启用语义关联时需要填写 Embedding Base URL 和模型").into_response();
+    }
+    if next.enabled && crate::vectors::Provider::from_settings(&next).is_none() {
+        return (StatusCode::BAD_REQUEST, "Embedding Base URL 无效，请使用 http 或 https 地址").into_response();
+    }
+    {
+        let mut cfg = state.config.write().unwrap();
+        cfg.embedding = next.clone();
+        if let Err(e) = cfg.save(&state.data_dir) {
+            return (StatusCode::INTERNAL_SERVER_ERROR, e).into_response();
+        }
+    }
+    state.vectors.apply_settings(&next);
+    let _ = state.events.send(LiveEvent::SettingsUpdated);
+    Json(embedding_public(&next, &state)).into_response()
+}
+
+async fn test_embedding_settings(
+    State(state): State<AppState>,
+    Json(req): Json<EmbeddingSettingsRequest>,
+) -> Response {
+    let saved = state.config.read().unwrap().embedding.clone();
+    let mut probe = merge_embedding(&saved, req);
+    probe.enabled = true;
+    let started = std::time::Instant::now();
+    match crate::vectors::test_embedding(&probe).await {
+        Ok(dims) => Json(serde_json::json!({
+            "ok": true,
+            "dimensions": dims,
+            "latency_ms": started.elapsed().as_millis(),
+        })).into_response(),
+        Err(err) => Json(serde_json::json!({
+            "ok": false,
+            "error": err,
+            "latency_ms": started.elapsed().as_millis(),
+        })).into_response(),
+    }
 }
 
 async fn get_settings(State(state): State<AppState>) -> impl IntoResponse {
@@ -924,17 +1059,26 @@ async fn get_graph(
             params.include_superseded,
             true,
         );
-        return Json(g.filter_semantic(params.semantic_only));
+        return Json(g.filter_semantic(params.semantic_only)).into_response();
     }
-    let mems = state.store.list_memories().unwrap_or_default();
-    let g = crate::graph::build_indexed_graph(
-        &mems,
-        params.project.as_deref(),
-        params.include_superseded,
-        false,
-        &state.vectors.snapshot(),
-    );
-    Json(g.filter_semantic(params.semantic_only))
+    let permit = graph_build_limit().acquire().await.ok();
+    let built = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let mems = state.store.list_memories().unwrap_or_default();
+        crate::graph::build_indexed_graph(
+            &mems,
+            params.project.as_deref(),
+            params.include_superseded,
+            false,
+            &state.vectors.snapshot(),
+        )
+        .filter_semantic(params.semantic_only)
+    })
+    .await;
+    match built {
+        Ok(g) => Json(g).into_response(),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "图谱计算失败").into_response(),
+    }
 }
 
 #[derive(Deserialize)]
@@ -969,25 +1113,39 @@ async fn query_graph(
             params.project.as_deref(),
             max_hops,
         );
-        return Json(res);
+        return Json(res).into_response();
     }
     let query = if params.focus_id.is_none() {
         state.vectors.query(&params.q).await
     } else { None };
-    let mems = state.store.list_memories().unwrap_or_default();
-    let g = crate::graph::build_indexed_graph(&mems, params.project.as_deref(), true, false,
-        &state.vectors.snapshot()).filter_semantic(params.semantic_only);
-    let idx = state.search.read().unwrap();
-    let res = crate::graph::expand_indexed_query(
-        &g,
-        &idx,
-        &params.q,
-        params.focus_id.as_deref(),
-        params.project.as_deref(),
-        max_hops,
-        query.as_ref(),
-    );
-    Json(res)
+    let permit = graph_build_limit().acquire().await.ok();
+    let built = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let mems = state.store.list_memories().unwrap_or_default();
+        let g = crate::graph::build_indexed_graph(
+            &mems,
+            params.project.as_deref(),
+            true,
+            false,
+            &state.vectors.snapshot(),
+        )
+        .filter_semantic(params.semantic_only);
+        let idx = state.search.read().unwrap();
+        crate::graph::expand_indexed_query(
+            &g,
+            &idx,
+            &params.q,
+            params.focus_id.as_deref(),
+            params.project.as_deref(),
+            max_hops,
+            query.as_ref(),
+        )
+    })
+    .await;
+    match built {
+        Ok(res) => Json(res).into_response(),
+        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "查询计算失败").into_response(),
+    }
 }
 
 #[derive(Deserialize)]
@@ -1538,6 +1696,60 @@ mod tests {
         let store = Store::open(&path).unwrap();
         let p = store.queue_progress(true).unwrap();
         assert_eq!((p.total, p.done, p.remaining), (2, 1, 1));
+    }
+
+    #[tokio::test]
+    async fn health_stays_fast_while_graph_is_built() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = test_state(dir.path(), "http://127.0.0.1:9");
+        let now = now_ms();
+        for i in 0..180 {
+            let mem = Memory {
+                id: format!("mem_{i}"),
+                kind: MemoryKind::Decision,
+                title: format!("端口冲突处理 {i}"),
+                content: "服务启动时端口被占用，构建卡住，连接超时后使用指数退避。内存泄漏导致内存持续增长。".repeat(4),
+                project: format!("p{}", i % 4),
+                tags: vec!["端口".into(), format!("t{}", i % 6)],
+                status: MemoryStatus::Active,
+                superseded_by: None,
+                supersedes: None,
+                source_session_id: Some(format!("s{}", i % 20)),
+                created_at: now,
+                updated_at: now,
+                history: vec![],
+            };
+            state.store.put_memory(&mem).unwrap();
+        }
+        state.store.refresh_counts_cache();
+        let app = build_router(state);
+        let graph_app = app.clone();
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop2 = stop.clone();
+        let graph_task = tokio::spawn(async move {
+            while !stop2.load(std::sync::atomic::Ordering::Relaxed) {
+                let req = Request::builder().uri("/api/graph").body(Body::empty()).unwrap();
+                let _ = graph_app.clone().oneshot(req).await;
+            }
+        });
+        let mut samples = Vec::new();
+        for _ in 0..30 {
+            let started = std::time::Instant::now();
+            let req = Request::builder().uri("/api/health").body(Body::empty()).unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert!(resp.status().is_success());
+            samples.push(started.elapsed().as_millis());
+            let started = std::time::Instant::now();
+            let req = Request::builder().uri("/api/queue/progress").body(Body::empty()).unwrap();
+            let resp = app.clone().oneshot(req).await.unwrap();
+            assert!(resp.status().is_success());
+            samples.push(started.elapsed().as_millis());
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let _ = graph_task.await;
+        samples.sort();
+        let p95 = samples[(samples.len() * 95 / 100).min(samples.len() - 1)];
+        assert!(p95 < 200, "p95 {p95} ms samples {samples:?}");
     }
 }
 

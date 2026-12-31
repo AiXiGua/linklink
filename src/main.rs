@@ -240,7 +240,7 @@ pub async fn run_serve_fallible(
 
     let addr = format!("{}:{}", config.host, config.port);
     let state = AppState {
-        vectors: Arc::new(vectors::Runtime::from_env()),
+        vectors: Arc::new(vectors::Runtime::from_settings(&config.embedding)),
         config: Arc::new(RwLock::new(config)),
         data_dir: data_dir.clone(),
         store,
@@ -257,6 +257,15 @@ pub async fn run_serve_fallible(
         tokio::spawn(async move {
             tokio::time::sleep(std::time::Duration::from_secs(3)).await;
             let _ = updater::check_for_updates(us, dd, false).await;
+        });
+    }
+
+    state.store.refresh_counts_cache();
+    {
+        let store = state.store.clone();
+        std::thread::spawn(move || loop {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            store.refresh_counts_cache();
         });
     }
 
@@ -282,6 +291,7 @@ pub async fn run_serve_fallible(
         data_dir.display()
     );
 
+    state.vectors.attach_persist(state.config.clone(), state.data_dir.clone());
     vectors::spawn(state.vectors.clone(), state.store.clone(), state.events.clone());
     let app = http::build_router(state);
     if let Err(e) = axum::serve(listener, app).await {

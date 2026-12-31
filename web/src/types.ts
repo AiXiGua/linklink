@@ -56,9 +56,28 @@ export interface GraphNode {
   degree: number;
 }
 
-export type EdgeKind = 'supersedes' | 'same_session' | 'shared_tag' | 'similarity';
+export type EdgeKind = 'supersedes' | 'same_session' | 'shared_tag' | 'similarity' | 'semantic';
 
 export interface GraphEdge {
+  source_updated_at?: number;
+  target_updated_at?: number;
+  semantic?: {
+    relation?: {
+      source: string;
+      target: string;
+      source_quote: string;
+      target_quote: string;
+      status: 'unverified';
+      kind: 'solves' | 'depends_on' | 'supports';
+      confidence: number;
+    };
+    concept: string;
+    evidence: [string, string];
+    status: 'inferred' | 'confirmed';
+    direction: 'undirected';
+    similarity: number;
+    version: string;
+  };
   id: string;
   source: string;
   target: string;
@@ -112,6 +131,12 @@ export interface MemoryDetailResponse {
 }
 
 export interface HealthResponse {
+  embedding?: {
+    state: 'disabled' | 'invalid' | 'indexing' | 'degraded' | 'ready';
+    indexed: number;
+    queries: boolean;
+    relations: boolean;
+  };
   status: string;
   name: string;
   version: string;

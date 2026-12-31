@@ -1,5 +1,6 @@
 use crate::model::{Memory, MemoryKind, MemoryStatus};
 use crate::search::{is_generic_term, is_stopword, tokenize, SearchIndex};
+use crate::semantic::{Concepts, Match, TOP_K};
 use serde::Serialize;
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -35,10 +36,16 @@ pub enum EdgeKind {
     SameSession,
     SharedTag,
     Similarity,
+    Semantic,
 }
 
 #[derive(Debug, Clone, Serialize)]
 pub struct GraphEdge {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub semantic: Option<Match>,
+    /// Snapshot revisions for source and target, in evidence order.
+    pub source_updated_at: i64,
+    pub target_updated_at: i64,
     pub id: String,
     pub source: String,
     pub target: String,
@@ -82,13 +89,41 @@ pub struct GraphQueryResult {
     pub edges: Vec<QueryActiveEdge>,
 }
 
+impl GraphData {
+    pub fn filter_semantic(mut self, only: bool) -> Self {
+        if only {
+            self.edges.retain(|e| e.semantic.is_some());
+            let mut degree = HashMap::new();
+            for e in &self.edges {
+                *degree.entry(&e.source).or_insert(0) += 1;
+                *degree.entry(&e.target).or_insert(0) += 1;
+            }
+            self.nodes.retain_mut(|n| {
+                n.degree = degree.get(&n.id).copied().unwrap_or(0);
+                n.degree != 0
+            });
+        }
+        self
+    }
+}
+
 /// Builds the full memory relationship graph without extra LLM calls.
-/// Edges come from: supersede history, same session, specific shared tags, and TF-IDF cosine similarity.
+/// Edges come from: supersede history, same session, specific shared tags, TF-IDF cosine similarity and mutual concept neighbors.
 pub fn build_graph(
     memories: &[Memory],
     project_filter: Option<&str>,
     include_superseded: bool,
     demo: bool,
+) -> GraphData {
+    build_indexed_graph(memories, project_filter, include_superseded, demo, &Default::default())
+}
+
+pub fn build_indexed_graph(
+    memories: &[Memory],
+    project_filter: Option<&str>,
+    include_superseded: bool,
+    demo: bool,
+    vectors: &crate::vectors::Snapshot,
 ) -> GraphData {
     let proj_filter = project_filter
         .map(|p| p.trim().to_lowercase())
@@ -185,6 +220,10 @@ pub fn build_graph(
     // Collect candidate edges keyed by unordered pair (min_idx, max_idx)
     let mut candidates: Vec<(usize, usize, EdgeKind, f64, String)> = Vec::new();
 
+    let concepts: Vec<_> = filtered.iter().map(|m| Concepts::memory(m)).collect();
+    let dense: Vec<_> = filtered.iter().map(|m| vectors.vector(m)).collect();
+    // Retain O(nK) semantic candidates even if all documents cover one topic.
+    let mut nearest = vec![Vec::<(usize, f64)>::new(); n];
     for i in 0..n {
         let a = filtered[i];
         let a_tags: HashSet<String> = a.tags.iter().map(|t| t.to_lowercase()).collect();
@@ -200,6 +239,23 @@ pub fn build_graph(
             if is_supersede {
                 candidates.push((i, j, EdgeKind::Supersedes, 1.0, "结论演进".to_string()));
                 continue;
+            }
+
+            let similarity = dense[i].zip(dense[j]).and_then(|(x,y)| vectors.score(x,y))
+                .or_else(|| concepts[i].similarity(&concepts[j]));
+            if let Some(score) = similarity {
+                for (from, to) in [(i, j), (j, i)] {
+                    let list = &mut nearest[from];
+                    list.push((to, score));
+                    // Prefer nearby revisions on ties so a popular topic isn't
+                    // monopolized by the same few IDs on every node.
+                    list.sort_by(|(a, x), (b, y)| {
+                        y.total_cmp(x)
+                            .then_with(|| from.abs_diff(*a).cmp(&from.abs_diff(*b)))
+                            .then_with(|| filtered[*a].id.cmp(&filtered[*b].id))
+                    });
+                    list.truncate(TOP_K);
+                }
             }
 
             // 2. Same session
@@ -284,8 +340,8 @@ pub fn build_graph(
                 }
             } else if cos_sim >= SIMILARITY_THRESHOLD {
                 let label = match top_term {
-                    Some(t) if !is_generic_term(&t) => format!("语义相近 · {}", t),
-                    _ => "内容相近".to_string(),
+                    Some(t) if !is_generic_term(&t) => format!("词法相近 · {}", t),
+                    _ => "词法相近".to_string(),
                 };
                 let weight = (0.36 + cos_sim * 0.56).min(0.82);
                 candidates.push((i, j, EdgeKind::Similarity, weight, label));
@@ -302,6 +358,7 @@ pub fn build_graph(
     let mut deg = vec![0usize; n];
     let mut edges = Vec::new();
 
+    let mut pairs = HashMap::new();
     for (i, j, kind, weight, label) in candidates {
         // Always keep Supersedes edges; cap others at MAX_EDGES_PER_NODE
         if kind != EdgeKind::Supersedes
@@ -311,10 +368,14 @@ pub fn build_graph(
         }
         deg[i] += 1;
         deg[j] += 1;
+        pairs.insert((i, j), edges.len());
         let src = filtered[i].id.clone();
         let dst = filtered[j].id.clone();
         let edge_id = format!("e_{}_{}", i, j);
         edges.push(GraphEdge {
+            source_updated_at: filtered[i].updated_at,
+            target_updated_at: filtered[j].updated_at,
+            semantic: None,
             id: edge_id,
             source: src,
             target: dst,
@@ -322,6 +383,40 @@ pub fn build_graph(
             weight: (weight * 1000.0).round() / 1000.0,
             label,
         });
+    }
+
+    // Keep existing edge types and their budget. Attach a second reason rather
+    // than drawing parallel edges. Mutual top-K caps both endpoints.
+    for (i, list) in nearest.iter().enumerate() {
+        for &(j, _) in list {
+            if i >= j || !nearest[j].iter().any(|&(k, _)| k == i) {
+                continue;
+            }
+            let Some(hit) = vectors.compare(filtered[i], filtered[j])
+                .or_else(|| concepts[i].compare(&concepts[j])) else { continue };
+            let label = format!("语义推断 · {}", hit.concept);
+            let weight = 0.8 * hit.similarity;
+            if let Some(&idx) = pairs.get(&(i, j)) {
+                let edge = &mut edges[idx];
+                edge.label.push_str(&format!(" / {label}"));
+                edge.semantic = Some(hit);
+                edge.weight = edge.weight.max(weight);
+            } else {
+                deg[i] += 1;
+                deg[j] += 1;
+                edges.push(GraphEdge {
+                    id: format!("s_{}_{}", filtered[i].id, filtered[j].id),
+                    source: filtered[i].id.clone(),
+                    target: filtered[j].id.clone(),
+                    kind: EdgeKind::Semantic,
+                    weight,
+                    label,
+                    source_updated_at: filtered[i].updated_at,
+                    target_updated_at: filtered[j].updated_at,
+                    semantic: Some(hit),
+                });
+            }
+        }
     }
 
     let nodes: Vec<GraphNode> = filtered
@@ -370,7 +465,9 @@ fn cosine_with_top_term(
             let prod = wa * wb;
             dot += prod;
             let term_rank = if is_generic_term(term) { prod * 0.35 } else { prod };
-            if term_rank > best_contrib {
+            if term_rank > best_contrib
+                || (term_rank == best_contrib && Some(term.as_str()) < best_term)
+            {
                 best_contrib = term_rank;
                 best_term = Some(term.as_str());
             }
@@ -393,6 +490,18 @@ pub fn expand_graph_query(
     project: Option<&str>,
     max_hops: u8,
 ) -> GraphQueryResult {
+    expand_indexed_query(graph, search, query, focus_id, project, max_hops, None)
+}
+
+pub fn expand_indexed_query(
+    graph: &GraphData,
+    search: &SearchIndex,
+    query: &str,
+    focus_id: Option<&str>,
+    project: Option<&str>,
+    max_hops: u8,
+    vector: Option<&crate::vectors::Query>,
+) -> GraphQueryResult {
     let node_ids: HashSet<&str> = graph.nodes.iter().map(|n| n.id.as_str()).collect();
 
     let mut seed_scores: Vec<(String, f64)> = Vec::new();
@@ -401,12 +510,13 @@ pub fn expand_graph_query(
             seed_scores.push((fid.to_string(), 10.0));
         }
     } else if !query.trim().is_empty() {
-        let hits = search.search_memories(query, None, project, true, 8);
+        let hits = search.rank_memories(query, None, project, true, usize::MAX, true, vector);
+        let hits: Vec<_> = hits.into_iter()
+            .filter(|h| node_ids.contains(h.memory.id.as_str()))
+            .take(8)
+            .collect();
         let top_score = hits.first().map(|h| h.score).unwrap_or(1.0).max(0.01);
         for hit in hits {
-            if !node_ids.contains(hit.memory.id.as_str()) {
-                continue;
-            }
             if seed_scores.is_empty() || hit.score >= top_score * SEED_SCORE_RATIO {
                 seed_scores.push((hit.memory.id, hit.score));
             }

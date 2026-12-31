@@ -403,7 +403,7 @@ function hashStr(s: string): number {
 
 function graphStructureKey(graph: GraphData): string {
   const nIds = graph.nodes.map((n) => n.id).sort().join(',');
-  const eIds = graph.edges.map((e) => e.id).sort().join(',');
+  const eIds = graph.edges.map((e) => JSON.stringify([e.id, e.source, e.target, e.label, e.weight, e.semantic?.relation?.kind])).sort().join(',');
   return (graph.demo ? '1' : '0') + '|' + nIds + '|' + eIds;
 }
 
@@ -1730,6 +1730,8 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
         const fadeOut = hasChain || (hoverId && !isHoverEdge);
         ctx.strokeStyle = fadeOut
           ? th.edgeFaded
+          : e.semantic
+          ? '#0d9488'
           : sameProj
           ? th.edge
           : th.edgeCross;
@@ -1946,7 +1948,9 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
             y1,
             cpx,
             cpy,
-            text: e.label,
+            text: e.semantic?.relation
+              ? `未核实 · ${{ depends_on: '依赖', solves: '解决', supports: '支持' }[e.semantic.relation.kind]}`
+              : e.semantic ? `推断 · ${e.semantic.concept}` : e.label,
             color: fromG.a,
             priority: isHoveredChainEdge || isHoverEdge ? 3 : hop === 1 ? 2 : 1,
             isHover: Boolean(isHoverEdge || isHoveredChainEdge),
@@ -1989,7 +1993,7 @@ const GraphCanvasInner: React.FC<GraphCanvasProps> = ({
         edgeLabelCandidates.sort((a, b) => b.priority - a.priority);
         const placedEdgeLabels: Box[] = [];
         const tSamples = [0.5, 0.42, 0.58, 0.35, 0.65];
-        const normalOffsets = [0, -14, 14, -26, 26];
+        const normalOffsets = [0, -14, 14, -26, 26, -42, 42];
 
         for (const item of edgeLabelCandidates) {
           if (!item.isHover && placedEdgeLabels.length >= 10) break;

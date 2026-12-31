@@ -13,6 +13,7 @@ use tokio::sync::{broadcast, Notify};
 
 #[derive(Clone)]
 pub struct AppState {
+    pub vectors: Arc<crate::vectors::Runtime>,
     pub config: Arc<RwLock<Config>>,
     pub data_dir: PathBuf,
     pub store: Arc<Store>,
@@ -210,7 +211,7 @@ pub async fn process_job(
         } else {
             Some(session.project.as_str())
         };
-        idx.search_memories(&query_seed, None, proj, false, 6)
+        idx.rank_memories(&query_seed, None, proj, false, 6, false, None)
     };
 
     let related_text = if related.is_empty() {

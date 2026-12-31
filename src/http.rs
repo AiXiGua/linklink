@@ -106,6 +106,8 @@ async fn health(State(state): State<AppState>) -> impl IntoResponse {
         "version": env!("CARGO_PKG_VERSION"),
         "port": cfg.port,
         "search_mode": "bm25_jieba_graph",
+        "semantic_mode": "local_tech_v1",
+        "embedding": state.vectors.status(),
         "llm": {
             "base_url": cfg.llm.base_url,
             "model": cfg.llm.model,
@@ -594,6 +596,8 @@ struct ListMemoriesQuery {
 
 #[derive(Serialize)]
 struct MemoryItemResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    semantic: Option<crate::semantic::Match>,
     #[serde(flatten)]
     memory: Memory,
     score: f64,
@@ -614,18 +618,22 @@ async fn list_memories(
             limit,
         )
     } else {
+        let vector = state.vectors.query(&params.q).await;
         let idx = state.search.read().unwrap();
-        idx.search_memories(
+        idx.rank_memories(
             &params.q,
             kind,
             params.project.as_deref(),
             params.include_superseded,
             limit,
+            true,
+            vector.as_ref(),
         )
     };
     let items: Vec<MemoryItemResponse> = hits
         .into_iter()
         .map(|h| MemoryItemResponse {
+            semantic: h.semantic,
             memory: h.memory,
             score: h.score,
         })
@@ -700,6 +708,20 @@ struct DemoFlagQuery {
     demo: bool,
 }
 
+// Only annotate IDs already included by the existing detail endpoint.
+fn related_evidence(mem: &Memory, related: &[Memory], vectors: &crate::vectors::Snapshot) -> serde_json::Value {
+    use crate::semantic::Concepts;
+    let source = Concepts::memory(mem);
+    let hits: Vec<_> = related.iter()
+        .filter(|m| !mem.project.is_empty() && mem.project == m.project)
+        .filter_map(|m| {
+            let hit = vectors.compare(mem,m).or_else(|| source.compare(&Concepts::memory(m)))?;
+            Some(serde_json::json!({"source": mem.id, "target": m.id, "semantic": hit}))
+        })
+        .collect();
+    serde_json::Value::Array(hits)
+}
+
 async fn get_memory(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -718,6 +740,7 @@ async fn get_memory(
         return Ok(Json(serde_json::json!({
             "memory": mem,
             "related": related,
+            "semantic_related": related_evidence(&mem, &related, &Default::default()),
             "source_session": source_session,
             "source_messages": [],
             "demo": true,
@@ -732,7 +755,8 @@ async fn get_memory(
         return Err((StatusCode::NOT_FOUND, "未找到该记忆".to_string()));
     };
 
-    let related = state.search.read().unwrap().related_memories(&mem, 6);
+    let vectors = state.vectors.snapshot();
+    let related = state.search.read().unwrap().related_with_vectors(&mem, 6, &vectors);
     let source_session = match &mem.source_session_id {
         Some(sid) => state.store.get_session(sid).ok().flatten(),
         None => None,
@@ -745,6 +769,7 @@ async fn get_memory(
     Ok(Json(serde_json::json!({
         "memory": mem,
         "related": related,
+        "semantic_related": related_evidence(&mem, &related, &vectors),
         "source_session": source_session,
         "source_messages": source_messages,
         "demo": false,
@@ -875,6 +900,8 @@ async fn list_projects(
 #[derive(Deserialize)]
 struct GraphParams {
     #[serde(default)]
+    semantic_only: bool,
+    #[serde(default)]
     project: Option<String>,
     #[serde(default = "default_true")]
     include_superseded: bool,
@@ -897,20 +924,23 @@ async fn get_graph(
             params.include_superseded,
             true,
         );
-        return Json(g);
+        return Json(g.filter_semantic(params.semantic_only));
     }
     let mems = state.store.list_memories().unwrap_or_default();
-    let g = build_graph(
+    let g = crate::graph::build_indexed_graph(
         &mems,
         params.project.as_deref(),
         params.include_superseded,
         false,
+        &state.vectors.snapshot(),
     );
-    Json(g)
+    Json(g.filter_semantic(params.semantic_only))
 }
 
 #[derive(Deserialize)]
 struct GraphQueryParams {
+    #[serde(default)]
+    semantic_only: bool,
     #[serde(default)]
     q: String,
     #[serde(default)]
@@ -930,7 +960,7 @@ async fn query_graph(
     let max_hops = params.hops.unwrap_or(2).clamp(1, 3);
     if params.demo {
         let ds = demo_dataset();
-        let g = build_graph(&ds.memories, params.project.as_deref(), true, true);
+        let g = build_graph(&ds.memories, params.project.as_deref(), true, true).filter_semantic(params.semantic_only);
         let res = expand_graph_query(
             &g,
             &ds.search,
@@ -941,16 +971,21 @@ async fn query_graph(
         );
         return Json(res);
     }
+    let query = if params.focus_id.is_none() {
+        state.vectors.query(&params.q).await
+    } else { None };
     let mems = state.store.list_memories().unwrap_or_default();
-    let g = build_graph(&mems, params.project.as_deref(), true, false);
+    let g = crate::graph::build_indexed_graph(&mems, params.project.as_deref(), true, false,
+        &state.vectors.snapshot()).filter_semantic(params.semantic_only);
     let idx = state.search.read().unwrap();
-    let res = expand_graph_query(
+    let res = crate::graph::expand_indexed_query(
         &g,
         &idx,
         &params.q,
         params.focus_id.as_deref(),
         params.project.as_deref(),
         max_hops,
+        query.as_ref(),
     );
     Json(res)
 }
@@ -1150,6 +1185,7 @@ mod tests {
         config.save(dir).unwrap();
         let (events, _) = broadcast::channel(64);
         AppState {
+            vectors: Arc::new(crate::vectors::Runtime::disabled()),
             config: Arc::new(RwLock::new(config)),
             data_dir: dir.to_path_buf(),
             store: Arc::new(Store::open(&dir.join("data.redb")).unwrap()),
@@ -1220,6 +1256,56 @@ mod tests {
         let status = response.status();
         let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
         (status, String::from_utf8(bytes.to_vec()).unwrap())
+    }
+
+    #[tokio::test]
+    async fn semantic_search_respects_scope_and_never_contacts_llm() {
+        let dir = tempfile::tempdir().unwrap();
+        let (url, captured, handle) = mock_llm().await;
+        let state = test_state(dir.path(), &url);
+        let mut ids = Vec::new();
+        for (project, title) in [("alpha", "端口被占用"), ("beta", "EADDRINUSE"),
+                                 ("alpha", "address already in use")] {
+            let body = serde_json::json!({
+                "kind":"pitfall", "title": title, "content": title, "project":project
+            });
+            let (status, raw) = call(&state, "POST", "/api/memories", Some(body)).await;
+            assert_eq!(status, StatusCode::CREATED);
+            let m: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            ids.push(m["id"].as_str().unwrap().to_owned());
+        }
+        let (_, health) = call(&state, "GET", "/api/health", None).await;
+        let health: serde_json::Value = serde_json::from_str(&health).unwrap();
+        assert_eq!(health["search_mode"], "bm25_jieba_graph");
+        assert_eq!(health["embedding"]["state"], "disabled");
+        assert_eq!(health["embedding"]["queries"], false);
+        assert_eq!(health["embedding"]["relations"], false);
+        let (_, list) = call(&state, "GET", "/api/memories?project=beta", None).await;
+        let list: serde_json::Value = serde_json::from_str(&list).unwrap();
+        let first = &list["items"][0];
+        assert_eq!(first["id"], ids[1]);
+        assert_eq!(first["content"], "EADDRINUSE");
+        assert_eq!(first["score"], 0.0);
+        assert!(first.get("semantic").is_none());
+        for model in ["missing-model", ""] {
+            state.config.write().unwrap().llm.model = model.into();
+            let (_, body) = call(&state, "GET",
+                "/api/memories?q=EADDRINUSE&project=alpha", None).await;
+            let result: serde_json::Value = serde_json::from_str(&body).unwrap();
+            assert_eq!(result["items"].as_array().unwrap().len(), 2);
+            assert_eq!(result["items"][0]["semantic"]["status"], "inferred");
+            assert!(!body.contains(&ids[1]));
+        }
+        let (_, detail) = call(&state, "GET", &format!("/api/memories/{}", ids[0]), None).await;
+        let result: serde_json::Value = serde_json::from_str(&detail).unwrap();
+        assert_eq!(result["semantic_related"][0]["target"], ids[2]);
+        assert!(!detail.contains(&ids[1]));
+        let (_, graph) = call(&state, "GET",
+            "/api/graph/query?semantic_only=true&project=alpha&q=EADDRINUSE", None).await;
+        assert!(graph.contains(&ids[0]) && graph.contains(&ids[2]));
+        assert!(!graph.contains(&ids[1]));
+        assert!(captured.lock().unwrap().is_empty());
+        handle.abort();
     }
 
     #[tokio::test]

@@ -256,6 +256,10 @@ mod tests {
 
     #[test]
     fn waits_for_child_exit_and_times_out_for_live_process() {
+        #[cfg(windows)]
+        let mut child = std::process::Command::new("python")
+            .args(["-c", "import time; time.sleep(0.6)"]).spawn().unwrap();
+        #[cfg(not(windows))]
         let mut child = std::process::Command::new("sleep").arg("0.6").spawn().unwrap();
         let pid = child.id();
         assert!(pid_alive(pid));

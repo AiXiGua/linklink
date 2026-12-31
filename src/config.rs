@@ -80,7 +80,7 @@ fn default_llm_api_key() -> String {
 fn default_llm_max_tokens() -> u32 {
     option_env!("LINKLINK_DEFAULT_LLM_MAX_TOKENS")
         .and_then(|s| s.parse().ok())
-        .unwrap_or(8192)
+        .unwrap_or(16384)
 }
 
 impl Default for LlmConfig {

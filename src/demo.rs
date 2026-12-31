@@ -414,7 +414,7 @@ fn build_demo_dataset() -> DemoDataset {
             project: "rust-gateway",
             session: "demo_ses_gw_1",
             title: "推理模型 max_tokens 过小会导致只有思考没有正文",
-            content: "带 reasoning_content 的推理模型会先消耗 token 输出思考过程，max_tokens 低于 2048 容易截断正文，默认设为 8192 更稳妥。",
+            content: "带 reasoning_content 的推理模型会先消耗 token 输出思考过程，max_tokens 低于 2048 容易截断正文，默认设为 16384 更稳妥。",
             tags: &["llm", "sse", "推理模型"],
             days_ago: 15,
             supersedes: None,

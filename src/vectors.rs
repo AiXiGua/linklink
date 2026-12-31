@@ -26,6 +26,7 @@ pub(crate) struct Provider {
     threshold: f64,
     queries: bool,
     judge: Option<String>,
+    max_tokens: u32,
     fingerprint: String,
 }
 
@@ -96,6 +97,7 @@ impl Provider {
             threshold,
             queries: true,
             judge: (!judge.trim().is_empty()).then_some(judge),
+            max_tokens: cfg.llm.max_tokens.max(512),
             fingerprint,
         })
     }
@@ -151,11 +153,21 @@ impl Provider {
         let response = self.post("chat/completions",json!({
             "model": self.judge.as_ref()?,
             "temperature": 0,
-            "max_tokens": 450,
+            "max_tokens": self.max_tokens,
             "response_format": {"type":"json_object"},
             "messages":[{"role":"system","content":prompt},{"role":"user","content":data.to_string()}]
         })).await?;
-        let raw = response["choices"][0]["message"]["content"].as_str()?;
+        let choice = &response["choices"][0];
+        let finish = choice["finish_reason"].as_str().unwrap_or("");
+        let raw = choice["message"]["content"].as_str().unwrap_or("");
+        let reasoning = choice["message"]["reasoning_content"].as_str().unwrap_or("");
+        if finish == "length" || (raw.trim().is_empty() && !reasoning.trim().is_empty()) {
+            tracing::warn!("关系判定输出被截断，按无法判定处理");
+            return Some(None);
+        }
+        if raw.trim().is_empty() {
+            return None;
+        }
         Some(validate(raw, a, b))
     }
 }

@@ -130,7 +130,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [embedStatus, setEmbedStatus] = useState<{indexed?: number; pending?: number; relations_count?: number; last_error?: string | null; state?: string} | null>(null);
   const [testLines, setTestLines] = useState<Array<{ok: boolean; text: string}>>([]);
   const [apiKey, setApiKey] = useState('');
-  const [maxTokens, setMaxTokens] = useState('8192');
+  const [maxTokens, setMaxTokens] = useState('16384');
   const [saving, setSaving] = useState(false);
   const [testing, setTesting] = useState(false);
   const formRevision = useRef(0);
@@ -157,7 +157,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         setModel(data.llm.model);
         setEmbeddingModel(data.llm.embedding_model || '');
         setEmbedStatus((data as SettingsResponse & { embedding?: typeof embedStatus }).embedding || null);
-        setMaxTokens(String(data.llm.max_tokens || 8192));
+        setMaxTokens(String(data.llm.max_tokens || 16384));
       })
       .catch(() => {});
     fetch('/api/update/status')
@@ -362,7 +362,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           base_url: baseUrl.trim(),
           model: model.trim(),
           api_key: apiKey.trim() || undefined,
-          max_tokens: Number(maxTokens) || 8192,
+          max_tokens: Number(maxTokens) || 16384,
           embedding_model: embeddingModel.trim(),
         }),
       });

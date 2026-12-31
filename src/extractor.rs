@@ -53,6 +53,8 @@ pub fn spawn_worker(state: AppState) {
             let now = now_ms();
             let due = state.store.list_due_jobs(now).unwrap_or_default();
             if due.is_empty() {
+                state.vectors.extraction_busy.store(false, std::sync::atomic::Ordering::SeqCst);
+                state.vectors.wake_relations();
                 tokio::select! {
                     _ = state.worker_notify.notified() => {},
                     _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => {},
@@ -62,6 +64,7 @@ pub fn spawn_worker(state: AppState) {
 
             let cfg_snapshot = state.config.read().unwrap().clone();
             if !cfg_snapshot.is_llm_configured() {
+                state.vectors.extraction_busy.store(false, std::sync::atomic::Ordering::SeqCst);
                 // Defer jobs gently until user configures LLM in Settings
                 for job in due {
                     let deferred = PendingJob {
@@ -78,6 +81,7 @@ pub fn spawn_worker(state: AppState) {
                 continue;
             }
 
+            state.vectors.extraction_busy.store(true, std::sync::atomic::Ordering::SeqCst);
             let mut active_llm: Option<(crate::config::LlmConfig, LlmClient)> = None;
 
             for queued in due {

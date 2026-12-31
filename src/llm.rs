@@ -96,6 +96,7 @@ pub struct LlmClient {
 impl LlmClient {
     pub fn new(cfg: LlmConfig) -> Self {
         let http = reqwest::Client::builder()
+            .no_proxy()
             .connect_timeout(Duration::from_secs(15))
             .timeout(Duration::from_secs(120))
             .build()

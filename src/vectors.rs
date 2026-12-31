@@ -41,23 +41,23 @@ fn revision(m: &Memory) -> String {
 
 impl Provider {
     fn configure(get: impl Fn(&str) -> String) -> Option<Self> {
-        Self::from_settings(&crate::config::EmbeddingConfig {
-            enabled: true,
-            base_url: get("URL"),
-            model: get("MODEL"),
-            api_key: get("API_KEY"),
-            queries: get("QUERIES") == "1",
-            relations: get("RELATIONS") == "1",
-            relation_model: get("RELATION_MODEL"),
-            detected_dimensions: get("DIMENSIONS").parse().unwrap_or(4096),
-        })
+        let mut cfg = crate::config::Config::default();
+        cfg.llm.base_url = get("URL");
+        cfg.llm.embedding_model = get("MODEL");
+        cfg.llm.api_key = get("API_KEY");
+        cfg.llm.model = {
+            let judge = get("RELATION_MODEL");
+            if judge.trim().is_empty() { "summary".into() } else { judge }
+        };
+        cfg.detected_dimensions = get("DIMENSIONS").parse().unwrap_or(4096);
+        Self::from_settings(&cfg)
     }
 
-    pub fn from_settings(cfg: &crate::config::EmbeddingConfig) -> Option<Self> {
-        if !cfg.enabled {
+    pub fn from_settings(cfg: &crate::config::Config) -> Option<Self> {
+        if cfg.llm.embedding_model.trim().is_empty() {
             return None;
         }
-        let base = cfg.base_url.clone();
+        let base = cfg.llm.base_url.clone();
         let url = Url::parse(base.trim()).ok()?;
         if !url.username().is_empty()
             || url.password().is_some()
@@ -72,7 +72,7 @@ impl Provider {
         }
         let url = url.as_str().trim_end_matches('/').to_owned();
         let dims = if (2..=8192).contains(&cfg.detected_dimensions) { cfg.detected_dimensions } else { 4096 };
-        let model = cfg.model.clone();
+        let model = cfg.llm.embedding_model.clone();
         let threshold = 0.82;
         if !(2..=8192).contains(&dims)
             || model.trim().is_empty()
@@ -81,7 +81,7 @@ impl Provider {
             return None;
         }
         let fingerprint = digest(&("openai-v1", &url, &model));
-        let judge = cfg.relation_model.clone();
+        let judge = cfg.llm.model.clone();
         Some(Self {
             client: Client::builder()
                 .no_proxy()
@@ -90,12 +90,12 @@ impl Provider {
                 .build()
                 .ok()?,
             url,
-            key: cfg.api_key.clone(),
+            key: cfg.llm.api_key.clone(),
             model,
             dims: std::sync::atomic::AtomicUsize::new(dims),
             threshold,
-            queries: cfg.queries,
-            judge: (cfg.relations && !judge.trim().is_empty()).then_some(judge),
+            queries: true,
+            judge: (!judge.trim().is_empty()).then_some(judge),
             fingerprint,
         })
     }
@@ -370,6 +370,11 @@ pub struct Runtime {
     pending: std::sync::atomic::AtomicUsize,
     wake: tokio::sync::Notify,
     persist: Mutex<Option<(Arc<std::sync::RwLock<crate::config::Config>>, std::path::PathBuf)>>,
+    usable: std::sync::atomic::AtomicBool,
+    failures: std::sync::atomic::AtomicU32,
+    retry_at: Mutex<Option<Instant>>,
+    relations_done: std::sync::atomic::AtomicUsize,
+    pub extraction_busy: std::sync::atomic::AtomicBool,
 }
 impl Runtime {
     pub fn disabled() -> Self {
@@ -383,9 +388,14 @@ impl Runtime {
             pending: std::sync::atomic::AtomicUsize::new(0),
             wake: tokio::sync::Notify::new(),
             persist: Mutex::new(None),
+            usable: std::sync::atomic::AtomicBool::new(false),
+            failures: std::sync::atomic::AtomicU32::new(0),
+            retry_at: Mutex::new(None),
+            relations_done: std::sync::atomic::AtomicUsize::new(0),
+            extraction_busy: std::sync::atomic::AtomicBool::new(false),
         }
     }
-    pub fn from_settings(cfg: &crate::config::EmbeddingConfig) -> Self {
+    pub fn from_settings(cfg: &crate::config::Config) -> Self {
         let runtime = Self::disabled();
         runtime.apply_settings(cfg);
         runtime
@@ -394,6 +404,7 @@ impl Runtime {
         let runtime = Self::disabled();
         *runtime.provider.write().unwrap() = provider.map(Arc::new);
         let enabled = runtime.provider().is_some();
+        runtime.usable.store(enabled, std::sync::atomic::Ordering::SeqCst);
         *runtime.status.write().unwrap() = if enabled { "indexing" } else { "disabled" };
         runtime
     }
@@ -407,23 +418,24 @@ impl Runtime {
     ) {
         *self.persist.lock().unwrap() = Some((config, data_dir));
     }
-    pub fn apply_settings(&self, cfg: &crate::config::EmbeddingConfig) {
-        let next = if cfg.enabled {
-            Provider::from_settings(cfg).map(Arc::new)
-        } else {
-            None
-        };
-        let invalid = cfg.enabled && next.is_none();
+    pub fn apply_settings(&self, cfg: &crate::config::Config) {
+        let wanted = !cfg.llm.embedding_model.trim().is_empty();
+        let next = Provider::from_settings(cfg).map(Arc::new);
+        let invalid = wanted && next.is_none();
         *self.provider.write().unwrap() = next;
+        self.usable.store(false, std::sync::atomic::Ordering::SeqCst);
+        self.failures.store(0, std::sync::atomic::Ordering::SeqCst);
+        *self.retry_at.lock().unwrap() = None;
         *self.status.write().unwrap() = if invalid {
             "invalid"
-        } else if cfg.enabled {
-            "indexing"
+        } else if wanted {
+            "probing"
         } else {
             "disabled"
         };
-        if !cfg.enabled {
+        if !wanted {
             *self.snapshot.write().unwrap() = Arc::new(Snapshot::default());
+            *self.last_error.write().unwrap() = None;
         }
         self.wake.notify_waiters();
     }
@@ -432,12 +444,73 @@ impl Runtime {
             return;
         };
         let mut cfg = config.write().unwrap();
-        if cfg.embedding.detected_dimensions != dims {
-            cfg.embedding.detected_dimensions = dims;
+        if cfg.detected_dimensions != dims {
+            cfg.detected_dimensions = dims;
             let _ = cfg.save(&dir);
         }
     }
+
+    pub fn wake_relations(&self) {
+        self.wake.notify_waiters();
+    }
+
+    pub async fn probe_if_needed(&self) {
+        let Some(p) = self.provider() else {
+            return;
+        };
+        if self.usable.load(std::sync::atomic::Ordering::SeqCst) {
+            return;
+        }
+        if self
+            .retry_at
+            .lock()
+            .unwrap()
+            .is_some_and(|t| Instant::now() < t)
+        {
+            return;
+        }
+        let result = tokio::time::timeout(
+            Duration::from_secs(12),
+            p.embed("linklink embedding probe"),
+        )
+        .await;
+        match result {
+            Ok(Some(_)) => {
+                self.usable.store(true, std::sync::atomic::Ordering::SeqCst);
+                self.failures.store(0, std::sync::atomic::Ordering::SeqCst);
+                *self.retry_at.lock().unwrap() = None;
+                *self.last_error.write().unwrap() = None;
+                *self.status.write().unwrap() = "indexing";
+                if DIMENSION_CHANGED.swap(false, std::sync::atomic::Ordering::SeqCst) {
+                    self.remember_dimension(p.dims.load(std::sync::atomic::Ordering::SeqCst));
+                }
+            }
+            _ => {
+                let failures = self.failures.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                let backoff = (2u64.saturating_pow(failures.min(6))).min(60);
+                *self.retry_at.lock().unwrap() = Some(Instant::now() + Duration::from_secs(backoff));
+                *self.last_error.write().unwrap() = Some("Embedding 暂时不可用，已回退到关键词检索".into());
+                *self.status.write().unwrap() = "degraded";
+            }
+        }
+    }
+
+    pub fn mark_unavailable(&self, reason: &str) {
+        if self.provider().is_none() {
+            return;
+        }
+        self.usable.store(false, std::sync::atomic::Ordering::SeqCst);
+        let failures = self.failures.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        let backoff = (2u64.saturating_pow(failures.min(6))).min(60);
+        *self.retry_at.lock().unwrap() = Some(Instant::now() + Duration::from_secs(backoff));
+        *self.last_error.write().unwrap() = Some(reason.to_string());
+        *self.status.write().unwrap() = "degraded";
+    }
+
     pub fn snapshot(&self) -> Arc<Snapshot> {
+        if !self.usable.load(std::sync::atomic::Ordering::SeqCst) {
+            return Arc::new(Snapshot::default());
+        }
         self.snapshot.read().unwrap().clone()
     }
     pub fn status(&self) -> Value {
@@ -447,6 +520,7 @@ impl Runtime {
             "queries": self.provider().as_ref().is_some_and(|p| p.queries),
             "relations": self.provider().as_ref().is_some_and(|p| p.judge.is_some()),
             "pending": self.pending.load(std::sync::atomic::Ordering::Relaxed),
+            "relations_count": self.snapshot.read().unwrap().relations.len(),
             "last_error": self.last_error.read().unwrap().clone(),
             "dimensions": self.provider().map(|p| p.dims.load(std::sync::atomic::Ordering::SeqCst)),
         })
@@ -555,7 +629,7 @@ impl Worker {
             let input = format!("{}\n{}", m.title, m.content);
             let Some(vector) = p.embed(&input).await else {
                 self.fail(key.clone());
-                *runtime.last_error.write().unwrap() = Some("向量请求失败".into());
+                runtime.mark_unavailable("Embedding 暂时不可用，已回退到关键词检索");
                 pending.insert(key);
                 continue;
             };
@@ -581,7 +655,7 @@ impl Worker {
         };
         let mut candidates = HashSet::new();
         let settled = pending.iter().all(|key| self.retries.contains_key(key));
-        if let Some(model) = &p.judge {
+        if let Some(model) = p.judge.as_ref().filter(|_| !runtime.extraction_busy.load(std::sync::atomic::Ordering::SeqCst)) {
             // One same-project nomination per row. Ignore failed rows so one
             // invalid provider response cannot suppress all healthy relations.
             if settled {
@@ -658,7 +732,7 @@ impl Worker {
                 }
             }
         }
-        if p.judge.is_none() || settled {
+        if (p.judge.is_none() || settled) && !runtime.extraction_busy.load(std::sync::atomic::Ordering::SeqCst) {
             self.decisions.retain(|k, _| {
                 if candidates.contains(k) {
                     true
@@ -698,7 +772,7 @@ fn current(store: &Store, m: &Memory) -> bool {
 }
 
 
-pub async fn test_embedding(cfg: &crate::config::EmbeddingConfig) -> Result<usize, String> {
+pub async fn test_embedding(cfg: &crate::config::Config) -> Result<usize, String> {
     let provider = Provider::from_settings(cfg).ok_or_else(|| "Embedding 配置无效，请检查 Base URL 和模型".to_string())?;
     let vector = provider
         .embed("linklink embedding connection test")
@@ -712,11 +786,19 @@ pub fn spawn(runtime: Arc<Runtime>, store: Arc<Store>, events: broadcast::Sender
     tokio::spawn(async move {
         let mut worker = Worker::load(&store);
         loop {
-            let (notify, busy) = worker.step(&store, &runtime).await.unwrap_or_else(|| {
+            runtime.probe_if_needed().await;
+            let (notify, busy) = if runtime.provider().is_some()
+                && !runtime.usable.load(std::sync::atomic::Ordering::SeqCst)
+            {
+                (false, true)
+            } else {
+                worker.step(&store, &runtime).await.unwrap_or_else(|| {
+
                 worker = Worker::load(&store);
                 *runtime.status.write().unwrap() = "degraded";
                 (true, false)
-            });
+                })
+            };
             if notify {
                 let _ = events.send(LiveEvent::VectorsUpdated);
             }

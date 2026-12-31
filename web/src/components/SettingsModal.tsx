@@ -1,6 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { ImportModal } from './ImportModal';
-import { SemanticSettings } from './SemanticSettings';
 import { ProxySettings } from './ProxySettings';
 import {
   PALETTES, PALETTE_META, PaletteId, ThemePref,
@@ -22,11 +21,10 @@ import {
 } from 'lucide-react';
 import { HealthResponse, SettingsResponse, UpdateState } from '../types';
 
-export type SettingsSection = 'model' | 'semantic' | 'appearance' | 'import' | 'updates' | 'about';
+export type SettingsSection = 'model' | 'appearance' | 'import' | 'updates' | 'about';
 
 const SECTIONS = [
   { id: 'model', label: '模型', icon: Cpu, desc: '配置用于后台整理记忆的 OpenAI 兼容模型。' },
-  { id: 'semantic', label: '语义关联', icon: Sparkles, desc: '配置可选的向量语义关联。默认关闭，保存后立即生效。' },
   { id: 'appearance', label: '外观', icon: Palette, desc: '选择喜欢的配色与显示模式，切换后立即生效并自动保存。' },
   { id: 'import', label: '导入', icon: Database, desc: '严格只读扫描本机数据，自动去重与脱敏，并在后台限速整理为长期记忆。' },
   { id: 'updates', label: '版本与更新', icon: ArrowUpCircle, desc: '从 GitHub 获取连连看的新版本与更新说明。' },
@@ -128,6 +126,9 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [settings, setSettings] = useState<SettingsResponse | null>(null);
   const [baseUrl, setBaseUrl] = useState('');
   const [model, setModel] = useState('');
+  const [embeddingModel, setEmbeddingModel] = useState('');
+  const [embedStatus, setEmbedStatus] = useState<{indexed?: number; pending?: number; relations_count?: number; last_error?: string | null; state?: string} | null>(null);
+  const [testLines, setTestLines] = useState<Array<{ok: boolean; text: string}>>([]);
   const [apiKey, setApiKey] = useState('');
   const [maxTokens, setMaxTokens] = useState('8192');
   const [saving, setSaving] = useState(false);
@@ -154,6 +155,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         setSettings(data);
         setBaseUrl(data.llm.base_url);
         setModel(data.llm.model);
+        setEmbeddingModel(data.llm.embedding_model || '');
+        setEmbedStatus((data as SettingsResponse & { embedding?: typeof embedStatus }).embedding || null);
         setMaxTokens(String(data.llm.max_tokens || 8192));
       })
       .catch(() => {});
@@ -360,6 +363,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           model: model.trim(),
           api_key: apiKey.trim() || undefined,
           max_tokens: Number(maxTokens) || 8192,
+          embedding_model: embeddingModel.trim(),
         }),
       });
       if (!res.ok) {
@@ -392,6 +396,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     const revision = formRevision.current;
     setTesting(true);
     setFeedback(null);
+    setTestLines([]);
     try {
       const res = await fetch('/api/settings/llm/test', {
         method: 'POST',
@@ -401,6 +406,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           model: model.trim(),
           api_key: apiKey.trim(),
           max_tokens: tokens,
+          embedding_model: embeddingModel.trim(),
         }),
       });
       const body = await res.text();
@@ -412,14 +418,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       }
       if (!res.ok) throw new Error(data.message || body || '测试失败');
       if (revision !== formRevision.current || !isOpen.current) return;
-      const testedModel = data.model || model.trim();
-      const message = data.message || '';
-      setFeedback({
-        ok: Boolean(data.ok),
-        msg: data.ok
-          ? message + '（耗时 ' + data.latency_ms + 'ms）'
-          : '连接失败：' + (data.model ? message : '模型 ' + testedModel + '：' + message),
-      });
+      const lines = [{ ok: Boolean(data.ok), text: data.message || (data.ok ? '摘要模型正常' : '摘要模型失败') }];
+      const embedding = (data as { embedding?: { ok?: boolean; message?: string } | null }).embedding;
+      if (embeddingModel.trim() && embedding) {
+        lines.push({ ok: Boolean(embedding.ok), text: embedding.message || (embedding.ok ? 'Embedding 正常' : 'Embedding 失败') });
+      }
+      setTestLines(lines);
+      setFeedback(null);
     } catch (e: unknown) {
       if (revision !== formRevision.current || !isOpen.current) return;
       setFeedback({ ok: false, msg: e instanceof Error ? e.message : '测试失败' });
@@ -541,7 +546,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             <div className="settings-model-grid">
               <div className="min-w-0">
                 <label htmlFor="settings-model" className="block text-xs font-medium text-slate-600 mb-1">
-                  模型名称 (Model)
+                  摘要模型
                 </label>
                 <input
  id="settings-model"
@@ -589,6 +594,36 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               />
             </div>
 
+            <div>
+              <label htmlFor="settings-embedding-model" className="block text-xs font-medium text-slate-600 mb-1">
+                Embedding 模型
+                <span className="ml-2 font-normal text-[11px] text-slate-400">选填，留空则不使用语义关联</span>
+              </label>
+              <input
+                id="settings-embedding-model"
+                type="text"
+                value={embeddingModel}
+                onChange={(e) => { setEmbeddingModel(e.target.value); formRevision.current += 1; setFeedback(null); setTestLines([]); }}
+                placeholder="选填，留空则不使用语义关联"
+                className="w-full rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-mono text-slate-800 focus:outline-none focus:border-indigo-400 focus:ring-2 focus:ring-indigo-100"
+              />
+            </div>
+
+            {testLines.length > 0 && (
+              <div className="space-y-1">
+                {testLines.map((line) => (
+                  <div key={line.text} className={'p-2.5 rounded-xl text-xs border ' + (line.ok ? 'bg-emerald-50 border-emerald-200 text-emerald-800' : 'bg-rose-50 border-rose-200 text-rose-700')}>
+                    {line.text}
+                  </div>
+                ))}
+              </div>
+            )}
+
+            <div className="rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-[11px] leading-relaxed text-slate-600">
+              向量 已生成 {embedStatus?.indexed ?? 0} / 待处理 {embedStatus?.pending ?? 0} · 已判定关系 {embedStatus?.relations_count ?? 0}
+              {embedStatus?.last_error ? ' · 最近错误：' + embedStatus.last_error : ''}
+            </div>
+
             {feedback && (
               <div
                 className={`p-3 rounded-xl text-xs flex items-start gap-2 border ${
@@ -627,10 +662,6 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
           </div>
 
 
-            </section>
-
-            <section {...panelProps('semantic')}>
-              <SemanticSettings open={open && section === 'semantic'} />
             </section>
 
             <section {...panelProps('appearance')}>

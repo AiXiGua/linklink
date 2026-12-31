@@ -41,8 +41,6 @@ pub fn build_router(state: AppState) -> Router {
         .route("/settings", get(get_settings))
         .route("/settings/llm", put(update_llm_settings))
         .route("/settings/llm/test", post(test_llm_settings))
-        .route("/settings/embedding", get(get_embedding_settings).put(update_embedding_settings))
-        .route("/settings/embedding/test", post(test_embedding_settings))
         .route("/settings/theme", get(get_theme).put(update_theme))
         .route("/update/status", get(update_status))
         .route("/update/check", post(update_check))
@@ -146,114 +144,6 @@ async fn health(State(state): State<AppState>) -> impl IntoResponse {
 }
 
 
-fn embedding_public(cfg: &crate::config::EmbeddingConfig, state: &AppState) -> serde_json::Value {
-    let status = state.vectors.status();
-    serde_json::json!({
-        "enabled": cfg.enabled,
-        "base_url": cfg.base_url,
-        "model": cfg.model,
-        "api_key_masked": cfg.masked_api_key(),
-        "api_key_set": !cfg.api_key.trim().is_empty(),
-        "queries": cfg.queries,
-        "relations": cfg.relations,
-        "relation_model": cfg.relation_model,
-        "detected_dimensions": cfg.detected_dimensions,
-        "status": status,
-    })
-}
-
-async fn get_embedding_settings(State(state): State<AppState>) -> impl IntoResponse {
-    let cfg = state.config.read().unwrap().embedding.clone();
-    Json(embedding_public(&cfg, &state))
-}
-
-#[derive(Deserialize)]
-struct EmbeddingSettingsRequest {
-    #[serde(default)]
-    enabled: bool,
-    #[serde(default)]
-    base_url: String,
-    #[serde(default)]
-    model: String,
-    #[serde(default)]
-    api_key: Option<String>,
-    #[serde(default)]
-    clear_api_key: bool,
-    #[serde(default)]
-    queries: bool,
-    #[serde(default)]
-    relations: bool,
-    #[serde(default)]
-    relation_model: String,
-}
-
-fn merge_embedding(saved: &crate::config::EmbeddingConfig, req: EmbeddingSettingsRequest) -> crate::config::EmbeddingConfig {
-    let mut next = saved.clone();
-    next.enabled = req.enabled;
-    next.base_url = req.base_url.trim().to_string();
-    next.model = req.model.trim().to_string();
-    next.queries = req.queries;
-    next.relations = req.relations;
-    next.relation_model = req.relation_model.trim().to_string();
-    if req.clear_api_key {
-        next.api_key.clear();
-    } else if let Some(key) = req.api_key {
-        if !key.trim().is_empty() {
-            next.api_key = key.trim().to_string();
-        }
-    }
-    if next.detected_dimensions == 0 {
-        next.detected_dimensions = 4096;
-    }
-    next
-}
-
-async fn update_embedding_settings(
-    State(state): State<AppState>,
-    Json(req): Json<EmbeddingSettingsRequest>,
-) -> Response {
-    let saved = state.config.read().unwrap().embedding.clone();
-    let next = merge_embedding(&saved, req);
-    if next.enabled && (next.base_url.is_empty() || next.model.is_empty()) {
-        return (StatusCode::BAD_REQUEST, "启用语义关联时需要填写 Embedding Base URL 和模型").into_response();
-    }
-    if next.enabled && crate::vectors::Provider::from_settings(&next).is_none() {
-        return (StatusCode::BAD_REQUEST, "Embedding Base URL 无效，请使用 http 或 https 地址").into_response();
-    }
-    {
-        let mut cfg = state.config.write().unwrap();
-        cfg.embedding = next.clone();
-        if let Err(e) = cfg.save(&state.data_dir) {
-            return (StatusCode::INTERNAL_SERVER_ERROR, e).into_response();
-        }
-    }
-    state.vectors.apply_settings(&next);
-    let _ = state.events.send(LiveEvent::SettingsUpdated);
-    Json(embedding_public(&next, &state)).into_response()
-}
-
-async fn test_embedding_settings(
-    State(state): State<AppState>,
-    Json(req): Json<EmbeddingSettingsRequest>,
-) -> Response {
-    let saved = state.config.read().unwrap().embedding.clone();
-    let mut probe = merge_embedding(&saved, req);
-    probe.enabled = true;
-    let started = std::time::Instant::now();
-    match crate::vectors::test_embedding(&probe).await {
-        Ok(dims) => Json(serde_json::json!({
-            "ok": true,
-            "dimensions": dims,
-            "latency_ms": started.elapsed().as_millis(),
-        })).into_response(),
-        Err(err) => Json(serde_json::json!({
-            "ok": false,
-            "error": err,
-            "latency_ms": started.elapsed().as_millis(),
-        })).into_response(),
-    }
-}
-
 async fn get_settings(State(state): State<AppState>) -> impl IntoResponse {
     let cfg = state.config.read().unwrap().clone();
     Json(serde_json::json!({
@@ -266,8 +156,10 @@ async fn get_settings(State(state): State<AppState>) -> impl IntoResponse {
             "api_key_masked": cfg.masked_api_key(),
             "api_key_set": !cfg.llm.api_key.trim().is_empty(),
             "max_tokens": cfg.llm.max_tokens,
+            "embedding_model": cfg.llm.embedding_model,
             "configured": cfg.is_llm_configured(),
-        }
+        },
+        "embedding": state.vectors.status(),
     }))
 }
 
@@ -281,6 +173,8 @@ struct UpdateLlmRequest {
     clear_api_key: Option<bool>,
     #[serde(default)]
     max_tokens: Option<u32>,
+    #[serde(default)]
+    embedding_model: Option<String>,
 }
 
 async fn update_llm_settings(
@@ -311,6 +205,9 @@ async fn update_llm_settings(
         if let Some(mt) = req.max_tokens {
             cfg.llm.max_tokens = mt.clamp(256, 131072);
         }
+        if let Some(embedding_model) = req.embedding_model {
+            cfg.llm.embedding_model = embedding_model.trim().to_string();
+        }
         cfg.clone()
     };
 
@@ -335,6 +232,13 @@ async fn update_llm_settings(
         state.worker_notify.notify_one();
     }
 
+    state.vectors.apply_settings(&updated_cfg);
+    {
+        let vectors = state.vectors.clone();
+        tokio::spawn(async move {
+            vectors.probe_if_needed().await;
+        });
+    }
     let _ = state.events.send(LiveEvent::SettingsUpdated);
 
     Ok(Json(serde_json::json!({
@@ -345,8 +249,10 @@ async fn update_llm_settings(
             "api_key_masked": updated_cfg.masked_api_key(),
             "api_key_set": !updated_cfg.llm.api_key.trim().is_empty(),
             "max_tokens": updated_cfg.llm.max_tokens,
+            "embedding_model": updated_cfg.llm.embedding_model,
             "configured": updated_cfg.is_llm_configured(),
-        }
+        },
+        "embedding": state.vectors.status(),
     })))
 }
 
@@ -360,6 +266,8 @@ struct TestLlmRequest {
     api_key: Option<String>,
     #[serde(default)]
     max_tokens: Option<u32>,
+    #[serde(default)]
+    embedding_model: Option<String>,
 }
 
 fn resolve_test_llm(
@@ -372,6 +280,9 @@ fn resolve_test_llm(
     }
     if let Some(model) = req.model {
         llm.model = model.trim().to_string();
+    }
+    if let Some(embedding_model) = req.embedding_model {
+        llm.embedding_model = embedding_model.trim().to_string();
     }
     if llm.base_url.trim().is_empty() || llm.model.trim().is_empty() {
         return Err("base_url 和 model 不能为空".to_string());
@@ -426,8 +337,33 @@ async fn test_llm_settings(
     };
 
     let model = llm_cfg.model.clone();
+    let embedding_model = llm_cfg.embedding_model.trim().to_string();
     let max_tokens = llm_cfg.max_tokens;
     let key = llm_cfg.api_key.trim().to_string();
+    let embed_cfg = {
+        let mut cfg = state.config.read().unwrap().clone();
+        cfg.llm = llm_cfg.clone();
+        cfg.llm.embedding_model = embedding_model.clone();
+        cfg
+    };
+    let embedding_result = if embedding_model.is_empty() {
+        None
+    } else {
+        let started = std::time::Instant::now();
+        Some(match crate::vectors::test_embedding(&embed_cfg).await {
+            Ok(dims) => serde_json::json!({
+                "ok": true,
+                "dimensions": dims,
+                "latency_ms": started.elapsed().as_millis() as u64,
+                "message": format!("Embedding 正常 · 维度 {}", dims),
+            }),
+            Err(err) => serde_json::json!({
+                "ok": false,
+                "latency_ms": started.elapsed().as_millis() as u64,
+                "message": format!("Embedding 失败 · {}", err),
+            }),
+        })
+    };
     let start = std::time::Instant::now();
     let client = LlmClient::new(llm_cfg);
     let messages = vec![
@@ -446,7 +382,8 @@ async fn test_llm_settings(
             "model": model,
             "max_tokens": max_tokens,
             "latency_ms": start.elapsed().as_millis() as u64,
-            "message": format!("连接成功（模型: {}，响应: {}）", model, reply.trim().chars().take(40).collect::<String>()),
+            "message": format!("摘要模型正常 · {:.1}s", start.elapsed().as_secs_f64()),
+            "embedding": embedding_result,
         })).into_response(),
         Err(err) => {
             let safe_err = if key.len() >= 4 && key != "not-needed" {
@@ -459,7 +396,8 @@ async fn test_llm_settings(
                 "model": model,
                 "max_tokens": max_tokens,
                 "latency_ms": start.elapsed().as_millis() as u64,
-                "message": format!("模型 {}：{}", model, safe_err),
+                "message": format!("摘要模型失败 · {}", safe_err),
+                "embedding": embedding_result,
             })).into_response()
         }
     }
@@ -1490,7 +1428,7 @@ mod tests {
         let result: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(result["ok"], true);
         assert_eq!(result["model"], "form-model");
-        assert!(result["message"].as_str().unwrap().contains("form-model"));
+        assert!(result["message"].as_str().unwrap().contains("摘要模型正常"));
         {
             let calls = saved_calls.lock().unwrap();
             assert_eq!(calls[0].0["model"], "form-model");
@@ -1538,7 +1476,7 @@ mod tests {
         .await;
         let result: serde_json::Value = serde_json::from_str(&body).unwrap();
         assert_eq!(result["ok"], false);
-        assert!(result["message"].as_str().unwrap().contains("missing-model"));
+        assert!(result["message"].as_str().unwrap().contains("摘要模型失败"));
 
         let (status, _) = call(
             &state,

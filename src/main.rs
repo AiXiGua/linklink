@@ -240,7 +240,7 @@ pub async fn run_serve_fallible(
 
     let addr = format!("{}:{}", config.host, config.port);
     let state = AppState {
-        vectors: Arc::new(vectors::Runtime::from_settings(&config.embedding)),
+        vectors: Arc::new(vectors::Runtime::from_settings(&config)),
         config: Arc::new(RwLock::new(config)),
         data_dir: data_dir.clone(),
         store,

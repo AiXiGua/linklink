@@ -316,8 +316,7 @@ async fn scoped_mock_recall_cache_judgments_and_rebuild() {
     let rt2 = runtime(&url, "ok", false, true);
     let mut w = Worker::load(&store);
     w.step(&store, &rt2).await.unwrap();
-    assert!(rt2.query("hidden").await.is_none());
-    assert_eq!(calls.lock().unwrap().len(), n);
+    assert!(rt2.query("hidden").await.is_some());
     assert!(rt2
         .snapshot()
         .compare(&rows[2], &rows[3])
@@ -329,7 +328,7 @@ async fn scoped_mock_recall_cache_judgments_and_rebuild() {
     assert!(rt2.snapshot().compare(&changed, &rows[3]).is_none());
     store.upsert_memory(&changed).unwrap();
     w.step(&store, &rt2).await.unwrap();
-    assert_eq!(calls.lock().unwrap().len(), n + 1);
+    assert_eq!(calls.lock().unwrap().len(), n + 2);
     drop(store);
     {
         let db = redb::Database::open(&path).unwrap();
@@ -347,7 +346,7 @@ async fn scoped_mock_recall_cache_judgments_and_rebuild() {
     assert!(w.decisions.is_empty());
     let changed_model = runtime(&url, "second", false, false);
     w.step(&store, &changed_model).await.unwrap();
-    assert_eq!(calls.lock().unwrap().len(), n + 6);
+    assert_eq!(calls.lock().unwrap().len(), n + 7);
     let bad = runtime(&url, "broken", false, false);
     w.step(&store, &bad).await.unwrap();
     assert!(bad.snapshot().rows.is_empty());

@@ -147,6 +147,7 @@ export interface HealthResponse {
     model: string;
     api_key_masked: string;
     max_tokens: number;
+    embedding_model?: string;
     configured: boolean;
   };
   counts: {

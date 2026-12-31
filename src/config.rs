@@ -16,59 +16,11 @@ pub struct Config {
     pub llm: LlmConfig,
     #[serde(default)]
     pub proxy: ProxyConfig,
-    #[serde(default)]
-    pub embedding: EmbeddingConfig,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct EmbeddingConfig {
-    #[serde(default)]
-    pub enabled: bool,
-    #[serde(default)]
-    pub base_url: String,
-    #[serde(default)]
-    pub model: String,
-    #[serde(default)]
-    pub api_key: String,
-    #[serde(default)]
-    pub queries: bool,
-    #[serde(default)]
-    pub relations: bool,
-    #[serde(default)]
-    pub relation_model: String,
-    /// Detected from the embedding response. Defaults to 4096 until the first success.
+    /// Auto-detected embedding dimension. Default 4096 until the first successful response.
     #[serde(default = "default_embedding_dimensions")]
     pub detected_dimensions: usize,
 }
 
-fn default_embedding_dimensions() -> usize {
-    4096
-}
-
-impl Default for EmbeddingConfig {
-    fn default() -> Self {
-        Self {
-            enabled: false,
-            base_url: String::new(),
-            model: String::new(),
-            api_key: String::new(),
-            queries: false,
-            relations: false,
-            relation_model: String::new(),
-            detected_dimensions: 4096,
-        }
-    }
-}
-
-impl EmbeddingConfig {
-    pub fn masked_api_key(&self) -> String {
-        if self.api_key.trim().is_empty() {
-            String::new()
-        } else {
-            "****".into()
-        }
-    }
-}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LlmConfig {
@@ -80,6 +32,13 @@ pub struct LlmConfig {
     pub api_key: String,
     #[serde(default = "default_llm_max_tokens")]
     pub max_tokens: u32,
+    /// Optional embedding model. Empty disables semantic vector features.
+    #[serde(default)]
+    pub embedding_model: String,
+}
+
+fn default_embedding_dimensions() -> usize {
+    4096
 }
 
 fn default_host() -> String {
@@ -131,6 +90,7 @@ impl Default for LlmConfig {
             model: default_llm_model(),
             api_key: default_llm_api_key(),
             max_tokens: default_llm_max_tokens(),
+            embedding_model: String::new(),
         }
     }
 }
@@ -144,7 +104,7 @@ impl Default for Config {
             auto_check_updates: default_auto_check_updates(),
             llm: LlmConfig::default(),
             proxy: ProxyConfig::default(),
-            embedding: EmbeddingConfig::default(),
+            detected_dimensions: 4096,
         }
     }
 }
@@ -164,6 +124,7 @@ impl Config {
     pub fn load(data_dir: &Path) -> Self {
         let config_path = data_dir.join("config.toml");
         let mut cfg = if let Ok(text) = std::fs::read_to_string(&config_path) {
+            let text = migrate_embedding_section(&text);
             toml::from_str::<Config>(&text).unwrap_or_else(|e| {
                 // Do not print the TOML error itself: it can contain a line with credentials.
                 let _ = e;
@@ -233,26 +194,28 @@ host = {:?}
 port = {}
 extract_debounce_secs = {}
 auto_check_updates = {}
+detected_dimensions = {}
 
 [llm]
 base_url = {:?}
 model = {:?}
 api_key = {:?}
 max_tokens = {}
+embedding_model = {:?}
 ",
             self.host,
             self.port,
             self.extract_debounce_secs,
             self.auto_check_updates,
+            if self.detected_dimensions == 0 { 4096 } else { self.detected_dimensions },
             self.llm.base_url,
             self.llm.model,
             self.llm.api_key,
             self.llm.max_tokens,
+            self.llm.embedding_model,
         );
         let proxy = toml::to_string(&self.proxy).map_err(std::io::Error::other)?;
         let content = format!("{}\n[proxy]\n{}", content, proxy);
-        let embedding = toml::to_string(&self.embedding).map_err(std::io::Error::other)?;
-        let content = format!("{}\n[embedding]\n{}", content, embedding);
         std::fs::write(config_path, content)
     }
 
@@ -285,5 +248,90 @@ max_tokens = {}
             return "****".to_string();
         }
         format!("{}****{}", &key[..4], &key[key.len() - 4..])
+    }
+}
+
+/// v0.4.8 stored a separate [embedding] table. If it names a model, copy that
+/// model into llm.embedding_model. Its separate URL and key are ignored.
+fn migrate_embedding_section(text: &str) -> String {
+    let Ok(mut value) = text.parse::<toml::Value>() else {
+        return text.to_string();
+    };
+    let Some(table) = value.as_table_mut() else {
+        return text.to_string();
+    };
+    let old = table.remove("embedding");
+    let Some(old) = old else {
+        return text.to_string();
+    };
+    let old_model = old
+        .get("model")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let old_dims = old.get("detected_dimensions").and_then(|v| v.as_integer());
+    let llm = table
+        .entry("llm".to_string())
+        .or_insert_with(|| toml::Value::Table(Default::default()));
+    if let Some(llm) = llm.as_table_mut() {
+        let current = llm
+            .get("embedding_model")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim();
+        if current.is_empty() && !old_model.is_empty() {
+            llm.insert("embedding_model".into(), toml::Value::String(old_model));
+        }
+    }
+    if !table.contains_key("detected_dimensions") {
+        if let Some(dims) = old_dims {
+            table.insert("detected_dimensions".into(), toml::Value::Integer(dims));
+        }
+    }
+    toml::to_string(&value).unwrap_or_else(|_| text.to_string())
+}
+
+#[cfg(test)]
+mod migration_tests {
+    use super::*;
+
+    #[test]
+    fn migrates_v048_embedding_model_and_ignores_separate_endpoint() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(
+            &path,
+            r#"
+host = "127.0.0.1"
+port = 3320
+
+[llm]
+base_url = "http://127.0.0.1:18080/v1"
+model = "summary-model"
+api_key = "shared"
+max_tokens = 8192
+
+[embedding]
+enabled = true
+base_url = "http://127.0.0.1:9/v1"
+model = "embed-old"
+api_key = "other"
+queries = true
+relations = true
+relation_model = "judge"
+detected_dimensions = 768
+"#,
+        )
+        .unwrap();
+        let cfg = Config::load(dir.path());
+        assert_eq!(cfg.llm.embedding_model, "embed-old");
+        assert_eq!(cfg.llm.base_url, "http://127.0.0.1:18080/v1");
+        assert_eq!(cfg.llm.api_key, "shared");
+        assert_eq!(cfg.detected_dimensions, 768);
+        cfg.save(dir.path()).unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(!saved.contains("[embedding]"));
+        assert!(saved.contains("embedding_model"));
     }
 }

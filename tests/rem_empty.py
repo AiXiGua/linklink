@@ -1,4 +1,4 @@
-"""Synthetic loopback smoke test. Run after cargo build. Optional --browser needs Playwright."""
+"""Loopback REM cache, change admission, model switch and failure tests."""
 import json
 import os
 from pathlib import Path
@@ -23,7 +23,7 @@ class Model(BaseHTTPRequestHandler):
         body = json.loads(messages[1]['content'])
         if "归纳同一主题" in messages[0]["content"]:
             calls.append(body)
-        payload = {}
+        payload = {"malformed":True} if "--failure" in sys.argv else {}
         self.send_response(200)
         self.send_header('Content-Type','text/event-stream')
         self.end_headers()
@@ -87,6 +87,18 @@ with tempfile.TemporaryDirectory() as tmp:
             api(action='run')
             until(lambda:api()['pending']==0)
         api(action='settings',settings=opts)
+        if '--failure' in sys.argv:
+            api(action="run")
+            until(lambda:api()['next_retry'] is not None)
+            assert len(calls)==1 and api()['progress']['calls']==1
+            proc.kill()
+            proc.wait(timeout=10)
+            proc=launch()
+            api(action='run')
+            time.sleep(.6)
+            assert api()['next_retry'] and len(calls)==1 and api()['pending']>=1
+            print("Invalid model response persists as retry, no duplicate while backing off after kill")
+            sys.exit(0)
         batch()
         first=len(calls)
         unique=len(set(json.dumps(x,sort_keys=True) for x in calls))
@@ -101,6 +113,23 @@ with tempfile.TemporaryDirectory() as tmp:
         print(dict(first=first,unique=unique,after_restart_and_reseed=len(calls),progress=api()['progress']))
         if '--baseline' not in sys.argv:
             assert first==len(calls)==1
+            ingest("s3","A","重连约定 TQ-3","确认")
+            api("memories",project="A",kind="decision",title="重连快照",tags=["same"],
+                content="重读权威快照方案 3",source_session_id="s3")
+            batch()
+            assert len(calls)==2 and len(calls[-1])==4
+            proc.terminate()
+            proc.wait(timeout=10)
+            cfg=Path(tmp,'config.toml')
+            cfg.write_text(cfg.read_text().replace('model="mock"','model="mock2"'))
+            proc=launch()
+            updated=api()['settings']
+            assert not updated["memories"]
+            updated['memories']=True
+            api(action='settings',settings=updated)
+            batch()
+            assert len(calls)==3
+            print('Evidence change and model switch each admitted once, explicit reauthorization required')
     finally:
         proc.terminate()
         proc.wait(timeout=10)

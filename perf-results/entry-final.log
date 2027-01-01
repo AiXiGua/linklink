@@ -1,0 +1,7 @@
+Default-off, mixed turns, literal ID, read-only MCP OK
+Review, graph, scoped mock, citations, persistence OK; calls 5
+Chromium: topic / restore / settings / narrow view / graph OK
+Pause, resume, cancellation, quota, provider revocation OK
+{'first': 1, 'unique': 1, 'after_restart_and_reseed': 1, 'progress': {'batches': {'deep:A': 9, 'rem:A': 9}, 'calls': 1, 'counts': {'deep': 9, 'exact': 9, 'quick': 9, 'rem': 9}, 'day': 739982, 'done': 36, 'failed': 0, 'idle': 0, 'paused': False, 'weekly': 1798775649326}}
+Evidence change and model switch each admitted once, explicit reauthorization required
+Invalid model response persists as retry, no duplicate while backing off after kill

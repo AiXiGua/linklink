@@ -1,0 +1,9 @@
+{"n": 1000, "kind": "json", "initial_s": 0.6829, "replay_s": 0.7694, "rows_s": 1464, "db_bytes": 4747264}
+{"n": 10000, "kind": "codex", "initial_s": 0.3732, "replay_s": 0.1973, "rows_s": 26795, "db_bytes": 17379328}
+{"n": 100000, "kind": "codex", "initial_s": 1.8014, "replay_s": 0.7487, "rows_s": 55512, "db_bytes": 135278592}
+{"n": 1000, "kind": "json", "initial_s": 0.4883, "replay_s": 0.794, "rows_s": 2048, "db_bytes": 4747264}
+{"n": 10000, "kind": "codex", "initial_s": 0.2297, "replay_s": 0.1944, "rows_s": 43535, "db_bytes": 17379328}
+{"n": 100000, "kind": "codex", "initial_s": 1.7091, "replay_s": 0.6514, "rows_s": 58510, "db_bytes": 135278592}
+{"n": 1000, "kind": "json", "initial_s": 0.4418, "replay_s": 0.6692, "rows_s": 2263, "db_bytes": 4747264}
+{"n": 10000, "kind": "codex", "initial_s": 0.4201, "replay_s": 0.2764, "rows_s": 23804, "db_bytes": 17379328}
+{"n": 100000, "kind": "codex", "initial_s": 1.1602, "replay_s": 0.7215, "rows_s": 86192, "db_bytes": 135278592}

@@ -895,6 +895,9 @@ async fn query_history(
     static SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
     let slot = SLOTS.try_acquire().map_err(|_| StatusCode::TOO_MANY_REQUESTS)?;
     let text = query.embedding_text().map_err(|_| StatusCode::BAD_REQUEST)?;
+    if matches!(&query,crate::store::history::Query::SessionSearch(_)){
+        state.store.warm_history();
+    }
     let vector = match text {
         Some(text) if headers.get("x-linklink-embed-query").is_some_and(|v| v == "1") => {
             state.vectors.history_query(&text).await

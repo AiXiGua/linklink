@@ -5,12 +5,24 @@ binary=Path(sys.argv[1]).resolve()
 sizes=[int(n) for n in sys.argv[2:]] or [100,500,1000,1500,10000,100000]
 def tick():
     return time.perf_counter()
-def sample(fn,n):
+def sample(fn,n,wait=False):
     xs=[]
     for _ in range(n+1):
         t=tick()
         value=fn()
         xs.append(round(1000*(tick()-t),3))
+        if wait and len(xs)==1 and os.getenv("WAIT_INDEX"):
+            import sqlite3
+            file=root/'data.redb.search-v1.sqlite'
+            while tick()-t<240:
+                if file.exists():
+                    try:
+                        with sqlite3.connect(file.as_uri()+'?mode=ro',uri=True,timeout=.1) as c:
+                            if c.execute('SELECT seq FROM mark').fetchone():break
+                    except sqlite3.Error:pass
+                time.sleep(.02)
+            else:raise AssertionError("Index not committed")
+            stats['index_ready_ms']=round((tick()-t)*1000,2)
     cold=xs.pop(0)
     xs.sort()
     return dict(first=cold,n=n,p=[xs[math.ceil(n*q)-1] for q in [.5,.95,.99]])
@@ -47,7 +59,7 @@ for size in sizes:
             stats['memory']=sample(lambda:api('memories?q=VX-42&limit=8&project=A'),21)
             stats['status']=sample(lambda:api('dreaming'),11)
             if messages:
-                stats['history']=sample(lambda:search('TQ-4317'),11)
+                stats['history']=sample(lambda:search('TQ-4317'),11,True)
                 stats['quality']={}
                 for q,kwargs in [('TQ-4317',{}),('端口被占用',{}),('不能回滚',{}),('forbiddenmarker',{}),('no-such-key-0',{}),('TQ-4317',{'kind':'decision','tag':'g0'})]:
                     v=search(q,**kwargs)

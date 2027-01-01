@@ -308,14 +308,22 @@ impl Search {
             .open_table(super::super::SESSIONS)
             .map_err(|_| Error::Database)?;
         let mut candidates = Vec::new();
-        for row in sessions.iter().map_err(|_| Error::Database)? {
-            let (key, bytes) = row.map_err(|_| Error::Database)?;
-            if selected
-                .as_ref()
-                .is_some_and(|c| !c.ids.contains(key.value()))
-            {
-                continue;
-            }
+        let rows: Box<dyn Iterator<Item = _> + '_> = if let Some(c) = &selected {
+            Box::new(
+                c.ids
+                    .iter()
+                    .map(|id| sessions.get(id.as_str()).map_err(|_| Error::Database)),
+            )
+        } else {
+            Box::new(
+                sessions
+                    .iter()
+                    .map_err(|_| Error::Database)?
+                    .map(|row| row.map(|(_, v)| Some(v)).map_err(|_| Error::Database)),
+            )
+        };
+        for row in rows {
+            let Some(bytes) = row? else { continue };
             let s: Session = serde_json::from_slice(bytes.value()).map_err(|_| Error::Database)?;
             if visible(&s, project) && self.source.as_ref().is_none_or(|src| *src == s.source) {
                 candidates.push(s);

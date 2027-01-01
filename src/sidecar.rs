@@ -24,6 +24,8 @@ pub(super) fn changed(tx: &WriteTransaction, kind: char, id: &str) -> Result<(),
     Ok(())
 }
 pub(super) struct Sidecar {
+    started: std::sync::Once,
+    building: std::sync::atomic::AtomicBool,
     path: std::path::PathBuf,
     db: Mutex<Option<Connection>>,
 }
@@ -110,6 +112,8 @@ impl Sidecar {
         let mut name = path.as_os_str().to_owned();
         name.push(".search-v1.sqlite");
         Self {
+            started: Default::default(),
+            building: Default::default(),
             path: name.into(),
             db: Mutex::new(None),
         }
@@ -129,7 +133,18 @@ impl Sidecar {
             return None;
         }
         let expr = expression(q, hybrid)?;
-        let mut db = self.db.lock().ok()?;
+        if self.building.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
+        self.run(tx, &expr, insights)
+    }
+    fn run(
+        &self,
+        tx: &ReadTransaction,
+        expr: &str,
+        insights: &[dream::Insight],
+    ) -> Option<Candidates> {
+        let mut db = self.db.try_lock().ok()?;
         if db.is_none() {
             let c = Connection::open(&self.path).ok()?;
             c.execute_batch("PRAGMA trusted_schema=OFF;
@@ -139,7 +154,27 @@ impl Sidecar {
               CREATE VIRTUAL TABLE IF NOT EXISTS terms USING fts5(body,content='',contentless_delete=1,detail=none);").ok()?;
             *db = Some(c);
         }
-        lookup(db.as_mut()?, tx, &expr, insights).ok()
+        lookup(db.as_mut()?, tx, expr, insights).ok()
+    }
+}
+impl Store {
+    // HTTP cold start must not wait for an entire index build. Readers use
+    // the original snapshot scan until the SQLite transaction commits.
+    pub(crate) fn warm_history(self: &std::sync::Arc<Self>) {
+        use std::sync::atomic::Ordering;
+        if std::env::var_os("LINKLINK_DISABLE_FTS").is_some() {
+            return;
+        }
+        self.index.started.call_once(|| {
+            let store = self.clone();
+            store.index.building.store(true, Ordering::Release);
+            tokio::task::spawn_blocking(move || {
+                if let Ok(tx) = store.db.begin_read() {
+                    store.index.run(&tx, "warmup", &[]);
+                }
+                store.index.building.store(false, Ordering::Release);
+            });
+        });
     }
 }
 fn lookup(

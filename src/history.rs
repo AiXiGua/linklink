@@ -90,7 +90,7 @@ impl Query {
     ) -> Result<Value, Error> {
         let tx = store.db.begin_read().map_err(|_| Error::Database)?;
         match &self {
-            Self::SessionSearch(search) => search.search(&tx, vector),
+            Self::SessionSearch(search) => search.search(&tx, vector, &store.index),
             Self::SessionRead {
                 session_id,
                 offset,
@@ -154,7 +154,7 @@ impl Query {
                     return Err(Error::Invalid);
                 }
                 let mut session = metadata(&s);
-                let labels = search::linked(&tx, Some(&s.project), Some(&s.id))?;
+                let labels = search::linked(&tx, Some(&s.project), Some(&s.id),None)?;
                 search::classify(
                     &mut session,
                     labels.get(&s.id).map(Vec::as_slice).unwrap_or_default(),

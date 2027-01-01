@@ -7,12 +7,12 @@ const SESSIONS: TableDefinition<&str, &[u8]> = TableDefinition::new("sessions");
 const MESSAGES: TableDefinition<&str, &[u8]> = TableDefinition::new("messages");
 const MEMORIES: TableDefinition<&str, &[u8]> = TableDefinition::new("memories");
 const PENDING_JOBS: TableDefinition<&str, &[u8]> = TableDefinition::new("pending_jobs");
-#[path = "queue.rs"]
-mod queue;
 #[path = "dream/mod.rs"]
 pub mod dream;
 #[path = "history.rs"]
 pub mod history;
+#[path = "queue.rs"]
+mod queue;
 pub use queue::JobResult;
 
 const IMPORTED_INDEX: TableDefinition<&str, &[u8]> = TableDefinition::new("imported_index");
@@ -29,7 +29,17 @@ pub struct ImportedEntry {
     pub fingerprint: Option<String>,
 }
 
+#[path = "sidecar.rs"]
+mod sidecar;
+const DEDUP: TableDefinition<&str, &str> = TableDefinition::new("message_keys_v1");
+fn identity(m: &Message) -> Option<String> {
+    m.external_id
+        .as_ref()
+        .filter(|v| !v.is_empty())
+        .map(|v| serde_json::to_string(&(&m.session_id, &m.role, v)).unwrap())
+}
 pub struct Store {
+    index: sidecar::Sidecar,
     pub dream: dream::Runtime,
     db: Database,
     queue_runtime: std::sync::Mutex<queue::QueueRuntime>,
@@ -59,6 +69,15 @@ impl Store {
             let _ = tx.open_table(IMPORTED_INDEX).map_err(|e| e.to_string())?;
             queue::migrate_progress(&tx)?;
             dream::init(&tx)?;
+            if tx
+                .open_table(sidecar::LOG)
+                .map_err(|e| e.to_string())?
+                .last()
+                .map_err(|e| e.to_string())?
+                .is_none()
+            {
+                sidecar::changed(&tx, 's', "")?;
+            }
         }
         tx.commit().map_err(|e| e.to_string())?;
         let mut runtime = queue::QueueRuntime::default();
@@ -73,6 +92,7 @@ impl Store {
             }
         }
         Ok(Self {
+            index: sidecar::Sidecar::new(path),
             db,
             dream: Default::default(),
             queue_runtime: std::sync::Mutex::new(runtime),
@@ -117,7 +137,17 @@ impl Store {
         let bytes = serde_json::to_vec(session).map_err(|e| e.to_string())?;
         let tx = self.db.begin_write().map_err(|e| e.to_string())?;
         {
-            dream::check_project(&tx,session)?;
+            if tx
+                .open_table(SESSIONS)
+                .map_err(|e| e.to_string())?
+                .get(session.id.as_str())
+                .map_err(|e| e.to_string())?
+                .is_some_and(|v| v.value() == bytes.as_slice())
+            {
+                return Ok(());
+            }
+            sidecar::changed(&tx, 's', &session.id)?;
+            dream::check_project(&tx, session)?;
             let mut table = tx.open_table(SESSIONS).map_err(|e| e.to_string())?;
             table
                 .insert(session.id.as_str(), bytes.as_slice())
@@ -165,18 +195,26 @@ impl Store {
                 if !key.value().starts_with(&prefix) {
                     break;
                 }
-                let m: Message = serde_json::from_slice(value.value()).map_err(|e| e.to_string())?;
+                let m: Message =
+                    serde_json::from_slice(value.value()).map_err(|e| e.to_string())?;
                 if m.session_id == session && m.id.starts_with("msg_rollout_") {
                     existing.insert(key.value().to_owned());
                 }
             }
             for msg in messages {
                 let key = format!("{prefix}{:016}:{}", msg.created_at.max(0), msg.id);
-                if existing.remove(&key) {
+                let bytes = serde_json::to_vec(msg).map_err(|e| e.to_string())?;
+                if existing.remove(&key)
+                    && table
+                        .get(key.as_str())
+                        .map_err(|e| e.to_string())?
+                        .is_some_and(|v| v.value() == bytes.as_slice())
+                {
                     continue;
                 }
-                let bytes = serde_json::to_vec(msg).map_err(|e| e.to_string())?;
-                table.insert(key.as_str(), bytes.as_slice()).map_err(|e| e.to_string())?;
+                table
+                    .insert(key.as_str(), bytes.as_slice())
+                    .map_err(|e| e.to_string())?;
                 changed += 1;
             }
             for key in existing {
@@ -186,6 +224,11 @@ impl Store {
         }
         // Rollouts bypass append_message. Queue Quick in the same transaction.
         if changed > 0 {
+            tx.open_table(DEDUP)
+                .map_err(|e| e.to_string())?
+                .remove(format!("ready:{session}").as_str())
+                .map_err(|e| e.to_string())?;
+            sidecar::changed(&tx, 's', session)?;
             dream::dirty_session(&tx, session)?;
         }
         tx.commit().map_err(|e| e.to_string())?;
@@ -193,31 +236,76 @@ impl Store {
     }
 
     pub fn append_message(&self, msg: &Message) -> Result<bool, String> {
-        let existing = self.list_session_messages(&msg.session_id)?;
-        if let Some(ext_id) = &msg.external_id {
-            if !ext_id.is_empty()
-                && existing
-                    .iter()
-                    .any(|m| m.role == msg.role && m.external_id.as_deref() == Some(ext_id.as_str()))
-            {
-                return Ok(false);
-            }
-        }
-        if let Some(last) = existing.last() {
-            if last.role == msg.role
-                && last.content == msg.content
-                && (msg.created_at - last.created_at).abs() < 3000
-            {
-                return Ok(false);
-            }
-        }
-
-        let key = format!("{}:{:016}:{}", msg.session_id, msg.created_at.max(0), msg.id);
+        let key = format!(
+            "{}:{:016}:{}",
+            msg.session_id,
+            msg.created_at.max(0),
+            msg.id
+        );
         let bytes = serde_json::to_vec(msg).map_err(|e| e.to_string())?;
         let tx = self.db.begin_write().map_err(|e| e.to_string())?;
         {
-            dream::dirty_session(&tx, &msg.session_id)?;
             let mut table = tx.open_table(MESSAGES).map_err(|e| e.to_string())?;
+            let mut keys = tx.open_table(DEDUP).map_err(|e| e.to_string())?;
+            let ready = format!("ready:{}", msg.session_id);
+            let prefix = format!("{}:", msg.session_id);
+            if keys
+                .get(ready.as_str())
+                .map_err(|e| e.to_string())?
+                .is_none()
+            {
+                for row in table.range(prefix.as_str()..).map_err(|e| e.to_string())? {
+                    let (k, v) = row.map_err(|e| e.to_string())?;
+                    if !k.value().starts_with(&prefix) {
+                        break;
+                    }
+                    let m: Message =
+                        serde_json::from_slice(v.value()).map_err(|e| e.to_string())?;
+                    if m.session_id == msg.session_id {
+                        if let Some(id) = identity(&m) {
+                            keys.insert(id.as_str(), k.value())
+                                .map_err(|e| e.to_string())?;
+                        }
+                    }
+                }
+                keys.insert(ready.as_str(), "1")
+                    .map_err(|e| e.to_string())?;
+            }
+            if let Some(id) = identity(msg) {
+                if let Some(k) = keys.get(id.as_str()).map_err(|e| e.to_string())? {
+                    if let Some(v) = table.get(k.value()).map_err(|e| e.to_string())? {
+                        let old: Message =
+                            serde_json::from_slice(v.value()).map_err(|e| e.to_string())?;
+                        if identity(&old).as_ref() == Some(&id) {
+                            return Ok(false);
+                        }
+                    }
+                }
+                keys.insert(id.as_str(), key.as_str())
+                    .map_err(|e| e.to_string())?;
+            }
+            let end = format!("{};", msg.session_id);
+            for row in table
+                .range(prefix.as_str()..end.as_str())
+                .map_err(|e| e.to_string())?
+                .rev()
+            {
+                let (_, v) = row.map_err(|e| e.to_string())?;
+                let last: Message = serde_json::from_slice(v.value()).map_err(|e| e.to_string())?;
+                if last.session_id != msg.session_id {
+                    continue;
+                }
+                if (identity(msg).is_none() || identity(&last).is_none())
+                    && last.role == msg.role
+                    && last.content == msg.content
+                    && msg.created_at.abs_diff(last.created_at) < 3000
+                {
+                    return Ok(false);
+                }
+                break;
+            }
+            sidecar::changed(&tx, 's', &msg.session_id)?;
+            dream::dirty_session(&tx, &msg.session_id)?;
             table
                 .insert(key.as_str(), bytes.as_slice())
                 .map_err(|e| e.to_string())?;
@@ -237,7 +325,9 @@ impl Store {
                 break;
             }
             if let Ok(m) = serde_json::from_slice::<Message>(val.value()) {
-                if m.session_id == session_id { out.push(m); }
+                if m.session_id == session_id {
+                    out.push(m);
+                }
             }
         }
         out.sort_by_key(|m| m.created_at);
@@ -252,9 +342,16 @@ impl Store {
         let bytes = serde_json::to_vec(mem).map_err(|e| e.to_string())?;
         let tx = self.db.begin_write().map_err(|e| e.to_string())?;
         {
-            if tx.open_table(MEMORIES).map_err(|e|e.to_string())?.get(mem.id.as_str()).map_err(|e|e.to_string())?.is_some_and(|v| v.value()==bytes.as_slice()) {
+            if tx
+                .open_table(MEMORIES)
+                .map_err(|e| e.to_string())?
+                .get(mem.id.as_str())
+                .map_err(|e| e.to_string())?
+                .is_some_and(|v| v.value() == bytes.as_slice())
+            {
                 return Ok(());
             }
+            sidecar::changed(&tx, 'm', &mem.id)?;
             dream::dirty_memory(&tx, &mem.id)?;
             let mut table = tx.open_table(MEMORIES).map_err(|e| e.to_string())?;
             table
@@ -414,7 +511,10 @@ mod tests {
             fingerprint: None,
         };
         store.put_imported_entry(&entry).unwrap();
-        let loaded = store.get_imported_entry("opencode", "ext_1").unwrap().unwrap();
+        let loaded = store
+            .get_imported_entry("opencode", "ext_1")
+            .unwrap()
+            .unwrap();
         assert_eq!(loaded.session_id, sid);
     }
 }
@@ -437,7 +537,10 @@ impl Store {
         Ok(rows)
     }
 
-    pub(crate) fn update_vectors(&self, changes: &[(String, Option<Vec<u8>>)]) -> Result<(), redb::Error> {
+    pub(crate) fn update_vectors(
+        &self,
+        changes: &[(String, Option<Vec<u8>>)],
+    ) -> Result<(), redb::Error> {
         let tx = self.db.begin_write()?;
         {
             let mut table = tx.open_table(VECTOR_CACHE)?;

@@ -135,6 +135,7 @@ pub struct Match {
 }
 
 impl Concepts {
+    pub(crate) fn ids(&self)->impl Iterator<Item=usize> + '_ {self.0.iter().map(|p|p.0)}
     pub fn memory(m: &Memory) -> Self {
         if m.status != MemoryStatus::Active {
             return Self::default();

@@ -266,6 +266,8 @@ pub struct SearchIndex {
     sessions: HashMap<String, (Session, IndexedDoc)>,
     mem_df: HashMap<String, usize>,
     sess_df: HashMap<String, usize>,
+    mem_total: f64,
+    sess_total: f64,
     mem_avg_len: f64,
     sess_avg_len: f64,
 }
@@ -278,64 +280,58 @@ impl SearchIndex {
             sessions: HashMap::new(),
             mem_df: HashMap::new(),
             sess_df: HashMap::new(),
+            mem_total: 0.,
+            sess_total: 0.,
             mem_avg_len: 1.0,
             sess_avg_len: 1.0,
         };
         for m in memories {
-            let doc = IndexedDoc::from_memory(&m);
-            idx.memories.insert(m.id.clone(), (m, doc));
+            idx.upsert_memory(m)
         }
         for s in sessions {
-            let doc = IndexedDoc::from_session(&s);
-            idx.sessions.insert(s.id.clone(), (s, doc));
+            idx.upsert_session(s)
         }
-        idx.recompute_stats();
         idx
     }
-
-    pub fn upsert_memory(&mut self, memory: Memory) {
-        let doc = IndexedDoc::from_memory(&memory);
-        self.hidden.remove(&memory.id);
-        self.memories.insert(memory.id.clone(), (memory, doc));
-        self.recompute_stats();
-    }
-
-    pub fn upsert_session(&mut self, session: Session) {
-        let doc = IndexedDoc::from_session(&session);
-        self.sessions.insert(session.id.clone(), (session, doc));
-        self.recompute_stats();
-    }
-
-    fn recompute_stats(&mut self) {
-        self.mem_df.clear();
-        let mut total_len = 0.0;
-        for (_, doc) in self.memories.values() {
-            total_len += doc.doc_len;
-            for term in doc.term_weights.keys() {
-                *self.mem_df.entry(term.clone()).or_insert(0) += 1;
+    fn update_stats(
+        df: &mut HashMap<String, usize>,
+        total: &mut f64,
+        doc: &IndexedDoc,
+        old: Option<IndexedDoc>,
+    ) {
+        if let Some(prev) = old {
+            *total -= prev.doc_len;
+            for term in prev.term_weights.keys() {
+                if let Some(n) = df.get_mut(term) {
+                    *n -= 1;
+                    if *n == 0 {
+                        df.remove(term);
+                    }
+                }
             }
         }
-        self.mem_avg_len = if self.memories.is_empty() {
-            1.0
-        } else {
-            (total_len / self.memories.len() as f64).max(1.0)
-        };
-
-        self.sess_df.clear();
-        let mut sess_total_len = 0.0;
-        for (_, doc) in self.sessions.values() {
-            sess_total_len += doc.doc_len;
-            for term in doc.term_weights.keys() {
-                *self.sess_df.entry(term.clone()).or_insert(0) += 1;
-            }
+        *total += doc.doc_len;
+        for term in doc.term_weights.keys() {
+            *df.entry(term.clone()).or_default() += 1;
         }
-        self.sess_avg_len = if self.sessions.is_empty() {
-            1.0
-        } else {
-            (sess_total_len / self.sessions.len() as f64).max(1.0)
-        };
     }
-
+    pub fn upsert_memory(&mut self, record: Memory) {
+        if self.hidden.contains(&record.id) && self.memories.get(&record.id).is_some_and(|(m,_)|serde_json::to_vec(m).ok()!=serde_json::to_vec(&record).ok()){
+            self.hidden.remove(&record.id);
+        }
+        let doc = IndexedDoc::from_memory(&record);
+        let old = self.memories.remove(&record.id).map(|(_, doc)| doc);
+        Self::update_stats(&mut self.mem_df, &mut self.mem_total, &doc, old);
+        self.memories.insert(record.id.clone(), (record, doc));
+        self.mem_avg_len = (self.mem_total / self.memories.len() as f64).max(1.);
+    }
+    pub fn upsert_session(&mut self, record: Session) {
+        let doc = IndexedDoc::from_session(&record);
+        let old = self.sessions.remove(&record.id).map(|(_, doc)| doc);
+        Self::update_stats(&mut self.sess_df, &mut self.sess_total, &doc, old);
+        self.sessions.insert(record.id.clone(), (record, doc));
+        self.sess_avg_len = (self.sess_total / self.sessions.len() as f64).max(1.);
+    }
     pub fn search_memories(
         &self,
         query: &str,

@@ -56,14 +56,30 @@ pub(super) fn linked(
     tx: &redb::ReadTransaction,
     project: Option<&str>,
     id: Option<&str>,
+    selected: Option<&super::super::sidecar::Candidates>,
 ) -> Result<BySession, Error> {
     let table = tx
         .open_table(super::super::MEMORIES)
         .map_err(|_| Error::Database)?;
     let hidden = dream::hidden(tx).map_err(|_| Error::Database)?;
     let mut map = BySession::new();
-    for row in table.iter().map_err(|_| Error::Database)? {
-        let (_, bytes) = row.map_err(|_| Error::Database)?;
+    let rows: Box<dyn Iterator<Item = _> + '_> = if let Some(c) = selected {
+        Box::new(c.notes.iter().map(|id| {
+            table
+                .get(id.as_str())
+                .map_err(|_| Error::Database)?
+                .ok_or(Error::Database)
+        }))
+    } else {
+        Box::new(
+            table
+                .iter()
+                .map_err(|_| Error::Database)?
+                .map(|row| row.map(|(_, v)| v).map_err(|_| Error::Database)),
+        )
+    };
+    for row in rows {
+        let bytes = row?;
         let mut m: Memory = serde_json::from_slice(bytes.value()).map_err(|_| Error::Database)?;
         let Some(sid) = m.source_session_id.as_deref() else {
             continue;
@@ -248,18 +264,41 @@ impl Search {
         &self,
         tx: &redb::ReadTransaction,
         vector: Option<&vectors::Query>,
+        index: &super::super::sidecar::Sidecar,
     ) -> Result<Value, Error> {
         self.validate()?;
         let limit = self.limit.unwrap_or(8);
         let min = self.min_similarity.unwrap_or(0.55);
         let project = self.project.as_deref();
-        let mut notes = linked(tx, project, None)?;
+        let insights = if self.mode == Mode::Hybrid
+            && self.quality != Quality::Transient
+            && self.include_insights.unwrap_or(true)
+            && self.source.is_none()
+        {
+            dream::insights(tx).map_err(|_| Error::Database)?
+        } else {
+            vec![]
+        };
+        let selected = if vector.is_none() {
+            self.query
+                .as_ref()
+                .and_then(|q| index.select(tx, q.trim(), self.mode == Mode::Hybrid, &insights))
+        } else {
+            None
+        };
+        let mut notes = linked(tx, project, None, selected.as_ref())?;
         let sessions = tx
             .open_table(super::super::SESSIONS)
             .map_err(|_| Error::Database)?;
         let mut candidates = Vec::new();
         for row in sessions.iter().map_err(|_| Error::Database)? {
-            let (_, bytes) = row.map_err(|_| Error::Database)?;
+            let (key, bytes) = row.map_err(|_| Error::Database)?;
+            if selected
+                .as_ref()
+                .is_some_and(|c| !c.ids.contains(key.value()))
+            {
+                continue;
+            }
             let s: Session = serde_json::from_slice(bytes.value()).map_err(|_| Error::Database)?;
             if visible(&s, project) && self.source.as_ref().is_none_or(|src| *src == s.source) {
                 candidates.push(s);
@@ -278,15 +317,6 @@ impl Search {
         // session and message order within each relevance tier.
         let mut top = BTreeMap::new();
         let mut total = 0usize;
-        let insights = if hybrid
-            && self.quality != Quality::Transient
-            && self.include_insights.unwrap_or(true)
-            && self.source.is_none()
-        {
-            dream::insights(tx).map_err(|_| Error::Database)?
-        } else {
-            vec![]
-        };
         let mut reported = BTreeSet::new();
         for s in candidates {
             let turns = dream::quality(tx, &s.id).map_err(|_| Error::Database)?;

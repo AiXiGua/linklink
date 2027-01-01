@@ -2,7 +2,8 @@
 use super::{Store, MEMORIES, SESSIONS};
 use crate::{extractor::AppState, model::*, redact::redact};
 use redb::{
-    TableHandle, ReadTransaction, ReadableTable, ReadableTableMetadata, TableDefinition, WriteTransaction,
+    ReadTransaction, ReadableTable, ReadableTableMetadata, TableDefinition, TableHandle,
+    WriteTransaction,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -59,9 +60,12 @@ fn current<T: DeserializeOwned>(tx: &WriteTransaction, t: Table, key: &str) -> R
     row.map(|r| decode(r.value())).transpose()
 }
 fn put(tx: &WriteTransaction, t: Table, key: &str, v: &impl Serialize) -> Result<()> {
-    if t.name()!=STATE.name() {
-        let next=current::<u64>(tx,STATE,"snapshot_generation")?.unwrap_or_default()+1;
-        put(tx,STATE,"snapshot_generation",&next)?;
+    if t.name() == PROPOSALS.name() {
+        invalidate_graph(tx)?;
+    }
+    if t.name() != STATE.name() {
+        let next = current::<u64>(tx, STATE, "snapshot_generation")?.unwrap_or_default() + 1;
+        put(tx, STATE, "snapshot_generation", &next)?;
     }
     let b = serde_json::to_vec(v).map_err(err)?;
     tx.open_table(t)
@@ -71,9 +75,12 @@ fn put(tx: &WriteTransaction, t: Table, key: &str, v: &impl Serialize) -> Result
     Ok(())
 }
 fn remove(tx: &WriteTransaction, t: Table, key: &str) -> Result<()> {
-    if t.name()!=STATE.name() {
-        let next=current::<u64>(tx,STATE,"snapshot_generation")?.unwrap_or_default()+1;
-        put(tx,STATE,"snapshot_generation",&next)?;
+    if t.name() == PROPOSALS.name() {
+        invalidate_graph(tx)?;
+    }
+    if t.name() != STATE.name() {
+        let next = current::<u64>(tx, STATE, "snapshot_generation")?.unwrap_or_default() + 1;
+        put(tx, STATE, "snapshot_generation", &next)?;
     }
     tx.open_table(t).map_err(err)?.remove(key).map_err(err)?;
     Ok(())
@@ -115,7 +122,12 @@ pub(super) fn dirty_session(tx: &WriteTransaction, id: &str) -> Result<()> {
     // A later reply can change the meaning of an earlier acknowledgement.
     remove(tx, JOBS, &format!("light:{id}"))
 }
+fn invalidate_graph(tx: &WriteTransaction) -> Result<()> {
+    let generation = current::<u64>(tx, STATE, "graph_generation")?.unwrap_or_default() + 1;
+    put(tx, STATE, "graph_generation", &generation)
+}
 pub(super) fn dirty_memory(tx: &WriteTransaction, id: &str) -> Result<()> {
+    invalidate_graph(tx)?;
     enqueue(tx, "exact", id)?;
     enqueue(tx, "rem", id)?;
     enqueue(tx, "deep", id)
@@ -369,6 +381,9 @@ impl Store {
     }
     pub fn dream_turns(&self, s: &Session, msgs: &[Message]) -> Result<Vec<Turn>> {
         Ok(group(s, msgs, &quality(&self.read()?, &s.id)?))
+    }
+    pub(crate) fn graph_generation(&self) -> Result<u64> {
+        Ok(get(&self.read()?, STATE, "graph_generation")?.unwrap_or_default())
     }
     pub fn visible_memories(&self) -> Result<Vec<Memory>> {
         let tx = self.read()?;

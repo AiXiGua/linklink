@@ -260,7 +260,7 @@ impl Search {
         self.query.as_ref().map(|q| redact(q.trim()))
     }
 
-    pub fn search(
+    pub(super) fn search(
         &self,
         tx: &redb::ReadTransaction,
         vector: Option<&vectors::Query>,

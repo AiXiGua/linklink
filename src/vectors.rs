@@ -319,6 +319,10 @@ pub struct Snapshot {
     threshold: f64,
 }
 impl Snapshot {
+    #[cfg(test)]
+    pub(crate) fn tied(notes:&[Memory])->Self{
+        Self{rows:notes.iter().map(|m|(m.id.clone(),Arc::new(Row{provider:"mock".into(),revision:revision(m),vector:vec![1.,0.]}))).collect(),threshold:0.8,..Self::default()}
+    }
     pub fn vector(&self, m: &Memory) -> Option<&[f32]> {
         if m.status != MemoryStatus::Active {
             return None;
@@ -535,7 +539,8 @@ impl Runtime {
 
     pub fn snapshot(&self) -> Arc<Snapshot> {
         if !self.usable.load(std::sync::atomic::Ordering::SeqCst) {
-            return Arc::new(Snapshot::default());
+            static EMPTY: std::sync::OnceLock<Arc<Snapshot>> = std::sync::OnceLock::new();
+            return EMPTY.get_or_init(Default::default).clone();
         }
         self.snapshot.read().unwrap().clone()
     }

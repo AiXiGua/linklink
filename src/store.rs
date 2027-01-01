@@ -39,6 +39,7 @@ fn identity(m: &Message) -> Option<String> {
         .map(|v| serde_json::to_string(&(&m.session_id, &m.role, v)).unwrap())
 }
 pub struct Store {
+    pub(crate) graphs:crate::graph::Cache,
     index: sidecar::Sidecar,
     pub dream: dream::Runtime,
     db: Database,
@@ -92,6 +93,7 @@ impl Store {
             }
         }
         Ok(Self {
+            graphs:Default::default(),
             index: sidecar::Sidecar::new(path),
             db,
             dream: Default::default(),

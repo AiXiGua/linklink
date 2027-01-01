@@ -1067,20 +1067,12 @@ async fn get_graph(
     let permit = graph_build_limit().acquire().await.ok();
     let built = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let mems = state.store.visible_memories().unwrap_or_default();
-        crate::graph::build_indexed_graph(
-            &mems,
-            params.project.as_deref(),
-            params.include_superseded,
-            false,
-            &state.vectors.snapshot(),
-        )
-        .filter_semantic(params.semantic_only)
+        state.store.graphs.get(&state.store,params.project.as_deref(),params.include_superseded,params.semantic_only,state.vectors.snapshot()).map(|g|(*g).clone())
     })
     .await;
     match built {
-        Ok(g) => Json(g).into_response(),
-        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "图谱计算失败").into_response(),
+        Ok(Ok(g)) => Json(g).into_response(),
+        _ => (StatusCode::INTERNAL_SERVER_ERROR, "图谱计算失败").into_response(),
     }
 }
 
@@ -1124,17 +1116,9 @@ async fn query_graph(
     let permit = graph_build_limit().acquire().await.ok();
     let built = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let mems = state.store.visible_memories().unwrap_or_default();
-        let g = crate::graph::build_indexed_graph(
-            &mems,
-            params.project.as_deref(),
-            true,
-            false,
-            &state.vectors.snapshot(),
-        )
-        .filter_semantic(params.semantic_only);
+        let g=state.store.graphs.get(&state.store,params.project.as_deref(),true,params.semantic_only,state.vectors.snapshot()).ok()?;
         let idx = state.search.read().unwrap();
-        crate::graph::expand_indexed_query(
+        Some(crate::graph::expand_indexed_query(
             &g,
             &idx,
             &params.q,
@@ -1142,12 +1126,12 @@ async fn query_graph(
             params.project.as_deref(),
             max_hops,
             query.as_ref(),
-        )
+        ))
     })
     .await;
     match built {
-        Ok(res) => Json(res).into_response(),
-        Err(_) => (StatusCode::INTERNAL_SERVER_ERROR, "查询计算失败").into_response(),
+        Ok(Some(res)) => Json(res).into_response(),
+        _ => (StatusCode::INTERNAL_SERVER_ERROR, "查询计算失败").into_response(),
     }
 }
 

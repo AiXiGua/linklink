@@ -331,6 +331,7 @@ impl Snapshot {
         (row.revision == revision(m)).then_some(&row.vector)
     }
     pub fn score(&self, a: &[f32], b: &[f32]) -> Option<f64> {
+        if a.len()!=b.len(){return None}
         let score = cosine(a, b);
         (score >= self.threshold).then_some(score)
     }
@@ -463,8 +464,8 @@ impl Runtime {
         } else {
             "disabled"
         };
+        *self.snapshot.write().unwrap() = Arc::new(Snapshot::default());
         if !wanted {
-            *self.snapshot.write().unwrap() = Arc::new(Snapshot::default());
             *self.last_error.write().unwrap() = None;
         }
         self.wake.notify_waiters();
@@ -608,7 +609,7 @@ impl Worker {
         let mut w = Self::default();
         for (key, value) in store.cached_vectors().unwrap_or_default() {
             if let Some(id) = key.strip_prefix("m:") {
-                if let Ok(row) = serde_json::from_slice::<Row>(&value) {
+                if let Some(row) = Row::decode(&value) {
                     w.rows.insert(id.to_owned(), Arc::new(row));
                 }
             } else if let Some(id) = key.strip_prefix("r:") {
@@ -693,10 +694,12 @@ impl Worker {
                 revision: rev.clone(),
                 vector,
             };
-            changes.push((format!("m:{}", m.id), Some(serde_json::to_vec(&row).ok()?)));
+            changes.push((format!("m:{}", m.id), Some(row.encode())));
             self.rows.insert(m.id.clone(), Arc::new(row));
         }
 
+        let dimension=p.dims.load(std::sync::atomic::Ordering::SeqCst);
+        self.rows.retain(|_,row|row.vector.len()==dimension);
         let mut snapshot = Snapshot {
             rows: self.rows.clone(),
             threshold: p.threshold,
@@ -793,6 +796,7 @@ impl Worker {
         }
         self.retries.retain(|k, _| pending.contains(k));
         runtime.pending.store(pending.len(), std::sync::atomic::Ordering::Relaxed);
+        if !runtime.provider().is_some_and(|current|Arc::ptr_eq(&current,&p)){return None}
         let changed = !changes.is_empty();
         if changed {
             store.update_vectors(&changes).ok()?
@@ -805,7 +809,11 @@ impl Worker {
             "ready"
         };
         let notify = changed || *runtime.status.read().unwrap() != status;
-        *runtime.snapshot.write().unwrap() = Arc::new(snapshot);
+        let mut slot=runtime.snapshot.write().unwrap();
+        if notify || slot.rows.len()!=snapshot.rows.len() || slot.relations.len()!=snapshot.relations.len() {
+            *slot=Arc::new(snapshot);
+        }
+        drop(slot);
         *runtime.status.write().unwrap() = status;
         Some((notify, !pending.is_empty()))
     }
@@ -870,3 +878,75 @@ pub fn spawn(runtime: Arc<Runtime>, store: Arc<Store>, events: broadcast::Sender
 #[cfg(test)]
 #[path = "vector_tests.rs"]
 mod tests;
+
+// Versioned, little-endian normalized f32 rows. Header lengths are bounded by
+// the slice, never use untrusted dimensions as allocation sizes.
+impl Row {
+    fn encode(&self) -> Vec<u8> {
+        let mut bytes = b"LLV2".to_vec();
+        for field in [&self.provider, &self.revision] {
+            bytes.extend_from_slice(&(field.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(field.as_bytes());
+        }
+        bytes.extend_from_slice(&(self.vector.len() as u32).to_le_bytes());
+        for x in &self.vector {
+            bytes.extend_from_slice(&x.to_le_bytes());
+        }
+        bytes
+    }
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        fn take<'a>(input: &mut &'a [u8], n: usize) -> Option<&'a [u8]> {
+            let (head, tail) = input.split_at_checked(n)?;
+            *input = tail;
+            Some(head)
+        }
+        fn number(input: &mut &[u8]) -> Option<usize> {
+            Some(u32::from_le_bytes(take(input, 4)?.try_into().ok()?) as usize)
+        }
+        fn field(input: &mut &[u8]) -> Option<String> {
+            let n = number(input)?;
+            std::str::from_utf8(take(input, n)?).ok().map(str::to_owned)
+        }
+        let row = if let Some(mut data) = bytes.strip_prefix(b"LLV2") {
+            let provider = field(&mut data)?;
+            let revision = field(&mut data)?;
+            let dim = number(&mut data)?;
+            if !(2..=8192).contains(&dim) || data.len() != dim * 4 {
+                return None;
+            }
+            let vector = data
+                .chunks_exact(4)
+                .map(|x| f32::from_le_bytes(x.try_into().unwrap()))
+                .collect();
+            Self {
+                provider,
+                revision,
+                vector,
+            }
+        } else {
+            serde_json::from_slice(bytes).ok()?
+        };
+        let norm = row
+            .vector
+            .iter()
+            .map(|x| f64::from(*x).powi(2))
+            .sum::<f64>();
+        ((2..=8192).contains(&row.vector.len()) && (norm - 1.).abs() < 0.001).then_some(row)
+    }
+}
+#[test]
+fn portable_rows_reject_invalid_data() {
+    let mut r = Row {
+        provider: "abc".into(),
+        revision: "rev".into(),
+        vector: vec![1., 0.],
+    };
+    let bytes = r.encode();
+    assert_eq!(Row::decode(&bytes).unwrap().vector, r.vector);
+    assert!(Row::decode(&serde_json::to_vec(&r).unwrap()).is_some());
+    for n in 0..bytes.len() {
+        assert!(Row::decode(&bytes[..n]).is_none());
+    }
+    r.vector[0] = f32::NAN;
+    assert!(Row::decode(&r.encode()).is_none());
+}

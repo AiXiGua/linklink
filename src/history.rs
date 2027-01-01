@@ -228,6 +228,8 @@ mod tests {
             search(json!({"query":"部署","source":"json"}))["items"][0]["field"],
             "summary"
         );
+        assert_eq!(search(json!({"query":"结束","since_ms":3,"before_ms":4}))["total_hits"],1);
+        assert_eq!(search(json!({"query":"结束","before_ms":3}))["total_hits"],0);
         let hits = search(json!({"query":"c++ [a.b]"}));
         let hit = &hits["items"][0];
         assert_eq!(hit["offset"], 0);

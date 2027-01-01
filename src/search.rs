@@ -393,6 +393,27 @@ impl SearchIndex {
         let b = 0.75;
         let has_specific_term = q_terms.iter().any(|t| !is_generic_term(t));
 
+        let mut weights=q_terms.iter().map(|term|{
+                let df = *self.mem_df.get(term).unwrap_or(&0) as f64;
+                let idf = ((n - df + 0.5) / (df + 0.5) + 1.0).ln().max(0.15);
+
+                // Discount high-frequency / generic terms when specific query terms exist
+                let df_ratio = df / n;
+                let freq_discount = if n >= 8.0 && df_ratio > 0.14 {
+                    (0.14 / df_ratio).sqrt().clamp(0.28, 1.0)
+                } else {
+                    1.0
+                };
+                let generic_discount = if has_specific_term && is_generic_term(term) {
+                    0.55
+                } else {
+                    1.0
+                };
+                let term_mult = freq_discount * generic_discount;
+
+            (term,idf,term_mult,!is_generic_term(term))
+        }).collect::<Vec<_>>();
+        weights.sort_by_key(|v|v.0);
         let mut results = Vec::new();
         for (mem, doc) in self.memories.values() {
             if self.hidden.contains(&mem.id) { continue; }
@@ -415,24 +436,7 @@ impl SearchIndex {
             let mut title_tag_hits = 0usize;
             let mut specific_hits = 0usize;
 
-            for term in &q_terms {
-                let df = *self.mem_df.get(term).unwrap_or(&0) as f64;
-                let idf = ((n - df + 0.5) / (df + 0.5) + 1.0).ln().max(0.15);
-
-                // Discount high-frequency / generic terms when specific query terms exist
-                let df_ratio = df / n;
-                let freq_discount = if n >= 8.0 && df_ratio > 0.14 {
-                    (0.14 / df_ratio).sqrt().clamp(0.28, 1.0)
-                } else {
-                    1.0
-                };
-                let generic_discount = if has_specific_term && is_generic_term(term) {
-                    0.55
-                } else {
-                    1.0
-                };
-                let term_mult = freq_discount * generic_discount;
-
+            for &(term,idf,term_mult,specific) in &weights {
                 let in_title = doc.title_terms.contains(term)
                     || (term.chars().count() >= 2 && doc.title_lower.contains(term.as_str()));
                 let in_tags = doc.tag_terms.contains(term)
@@ -462,7 +466,7 @@ impl SearchIndex {
 
                 if matched {
                     matched_terms += 1;
-                    if !is_generic_term(term) {
+                    if specific {
                         specific_hits += 1;
                     }
                 }
@@ -497,34 +501,28 @@ impl SearchIndex {
                     score *= 0.45;
                 }
             }
-            let evidence = vector.filter(|_| semantic).and_then(|q| q.compare(mem))
-                .or_else(|| concepts.as_ref().and_then(|q| q.compare(&doc.concepts)));
-            if let Some(hit) = &evidence {
-                score += 5.0 * hit.similarity;
-            }
-            if score > 0.0 {
-                results.push(ScoredMemory {
-                    semantic: evidence,
-                    memory: mem.clone(),
-                    score,
-                });
+            let dense=vector.filter(|_|semantic).and_then(|q|q.compare(mem));
+            let dense_score=dense.as_ref().map_or(0.,|d|d.similarity);
+            let concept=concepts.as_ref().and_then(|q|q.compare(&doc.concepts));
+            let lexical=score+concept.as_ref().map_or(0.,|h|5.*h.similarity);
+            let evidence=dense.or(concept);
+            score+=evidence.as_ref().map_or(0.,|h|5.*h.similarity);
+            if score>0.{
+                let exact=ticket && doc.lower_blob.split(|c:char|!c.is_ascii_alphanumeric() && c!='-').any(|word|word==q_lower);
+                results.push((mem,score,evidence,exact,lexical,dense_score));
             }
         }
-
-        // Keep exact issue IDs ahead of approximate neighbors, including longer ID prefixes.
-        let exact = |hit: &ScoredMemory| {
-            ticket && self.memories[&hit.memory.id].1.lower_blob
-                .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
-                .any(|word| word == q_lower)
-        };
-        results.sort_by(|a, b| {
-            exact(b).cmp(&exact(a)).then_with(|| b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| b.memory.updated_at.cmp(&a.memory.updated_at)))
-        });
-        results.truncate(limit);
-        results
+        results.sort_unstable_by(|a,b|b.3.cmp(&a.3).then_with(||b.1.total_cmp(&a.1))
+            .then_with(||b.0.updated_at.cmp(&a.0.updated_at)).then_with(||a.0.id.cmp(&b.0.id)));
+        let order=if vector.is_some() && semantic{
+            crate::fusion::order(&results.iter().map(|(m,_,_,exact,lexical,dense)|crate::fusion::Rank{
+                pinned:*exact,lexical:*lexical,dense:*dense,source:m.source_session_id.as_deref().unwrap_or(""),text:&m.content
+            }).collect::<Vec<_>>())
+        }else{(0..results.len().min(limit)).collect()};
+        order.into_iter().take(limit).map(|i|{
+            let (mem,score,evidence,_,_,_)=&results[i];
+            ScoredMemory{memory:(*mem).clone(),score:*score,semantic:evidence.clone()}
+        }).collect()
     }
 
     pub fn search_sessions(

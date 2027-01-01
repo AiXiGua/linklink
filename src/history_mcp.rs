@@ -23,6 +23,8 @@ pub(super) fn tools() -> Value {
                     "quality":{"type":"string","enum":["default","all","transient"],"default":"default"},
                     "include_insights":{"type":"boolean","default":true},
                     "mode":{"type":"string","enum":["hybrid","literal"],"default":"hybrid"},
+                    "since_ms":{"type":"integer","description":"起始 Unix 毫秒，包含该时刻。消息按创建时间，记忆/会话按更新时间，归纳按生成时间"},
+                    "before_ms":{"type":"integer","description":"截止 Unix 毫秒，不包含该时刻"},
                     "min_similarity":{"type":"number","minimum":0.3,"maximum":1,"default":0.55,"description":"向量检索的最低余弦相似度"},
                     "kind":{"type":"string","enum":["preference","decision","convention","pitfall","todo","unclassified"],
                         "description":"偏好、决策、约定、踩坑、待办、未分类"},

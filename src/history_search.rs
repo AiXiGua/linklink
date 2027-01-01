@@ -47,6 +47,8 @@ pub struct Search {
     mode: Mode,
     query: Option<String>,
     min_similarity: Option<f64>,
+    since_ms: Option<i64>,
+    before_ms: Option<i64>,
     kind: Option<String>,
     tag: Option<String>,
 }
@@ -206,6 +208,14 @@ impl Matcher {
             result["match"] = json!("keywords");
             (500, first.start())
         };
+        if let Some((sim, _)) = vector {
+            result["_dense"] = json!((sim * 1_000_000.) as u64);
+            result["_lexical"] = json!(if score == 3000 {
+                score
+            } else {
+                self.evidence(text, None).map_or(0, |v| v.0)
+            });
+        }
         let start = clean[..byte].chars().count().saturating_sub(60);
         result["snippet"] = json!(clean.chars().skip(start).take(260).collect::<String>());
         result["char_offset"] = json!(start);
@@ -225,6 +235,9 @@ impl Search {
                 .tag
                 .as_ref()
                 .is_none_or(|tag| note.tags.iter().any(|t| t.eq_ignore_ascii_case(tag.trim())))
+    }
+    fn in_window(&self, ts: i64) -> bool {
+        self.since_ms.is_none_or(|lo| ts >= lo) && self.before_ms.is_none_or(|hi| ts < hi)
     }
     pub fn validate(&self) -> Result<(), Error> {
         if self.query.is_none()
@@ -247,6 +260,10 @@ impl Search {
             || self
                 .min_similarity
                 .is_some_and(|s| !(0.3..=1.).contains(&s))
+            || self
+                .since_ms
+                .zip(self.before_ms)
+                .is_some_and(|(a, b)| a >= b)
             || self.offset > 10000
         {
             return Err(Error::Invalid);
@@ -316,6 +333,7 @@ impl Search {
         // Keep a bounded page prefix. A sequence number preserves deterministic
         // session and message order within each relevance tier.
         let mut top = BTreeMap::new();
+        let mut channels = [BTreeMap::new(), BTreeMap::new()];
         let mut total = 0usize;
         let mut reported = BTreeSet::new();
         for s in candidates {
@@ -350,6 +368,35 @@ impl Search {
             let mut add = |score: u32, mut hit: Value| {
                 total += 1;
                 let key = (std::cmp::Reverse(score), total);
+                let dense = hit
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("_dense")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                let lexical = hit
+                    .as_object_mut()
+                    .unwrap()
+                    .remove("_lexical")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(score as u64);
+                if vector.is_some() {
+                    for (channel, value) in channels.iter_mut().zip([lexical, dense]) {
+                        if value > 0 {
+                            let mut copy = hit.clone();
+                            copy.as_object_mut()
+                                .unwrap()
+                                .extend(meta.as_object().unwrap().clone());
+                            channel.insert(
+                                (std::cmp::Reverse(value), key),
+                                (key, (copy, lexical, dense)),
+                            );
+                            if channel.len() > crate::fusion::K {
+                                channel.pop_last();
+                            }
+                        }
+                    }
+                }
                 if top.len() == self.offset + limit {
                     if top.last_key_value().is_some_and(|(last, _)| key > *last) {
                         return;
@@ -359,11 +406,11 @@ impl Search {
                 hit.as_object_mut()
                     .unwrap()
                     .extend(meta.as_object().unwrap().clone());
-                top.insert(key, hit);
+                top.insert(key, (hit, lexical, dense));
             };
             if let Some(matcher) = &matcher {
                 for (field, text) in [("title", &s.title), ("summary", &s.summary)] {
-                    if !clean_meta {
+                    if !clean_meta || !self.in_window(s.updated_at) {
                         continue;
                     }
                     if let Some((score, mut hit)) = matcher.evidence(text, None) {
@@ -372,6 +419,9 @@ impl Search {
                     }
                 }
                 visit_messages(tx, &s.id, |i, m: Message| {
+                    if !self.in_window(m.created_at) {
+                        return true;
+                    }
                     let transient = excluded.contains(m.id.as_str());
                     if (self.quality == Quality::Default && transient)
                         || (self.quality == Quality::Transient && !transient)
@@ -395,7 +445,8 @@ impl Search {
                 })?;
                 if hybrid && self.quality != Quality::Transient {
                     for insight in insights.iter().filter(|i| i.project == s.project) {
-                        if reported.contains(&insight.id)
+                        if !self.in_window(insight.generated_at)
+                            || reported.contains(&insight.id)
                             || !active.iter().any(|m| {
                                 self.matches(m)
                                     && insight.evidence.iter().any(|e| e.memory_id == m.id)
@@ -418,7 +469,10 @@ impl Search {
                             add(score.min(2950), hit);
                         }
                     }
-                    for m in active.iter().filter(|m| self.matches(m)) {
+                    for m in active
+                        .iter()
+                        .filter(|m| self.matches(m) && self.in_window(m.updated_at))
+                    {
                         let sim = vector
                             .and_then(|v| v.memory_similarity(m, min))
                             .map(|score| (score, 0));
@@ -433,6 +487,9 @@ impl Search {
                     }
                 }
             } else {
+                if !self.in_window(s.updated_at) {
+                    continue;
+                }
                 add(0, json!({"field":"session","match":"category"}));
             }
             if total > before {
@@ -448,7 +505,28 @@ impl Search {
                 }
             }
         }
-        let items = top.into_values().skip(self.offset).collect::<Vec<_>>();
+        for channel in channels {
+            top.extend(channel.into_values());
+        }
+        let hits = top.into_values().collect::<Vec<_>>();
+        let order = crate::fusion::order(
+            &hits
+                .iter()
+                .map(|(hit, l, d)| crate::fusion::Rank {
+                    pinned: hit["match"] == "literal",
+                    lexical: *l as f64,
+                    dense: *d as f64,
+                    source: hit["session_id"].as_str().unwrap_or(""),
+                    text: hit["snippet"].as_str().unwrap_or(""),
+                })
+                .collect::<Vec<_>>(),
+        );
+        let items = order
+            .into_iter()
+            .skip(self.offset)
+            .take(limit)
+            .map(|i| &hits[i].0)
+            .collect::<Vec<_>>();
         let end = self.offset + limit;
         let next = (total > end && end <= 10000).then_some(end);
         Ok(

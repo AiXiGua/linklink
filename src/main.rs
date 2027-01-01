@@ -17,6 +17,7 @@ mod model;
 mod proxy;
 mod redact;
 mod search;
+mod fusion;
 mod semantic;
 #[cfg(test)]
 mod semantic_tests;

@@ -90,6 +90,7 @@ pub(super) fn update(
     put(tx, STATE, "progress", &p)
 }
 pub struct Runtime {
+    pub(super) snapshot: Mutex<Option<(u64, Value)>>,
     pub(super) note: Mutex<String>,
     pub(super) wake: tokio::sync::Notify,
     pub(super) cancel: tokio::sync::watch::Sender<u64>,
@@ -100,6 +101,7 @@ pub struct Runtime {
 impl Default for Runtime {
     fn default() -> Self {
         Self {
+            snapshot: Default::default(),
             note: Mutex::new("等待空闲".into()),
             wake: Default::default(),
             cancel: tokio::sync::watch::channel(0).0,

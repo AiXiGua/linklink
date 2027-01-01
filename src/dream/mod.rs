@@ -2,7 +2,7 @@
 use super::{Store, MEMORIES, SESSIONS};
 use crate::{extractor::AppState, model::*, redact::redact};
 use redb::{
-    ReadTransaction, ReadableTable, ReadableTableMetadata, TableDefinition, WriteTransaction,
+    TableHandle, ReadTransaction, ReadableTable, ReadableTableMetadata, TableDefinition, WriteTransaction,
 };
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -59,6 +59,10 @@ fn current<T: DeserializeOwned>(tx: &WriteTransaction, t: Table, key: &str) -> R
     row.map(|r| decode(r.value())).transpose()
 }
 fn put(tx: &WriteTransaction, t: Table, key: &str, v: &impl Serialize) -> Result<()> {
+    if t.name()!=STATE.name() {
+        let next=current::<u64>(tx,STATE,"snapshot_generation")?.unwrap_or_default()+1;
+        put(tx,STATE,"snapshot_generation",&next)?;
+    }
     let b = serde_json::to_vec(v).map_err(err)?;
     tx.open_table(t)
         .map_err(err)?
@@ -67,6 +71,10 @@ fn put(tx: &WriteTransaction, t: Table, key: &str, v: &impl Serialize) -> Result
     Ok(())
 }
 fn remove(tx: &WriteTransaction, t: Table, key: &str) -> Result<()> {
+    if t.name()!=STATE.name() {
+        let next=current::<u64>(tx,STATE,"snapshot_generation")?.unwrap_or_default()+1;
+        put(tx,STATE,"snapshot_generation",&next)?;
+    }
     tx.open_table(t).map_err(err)?.remove(key).map_err(err)?;
     Ok(())
 }

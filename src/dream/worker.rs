@@ -12,6 +12,42 @@ pub(super) struct Task {
     request: Option<Value>,
     insight: Option<Insight>,
     week: Vec<Value>,
+    decision: Option<String>,
+    prior: Option<Decision>,
+}
+#[derive(Serialize, Deserialize, Clone, PartialEq)]
+enum Decision {
+    Empty,
+    Produced(String),
+    Reserved(i64, u8),
+    Retry(i64, u8),
+    Exhausted(i64),
+}
+impl Task {
+    fn decision_key(&self, opt: &Settings) -> String {
+        // REM notes are canonicalized before composing the indexed quotes.
+        // Deep pairs are directional and must retain target order.
+        format!(
+            "decision:{}",
+            hash((
+                "prompt-v1",
+                &self.job.stage,
+                &opt.provider,
+                &self.project,
+                self.notes.iter().map(revision).collect::<Vec<_>>(),
+                &self.request
+            ))
+        )
+    }
+    fn outcome(&self) -> Decision {
+        if let Some(i) = &self.insight {
+            Decision::Produced(hash(i))
+        } else if let Some(p) = &self.proposal {
+            Decision::Produced(p.id.clone())
+        } else {
+            Decision::Empty
+        }
+    }
 }
 fn exact_key(m: &Memory) -> String {
     format!(
@@ -126,9 +162,7 @@ pub(super) fn prepare(
             if job.due > now {
                 continue;
             }
-            if p.calls >= opt.budget && allowed && matches!(stage, "light" | "rem") {
-                break;
-            }
+
             let id = job.id.clone();
             let mut task = Task {
                 job,
@@ -215,9 +249,7 @@ pub(super) fn prepare(
                 if stage == "rem" && !allowed {
                     return Ok(Some(task));
                 }
-                if stage == "deep" && allowed && p.calls >= opt.budget {
-                    break;
-                }
+
                 let peers = related(state, &m, &tx)?;
                 task.notes.push(m.clone());
                 let origin = m.source_session_id.as_deref().unwrap_or("");
@@ -285,22 +317,41 @@ pub(super) fn prepare(
                     }
                     task.notes.sort_by(|a, b| a.id.cmp(&b.id));
                     if task.notes.len() >= 2 {
-                        let old = get::<Insight>(&tx, INSIGHTS, &key(&task.notes))?;
-                        let cached = match old {
-                            Some(i) => {
-                                i.model == state.config.read().unwrap().llm.model
-                                    && valid_insight(&tx, &i, &hidden(&tx)?)?
-                            }
-                            None => false,
+                        task.request = Some(json!(task
+                            .notes
+                            .iter()
+                            .map(prompt_note)
+                            .collect::<Vec<_>>()));
+                    }
+                }
+            }
+            if task.request.is_some() && stage != "light" {
+                let k = task.decision_key(opt);
+                task.prior = get(&tx, STATE, &k)?;
+                match &task.prior {
+                    Some(Decision::Empty) => task.request = None,
+                    Some(Decision::Produced(id)) => {
+                        let exists = if stage == "rem" {
+                            get::<Insight>(&tx, INSIGHTS, &key(&task.notes))?
+                                .is_some_and(|i| hash(i) == *id)
+                        } else {
+                            get::<Proposal>(&tx, PROPOSALS, id)?.is_some()
                         };
-                        if !cached {
-                            task.request = Some(json!(task
-                                .notes
-                                .iter()
-                                .map(prompt_note)
-                                .collect::<Vec<_>>()))
+                        if exists {
+                            task.request = None
                         }
                     }
+                    Some(Decision::Retry(due, n) | Decision::Reserved(due, n)) => {
+                        if *due > now {
+                            continue;
+                        }
+                        task.job.tries = *n;
+                    }
+                    Some(Decision::Exhausted(until)) if *until > now => continue,
+                    _ => {}
+                }
+                if task.request.is_some() {
+                    task.decision = Some(k)
                 }
             }
             if task.request.is_some() && p.calls >= opt.budget {
@@ -514,6 +565,17 @@ pub(super) async fn perform(state: &AppState, mut task: Task, opt: &Settings) ->
             if hash(&saved) != hash(opt) || !fresh(tx, &task)? {
                 return Err("input changed".into());
             }
+            if let Some(k) = &task.decision {
+                if current::<Decision>(tx, STATE, k)? != task.prior {
+                    return Err("decision changed".into());
+                }
+                put(
+                    tx,
+                    STATE,
+                    k,
+                    &Decision::Reserved(now_ms() + 90_000, task.job.tries),
+                )?;
+            }
             update(tx, |p| {
                 if p.calls >= opt.budget || p.paused {
                     return Err("budget".into());
@@ -527,6 +589,9 @@ pub(super) async fn perform(state: &AppState, mut task: Task, opt: &Settings) ->
             Err(_) => true,
         };
     }
+    if task.request.is_some() && !opt.allowed(&state.config.read().unwrap()) {
+        return Ok(());
+    }
     finish(store, task, failed, opt)
 }
 fn fresh(tx: &WriteTransaction, t: &Task) -> Result<bool> {
@@ -534,7 +599,27 @@ fn fresh(tx: &WriteTransaction, t: &Task) -> Result<bool> {
     if !current::<Job>(tx, JOBS, &j.key)?.is_some_and(|v| v.revision == j.revision) {
         return Ok(false);
     }
+    if t.request.is_some() && !t.notes.is_empty() {
+        for row in tx.open_table(PROPOSALS).map_err(err)?.iter().map_err(err)? {
+            let p: Proposal = decode(row.map_err(err)?.1.value())?;
+            if p.status == "hidden"
+                && t.notes
+                    .iter()
+                    .any(|m| m.id == p.target && revision(m) == p.revision)
+            {
+                return Ok(false);
+            }
+        }
+    }
     for m in &t.notes {
+        if j.stage == "rem" && t.request.is_some() {
+            let sid = m.source_session_id.as_deref().unwrap_or("");
+            if !current::<Session>(tx, SESSIONS, sid)?.is_some_and(|s| s.project == t.project)
+                || folded(&current::<Vec<Turn>>(tx, QUALITY, sid)?.unwrap_or_default())
+            {
+                return Ok(false);
+            }
+        }
         if !current::<Memory>(tx, MEMORIES, &m.id)?.is_some_and(|v| revision(&v) == revision(m)) {
             return Ok(false);
         }
@@ -558,6 +643,16 @@ fn finish(store: &Store, t: Task, failed: bool, opt: &Settings) -> Result<()> {
         }
         if !fresh(tx, &t)? {
             return Ok(());
+        }
+        if let Some(k) = &t.decision {
+            let result = if !failed {
+                t.outcome()
+            } else if j.tries < 3 {
+                Decision::Retry(now_ms() + 30_000 * (1 << j.tries), j.tries + 1)
+            } else {
+                Decision::Exhausted(now_ms() + 86_400_000)
+            };
+            put(tx, STATE, k, &result)?;
         }
         if failed && j.tries < 3 {
             j.due = now_ms() + 30_000 * (1 << j.tries);

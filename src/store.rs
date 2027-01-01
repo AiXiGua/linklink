@@ -252,6 +252,9 @@ impl Store {
         let bytes = serde_json::to_vec(mem).map_err(|e| e.to_string())?;
         let tx = self.db.begin_write().map_err(|e| e.to_string())?;
         {
+            if tx.open_table(MEMORIES).map_err(|e|e.to_string())?.get(mem.id.as_str()).map_err(|e|e.to_string())?.is_some_and(|v| v.value()==bytes.as_slice()) {
+                return Ok(());
+            }
             dream::dirty_memory(&tx, &mem.id)?;
             let mut table = tx.open_table(MEMORIES).map_err(|e| e.to_string())?;
             table

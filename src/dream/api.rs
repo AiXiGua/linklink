@@ -42,40 +42,17 @@ fn snapshot(state: &AppState) -> Result<Value> {
     }
     opt.provider = scheduler::provider(&cfg);
     let p = progress(&tx)?;
-    let mut turns = all::<Vec<Turn>>(&tx, QUALITY)?
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>();
-    let processed = turns.len();
-    turns.retain(|t| t.transient() || t.method == "manual");
-    let mut proposals = vec![];
-    let hidden_ids = hidden(&tx)?;
-    for a in all::<Proposal>(&tx, PROPOSALS)? {
-        if (a.status == "pending" && !hidden_ids.contains(&a.target) && valid(&tx, &a)?)
-            || (a.status == "hidden" && hidden_ids.contains(&a.target))
-        {
-            let target = get::<Memory>(&tx, MEMORIES, &a.target)?;
-            let peer = if let Some(id) = &a.related {
-                get::<Memory>(&tx, MEMORIES, id)?
-            } else {
-                None
-            };
-            let mut value = json!(a);
-            value["text"] = json!(target.map(|m| redact(&m.content)));
-            value["peer"] = json!(peer.map(|m| redact(&m.content)));
-            proposals.push(value);
-        }
+    let generation = get::<u64>(&tx, STATE, "snapshot_generation")?.unwrap_or_default();
+    let mut cache = state.store.dream.snapshot.lock().unwrap();
+    if !cache.as_ref().is_some_and(|(g, data)| {
+        *g == generation && data["next_retry"].as_i64().is_none_or(|due| due > now_ms())
+    }) {
+        *cache = Some((generation, details(&tx)?));
     }
-    let jobs = all::<Job>(&tx, JOBS)?;
-    let pending = jobs.len();
-    let next_retry = jobs.iter().map(|j| j.due).filter(|t| *t > now_ms()).min();
-    let mut reports = all::<Value>(&tx, REPORTS)?;
-    reports.reverse();
-    let limited = opt.memories
-        && p.calls >= opt.budget
-        && jobs
-            .iter()
-            .any(|j| matches!(j.stage.as_str(), "light" | "rem" | "deep"));
+    let mut data = cache.as_ref().unwrap().1.clone();
+    drop(cache);
+    let limited = opt.memories && p.calls >= opt.budget && data["model_pending"] == true;
+    data.as_object_mut().unwrap().remove("model_pending");
     let note = if p.paused {
         "已暂停".into()
     } else if limited {
@@ -86,11 +63,51 @@ fn snapshot(state: &AppState) -> Result<Value> {
     let endpoint = reqwest::Url::parse(&cfg.llm.base_url)
         .ok()
         .map(|u| u.origin().ascii_serialization());
+    data.as_object_mut().unwrap().extend(
+        json!({
+            "settings":opt,"configured":configured,"endpoint":endpoint,"model":cfg.llm.model,
+            "progress":p,"status":note
+        })
+        .as_object()
+        .unwrap()
+        .clone(),
+    );
+    Ok(data)
+}
+fn details(tx: &ReadTransaction) -> Result<Value> {
+    let mut turns = all::<Vec<Turn>>(tx, QUALITY)?
+        .into_iter()
+        .flatten()
+        .collect::<Vec<_>>();
+    let processed = turns.len();
+    turns.retain(|t| t.transient() || t.method == "manual");
+    let mut proposals = vec![];
+    let hidden_ids = hidden(tx)?;
+    for a in all::<Proposal>(tx, PROPOSALS)? {
+        if (a.status == "pending" && !hidden_ids.contains(&a.target) && valid(tx, &a)?)
+            || (a.status == "hidden" && hidden_ids.contains(&a.target))
+        {
+            let target = get::<Memory>(tx, MEMORIES, &a.target)?;
+            let peer = if let Some(id) = &a.related {
+                get::<Memory>(tx, MEMORIES, id)?
+            } else {
+                None
+            };
+            let mut value = json!(a);
+            value["text"] = json!(target.map(|m| redact(&m.content)));
+            value["peer"] = json!(peer.map(|m| redact(&m.content)));
+            proposals.push(value);
+        }
+    }
+    let jobs = all::<Job>(tx, JOBS)?;
+    let pending = jobs.len();
+    let next_retry = jobs.iter().map(|j| j.due).filter(|t| *t > now_ms()).min();
+    let mut reports = all::<Value>(tx, REPORTS)?;
+    reports.reverse();
     Ok(json!({
-        "settings":opt, "configured":configured, "endpoint":endpoint, "model":cfg.llm.model,
-        "progress":p, "status":note, "pending":pending, "next_retry":next_retry,
-        "turns":turns, "processed":processed, "insights":insights(&tx)?,
-        "proposals":proposals, "reports":reports
+        "model_pending":jobs.iter().any(|j|matches!(j.stage.as_str(),"light"|"rem"|"deep")),
+        "pending":pending,"next_retry":next_retry,"turns":turns,"processed":processed,
+        "insights":insights(tx)?,"proposals":proposals,"reports":reports
     }))
 }
 async fn status(State(state): State<AppState>) -> HttpResult {

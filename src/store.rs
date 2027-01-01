@@ -9,6 +9,8 @@ const MEMORIES: TableDefinition<&str, &[u8]> = TableDefinition::new("memories");
 const PENDING_JOBS: TableDefinition<&str, &[u8]> = TableDefinition::new("pending_jobs");
 #[path = "queue.rs"]
 mod queue;
+#[path = "dream/mod.rs"]
+pub mod dream;
 #[path = "history.rs"]
 pub mod history;
 pub use queue::JobResult;
@@ -28,6 +30,7 @@ pub struct ImportedEntry {
 }
 
 pub struct Store {
+    pub dream: dream::Runtime,
     db: Database,
     queue_runtime: std::sync::Mutex<queue::QueueRuntime>,
     counts_cache: std::sync::RwLock<StoreCounts>,
@@ -55,6 +58,7 @@ impl Store {
             let _ = tx.open_table(PENDING_JOBS).map_err(|e| e.to_string())?;
             let _ = tx.open_table(IMPORTED_INDEX).map_err(|e| e.to_string())?;
             queue::migrate_progress(&tx)?;
+            dream::init(&tx)?;
         }
         tx.commit().map_err(|e| e.to_string())?;
         let mut runtime = queue::QueueRuntime::default();
@@ -70,6 +74,7 @@ impl Store {
         }
         Ok(Self {
             db,
+            dream: Default::default(),
             queue_runtime: std::sync::Mutex::new(runtime),
             counts_cache: std::sync::RwLock::new(StoreCounts::default()),
         })
@@ -112,6 +117,7 @@ impl Store {
         let bytes = serde_json::to_vec(session).map_err(|e| e.to_string())?;
         let tx = self.db.begin_write().map_err(|e| e.to_string())?;
         {
+            dream::check_project(&tx,session)?;
             let mut table = tx.open_table(SESSIONS).map_err(|e| e.to_string())?;
             table
                 .insert(session.id.as_str(), bytes.as_slice())
@@ -178,6 +184,10 @@ impl Store {
                 changed += 1;
             }
         }
+        // Rollouts bypass append_message. Queue Quick in the same transaction.
+        if changed > 0 {
+            dream::dirty_session(&tx, session)?;
+        }
         tx.commit().map_err(|e| e.to_string())?;
         Ok(changed)
     }
@@ -206,6 +216,7 @@ impl Store {
         let bytes = serde_json::to_vec(msg).map_err(|e| e.to_string())?;
         let tx = self.db.begin_write().map_err(|e| e.to_string())?;
         {
+            dream::dirty_session(&tx, &msg.session_id)?;
             let mut table = tx.open_table(MESSAGES).map_err(|e| e.to_string())?;
             table
                 .insert(key.as_str(), bytes.as_slice())
@@ -226,7 +237,7 @@ impl Store {
                 break;
             }
             if let Ok(m) = serde_json::from_slice::<Message>(val.value()) {
-                out.push(m);
+                if m.session_id == session_id { out.push(m); }
             }
         }
         out.sort_by_key(|m| m.created_at);
@@ -241,6 +252,7 @@ impl Store {
         let bytes = serde_json::to_vec(mem).map_err(|e| e.to_string())?;
         let tx = self.db.begin_write().map_err(|e| e.to_string())?;
         {
+            dream::dirty_memory(&tx, &mem.id)?;
             let mut table = tx.open_table(MEMORIES).map_err(|e| e.to_string())?;
             table
                 .insert(mem.id.as_str(), bytes.as_slice())

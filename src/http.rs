@@ -29,6 +29,7 @@ struct WebAssets;
 
 pub fn build_router(state: AppState) -> Router {
     let api = Router::new()
+        .merge(crate::store::dream::routes())
         .route("/health", get(health))
         .route("/ingest", post(ingest))
         .route("/memories", get(list_memories).post(create_memory_api))
@@ -55,7 +56,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/queue/progress", get(queue_progress))
         .route("/import/cancel", post(import_cancel))
         .route("/import/pick-path", post(import_pick_path))
-        .route("/events", get(sse_events));
+        .route("/events", get(sse_events))
+        .layer(middleware::from_fn_with_state(state.clone(), crate::store::dream::track));
 
     Router::new()
         .nest("/api", api)
@@ -193,6 +195,7 @@ async fn update_llm_settings(
 
     let updated_cfg = {
         let mut cfg = state.config.write().unwrap();
+        state.store.dream.interrupt();
         cfg.llm.base_url = base_url;
         cfg.llm.model = model;
         if req.clear_api_key.unwrap_or(false) {
@@ -209,6 +212,7 @@ async fn update_llm_settings(
         if let Some(embedding_model) = req.embedding_model {
             cfg.llm.embedding_model = embedding_model.trim().to_string();
         }
+        state.store.check_provider(&cfg).map_err(|_|(StatusCode::INTERNAL_SERVER_ERROR,"无法更新整理授权".to_string()))?;
         cfg.clone()
     };
 
@@ -663,6 +667,8 @@ struct ListMemoriesQuery {
     #[serde(default)]
     include_superseded: bool,
     #[serde(default)]
+    include_hidden: bool,
+    #[serde(default)]
     limit: Option<usize>,
     #[serde(default)]
     demo: bool,
@@ -693,7 +699,12 @@ async fn list_memories(
         )
     } else {
         let vector = state.vectors.query(&params.q).await;
-        let idx = state.search.read().unwrap();
+        let temp;
+        let index = state.search.read().unwrap();
+        let idx = if params.include_hidden {
+            temp = crate::search::SearchIndex::rebuild(state.store.list_memories().unwrap_or_default(), vec![]);
+            &temp
+        } else { &*index };
         idx.rank_memories(
             &params.q,
             kind,
@@ -712,7 +723,15 @@ async fn list_memories(
             score: h.score,
         })
         .collect();
-    Json(serde_json::json!({ "items": items, "demo": params.demo }))
+    let insights = if params.demo { vec![] } else {
+        state.store.dream_insights().unwrap_or_default().into_iter().filter(|i|
+            params.project.as_ref().is_none_or(|p| *p == i.project)
+            && kind.is_none_or(|k| i.evidence.iter().any(|e|e.kind==k))
+            && (format!("{} {}",i.title,i.summary).to_lowercase().contains(&params.q.to_lowercase())
+                || i.evidence.iter().any(|e|items.iter().any(|m|m.memory.id==e.memory_id)))
+        ).take(limit).collect()
+    };
+    Json(serde_json::json!({ "items": items, "insights":insights, "demo": params.demo }))
 }
 
 #[derive(Deserialize)]
@@ -821,6 +840,11 @@ async fn get_memory(
         })));
     }
 
+    if id.starts_with("ins_") {
+        let i = state.store.dream_insights().map_err(|e|(StatusCode::INTERNAL_SERVER_ERROR,e))?
+            .into_iter().find(|i|i.id==id).ok_or((StatusCode::NOT_FOUND,"归纳已失效".to_owned()))?;
+        return Ok(Json(serde_json::json!({"insight":i,"generated":true})));
+    }
     let Some(mem) = state
         .store
         .get_memory(&id)
@@ -902,7 +926,18 @@ async fn list_sessions(
             .search_sessions(&params.q, params.project.as_deref(), limit)
     } else {
         let idx = state.search.read().unwrap();
-        idx.search_sessions(&params.q, params.project.as_deref(), limit)
+        let excluded=state.store.filtered_sessions().unwrap_or_default();
+        idx.search_sessions(&params.q, params.project.as_deref(), limit+excluded.len())
+            .into_iter().filter_map(|mut hit| {
+                if let Some(turns)=excluded.get(&hit.session.id) {
+                    if crate::store::dream::folded(turns) && turns.iter().map(|t|t.ids.len()).sum::<usize>()>=hit.session.message_count { return None; }
+                    let first=turns.iter().find(|t|!t.transient()).map(|t|t.preview.as_str()).unwrap_or("");
+                    hit.session.title=first.to_owned();
+                    hit.session.summary.clear();
+                    if !first.to_lowercase().contains(&params.q.to_lowercase()) {return None}
+                }
+                Some(hit)
+            }).take(limit).collect()
     };
     let items: Vec<serde_json::Value> = hits
         .into_iter()
@@ -1032,7 +1067,7 @@ async fn get_graph(
     let permit = graph_build_limit().acquire().await.ok();
     let built = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let mems = state.store.list_memories().unwrap_or_default();
+        let mems = state.store.visible_memories().unwrap_or_default();
         crate::graph::build_indexed_graph(
             &mems,
             params.project.as_deref(),
@@ -1089,7 +1124,7 @@ async fn query_graph(
     let permit = graph_build_limit().acquire().await.ok();
     let built = tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let mems = state.store.list_memories().unwrap_or_default();
+        let mems = state.store.visible_memories().unwrap_or_default();
         let g = crate::graph::build_indexed_graph(
             &mems,
             params.project.as_deref(),

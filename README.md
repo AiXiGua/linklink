@@ -1,3 +1,6 @@
+> **Augustine-C 的 Windows x64 集成预览 0.4.13-codex-dreaming.1**
+> 本构建来自个人 Fork，默认使用独立数据目录和端口，关闭自动检查更新。下载、验证、数据隔离和已知限制见 [PREVIEW.md](PREVIEW.md)。
+
 # 连连看 (linklink)
 
 纯 Rust 实现的本地 Agent 记忆桌面应用与服务（支持 OpenCode v2 / Grok Build / Codex / 通用 JSON 历史导入），编译为单个自包含 Windows 可执行文件（`linklink.exe`）。
@@ -17,7 +20,7 @@
   - **通用 JSON**：支持导入自定义会话 JSON 文件。
   - 支持按项目/时间范围筛选、去重（按来源与会话 ID 幂等跳过）、敏感信息脱敏、后台限速抽取队列与实时进度条。
 - **模型与语义关联**：设置「模型」共用 Base URL、API Key 和 Max Tokens。摘要模型用于记忆抽取和关系判定。Embedding 模型选填，留空则不使用语义关联；填写后保存或启动时探测一次，可用则自动启用向量索引、查询混合检索、图谱语义相近边和关系判定。服务暂时不可用时回退到关键词检索，并在后台退避重试。维度自动识别，默认 4096。v0.4.8 若在单独的 embedding 配置里写了模型名，会迁移到 Embedding 模型，原来单独的地址和密钥不再使用。
-- **可视化模型设置（无需重启）**：点击右上角设置图标即可配置 OpenAI 兼容 LLM 接口（Base URL / Model / API Key / Max Tokens），支持一键测试连接，保存后立即写入 `~/.linklink/config.toml` 并唤醒后台整理任务。
+- **可视化模型设置（无需重启）**：点击右上角设置图标即可配置 OpenAI 兼容 LLM 接口（Base URL / Model / API Key / Max Tokens），支持一键测试连接，保存后立即写入 `~/.linklink-codex-dreaming-preview/config.toml` 并唤醒后台整理任务。
 - **单文件、零运行时依赖**：静态链接 CRT（`+crt-static`），内置 `redb` 存储与 `jieba-rs` 检索，无需安装 Node、Python 或外部数据库。
 
 ## 快速开始（Windows）
@@ -36,7 +39,7 @@
 
 ```powershell
 linklink.exe                # 启动服务并打开原生桌面窗口
-linklink.exe serve          # 仅在后台运行 HTTP 服务（默认 http://127.0.0.1:3320）
+linklink.exe serve          # 仅在后台运行 HTTP 服务（默认 http://127.0.0.1:13320）
 linklink.exe install        # 安装 OpenCode v2 插件与 MCP 配置
 linklink.exe uninstall      # 卸载插件与 MCP 配置（保留本地记忆数据）
 linklink.exe mcp            # 以 stdio 模式运行 MCP 服务
@@ -59,6 +62,12 @@ linklink.exe import --source codex --codex-home "D:\CodexData"
 每次扫描重新读取文件，增量写入变化的消息。尾行未写完可在补齐后重新导入。分叉会话根据 `history_base` 读取指定序号之前的父记录。父文件缺失时保留子消息并在标题标记 `[partial]`，补齐后可重新导入。兼容[新版记录器](https://github.com/openai/codex/blob/main/codex-rs/rollout/src/recorder.rs)和[早期扁平格式](https://github.com/openai/codex/blob/rust-v0.10.0/codex-rs/core/src/rollout.rs)，早期消息没有独立时间时从会话时间起按顺序递增毫秒。仅支持本地未压缩的 JSONL。
 
 扫描预览和正文会脱敏，规则无法识别所有手工粘贴的秘密。导入后会进入现有记忆提取队列，服务可能按设置将正文发送给模型提供方。仅预检请使用 `--dry-run`。
+
+## 记忆整理与空闲调度
+
+点击桌面顶栏的「记忆整理」查看临时问答、恢复误判、复核清理建议，或浏览同项目的主题归纳。默认只为新整理任务运行本地规则。模型归纳和按项目发送脱敏问答片段需要分别开启。原有抽取和向量设置独立生效。
+
+历史 MCP 默认排除临时轮次，传 `quality=all` 可查完整记录。详见 [Dreaming 使用说明、数据边界与验证](DREAMING.md)。
 
 ## 给 Agent 接入只读历史会话查询
 
@@ -123,10 +132,10 @@ $env:LINKLINK_HISTORY_LOCAL_URL = 'http://127.0.0.1:8000/v1'
 
 ## 配置与环境变量
 
-配置文件位于 `~/.linklink/config.toml`，也可通过应用内设置面板直接修改，或使用环境变量覆盖：
+配置文件位于 `~/.linklink-codex-dreaming-preview/config.toml`，也可通过应用内设置面板直接修改，或使用环境变量覆盖：
 
-- `LINKLINK_DATA_DIR`：自定义数据目录（默认 `~/.linklink`）
-- `LINKLINK_PORT`：监听端口（默认 `3320`）
+- `LINKLINK_DATA_DIR`：自定义数据目录（默认 `~/.linklink-codex-dreaming-preview`）
+- `LINKLINK_PORT`：监听端口（默认 `13320`）
 - `LINKLINK_LLM_BASE_URL` / `LINKLINK_LLM_MODEL` / `LINKLINK_LLM_API_KEY` / `LINKLINK_LLM_MAX_TOKENS`：LLM 接口配置
 - `LINKLINK_DEBOUNCE_SECS`：轮次结束后的抽取去抖秒数（默认 `6`）
 

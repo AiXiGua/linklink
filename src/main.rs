@@ -50,7 +50,7 @@ struct Cli {
 enum Commands {
     /// 启动本地记忆守护进程（无界面后台模式，供插件与 MCP 调用）
     Serve {
-        /// 覆盖监听端口（默认读取 config.toml 或 3320）
+        /// 覆盖监听端口（默认读取 config.toml 或 13320）
         #[arg(short, long)]
         port: Option<u16>,
     },
@@ -238,9 +238,12 @@ pub async fn run_serve_fallible(
         }
     };
 
+    store.check_provider(&config)?;
     let memories = store.list_memories().unwrap_or_default();
     let sessions = store.list_sessions().unwrap_or_default();
-    let search = Arc::new(RwLock::new(SearchIndex::rebuild(memories, sessions)));
+    let mut index = SearchIndex::rebuild(memories, sessions);
+    index.hidden = store::dream::hidden(&store.read()?)?;
+    let search = Arc::new(RwLock::new(index));
     let (events, _) = broadcast::channel(256);
     let worker_notify = Arc::new(Notify::new());
     let import_manager = Arc::new(ImportManager::new());
@@ -282,6 +285,7 @@ pub async fn run_serve_fallible(
     }
 
     extractor::spawn_worker(state.clone());
+    store::dream::spawn(state.clone());
 
     let listener = match tokio::net::TcpListener::bind(&addr).await {
         Ok(l) => l,

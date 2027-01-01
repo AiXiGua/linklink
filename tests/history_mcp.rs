@@ -362,6 +362,43 @@ async fn codex_cli_then_desktop_incremental_import_and_history() {
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    let dreaming = format!("{base}/dreaming");
+    let initial: Value = http
+        .get(&dreaming)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(initial["settings"]["memories"], false);
+    assert_eq!(initial["settings"]["projects"], json!([]));
+    assert!(initial["pending"].as_u64().unwrap() >= 2);
+    http.post(&dreaming)
+        .json(&json!({"action":"run"}))
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap();
+    let mut report = initial;
+    for _ in 0..200 {
+        report = http
+            .get(&dreaming)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if report["pending"] == 0 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(report["pending"], 0, "{report}");
+    assert_eq!(report["progress"]["calls"], 0);
+    assert_eq!(report["processed"], 4);
     let id = "imp_codex_child";
     http.post(format!("{base}/memories"))
         .json(&json!({"source_session_id":id,"project":"sample",
@@ -394,4 +431,6 @@ async fn codex_cli_then_desktop_incremental_import_and_history() {
     assert_eq!(data["items"][1]["content"], "完成");
     assert_eq!(data["items"][2]["content"], "继续");
     assert_eq!(data["items"][3]["content"], "再见");
+    assert!(data["items"][0]["quality_reason"].is_string());
+    assert!(data["items"][3]["quality_reason"].is_string());
 }

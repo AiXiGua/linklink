@@ -1,4 +1,4 @@
-//! Optional in-memory index of redacted transcript chunks. A daemon operator
+//! Optional loopback index of redacted transcript chunks. A daemon operator
 //! must pin both the project and the literal loopback endpoint. Tool arguments
 //! cannot enable indexing, redirect requests, or widen its scope.
 use super::{digest, Provider, Query, Runtime};
@@ -79,7 +79,13 @@ fn collect(store: &Store, project: &str) -> Result<Vec<(String, String)>, String
         .into_iter()
         .filter(|s| s.project == project)
     {
-        for m in store.list_session_messages(&s.id)?.into_iter().rev() {
+        let messages = store.list_session_messages(&s.id)?;
+        let turns = store.dream_turns(&s, &messages)?;
+        let excluded = crate::store::dream::transient_ids(&turns);
+        for m in messages.into_iter().rev() {
+            if excluded.contains(m.id.as_str()) {
+                continue;
+            }
             if m.session_id != s.id || !matches!(m.role.as_str(), "user" | "assistant") {
                 continue;
             }
@@ -116,8 +122,22 @@ impl Runtime {
     }
 
     async fn refresh(&self, p: &Arc<Provider>, store: Arc<Store>, project: &str) -> bool {
+        let persist = std::env::var("LINKLINK_HISTORY_PERSIST").as_deref() == Ok("1");
+        self.refresh_cache(p, store, project, persist).await
+    }
+    async fn refresh_cache(
+        &self,
+        p: &Arc<Provider>,
+        store: Arc<Store>,
+        project: &str,
+        persist: bool,
+    ) -> bool {
+        if !pinned(&p.url) || project.trim().is_empty() || !self.same_provider(p) {
+            return false;
+        }
         let scope = project.to_owned();
-        let Ok(Ok(texts)) = tokio::task::spawn_blocking(move || collect(&store, &scope)).await
+        let source = store.clone();
+        let Ok(Ok(texts)) = tokio::task::spawn_blocking(move || collect(&source, &scope)).await
         else {
             return false;
         };
@@ -138,6 +158,29 @@ impl Runtime {
                 }
             }
         }
+        let namespace = digest(&("redacted-v1", project, &p.fingerprint, WIDTH, STEP));
+        let mut changes = Vec::new();
+        if persist {
+            let valid = texts
+                .iter()
+                .map(|(id, _)| id.as_str())
+                .collect::<std::collections::HashSet<_>>();
+            for (k, bytes) in store.cached_vectors().unwrap_or_default() {
+                let Some(id) = k.strip_prefix("h:") else {
+                    continue;
+                };
+                if let Some(row) = super::Row::decode(&bytes).filter(|r| {
+                    r.provider == namespace
+                        && r.revision == id
+                        && valid.contains(id)
+                        && r.vector.len() == p.dims.load(Ordering::SeqCst)
+                }) {
+                    next.rows.insert(id.into(), Arc::new(row.vector));
+                } else {
+                    changes.push((k, None));
+                }
+            }
+        }
         let mut count = 0;
         for (id, text) in texts {
             if next.rows.contains_key(&id) {
@@ -146,12 +189,22 @@ impl Runtime {
             if !self.same_provider(p) {
                 return false;
             }
+            let _activity = store.dream.busy(false);
             let Some(v) = p.embed(&text).await else {
                 return false;
             };
             if !self.same_provider(p) {
                 return false;
             }
+            if persist {
+                let row = super::Row {
+                    provider: namespace.clone(),
+                    revision: id.clone(),
+                    vector: v.clone(),
+                };
+                changes.push((format!("h:{id}"), Some(row.encode())));
+            }
+            next.rows.retain(|_, row| row.len() == v.len());
             next.rows.insert(id, Arc::new(v));
             count += 1;
             if count % super::BUDGET == 0 {
@@ -161,6 +214,9 @@ impl Runtime {
         }
         if !self.same_provider(p) {
             return false;
+        }
+        if !changes.is_empty() {
+            let _ = store.update_vectors(&changes);
         }
         *self.history.write().unwrap() = Arc::new(next);
         true
@@ -272,9 +328,10 @@ mod tests {
                 })
                 .unwrap();
         }
-        for _ in 0..2 {
-            assert!(rt.refresh(&p, store.clone(), "alpha").await);
-        }
+        assert!(rt.refresh_cache(&p, store.clone(), "alpha", true).await);
+        let rt = super::super::tests::runtime(&url, "ok", true, false);
+        let p = rt.provider().unwrap();
+        assert!(rt.refresh_cache(&p, store.clone(), "alpha", true).await);
         assert_eq!(calls.lock().unwrap().len(), 1);
         let q = rt.history_query("恢复网络后如何重新同步").await.unwrap();
         let search = |args: Value| {

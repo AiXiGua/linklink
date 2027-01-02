@@ -46,7 +46,7 @@ fn visible(s: &Session, project: Option<&str>) -> bool {
 }
 
 // A session ID can itself contain ':'. Never rely solely on the key prefix.
-fn visit_messages(
+pub(super) fn visit_messages(
     tx: &redb::ReadTransaction,
     id: &str,
     mut visit: impl FnMut(usize, Message) -> bool,
@@ -90,7 +90,7 @@ impl Query {
     ) -> Result<Value, Error> {
         let tx = store.db.begin_read().map_err(|_| Error::Database)?;
         match &self {
-            Self::SessionSearch(search) => search.search(&tx, vector),
+            Self::SessionSearch(search) => search.search(&tx, vector, &store.index),
             Self::SessionRead {
                 session_id,
                 offset,
@@ -117,6 +117,7 @@ impl Query {
                 if !visible(&s, project) {
                     return Err(Error::NotFound);
                 }
+                let turns = super::dream::quality(&tx, &s.id).map_err(|_| Error::Database)?;
                 let mut next = Value::Null;
                 let mut budget = 12000usize;
                 let mut invalid = false;
@@ -138,8 +139,9 @@ impl Query {
                     }
                     let length = text.chars().count();
                     budget -= length;
+                    let mark = turns.iter().find(|t| t.ids.contains(&m.id));
                     items.push(
-                        json!({"message_id":m.id,"role":m.role,"created_at":m.created_at,
+                        json!({"quality":mark.map_or("uncertain",|t|t.quality.as_str()),"quality_reason":mark.map(|t|&t.reason),"message_id":m.id,"role":m.role,"created_at":m.created_at,
                         "offset":i,"char_offset":start,"content":text}),
                     );
                     if chars.next().is_some() {
@@ -152,7 +154,7 @@ impl Query {
                     return Err(Error::Invalid);
                 }
                 let mut session = metadata(&s);
-                let labels = search::linked(&tx, Some(&s.project), Some(&s.id))?;
+                let labels = search::linked(&tx, Some(&s.project), Some(&s.id),None)?;
                 search::classify(
                     &mut session,
                     labels.get(&s.id).map(Vec::as_slice).unwrap_or_default(),
@@ -226,6 +228,8 @@ mod tests {
             search(json!({"query":"部署","source":"json"}))["items"][0]["field"],
             "summary"
         );
+        assert_eq!(search(json!({"query":"结束","since_ms":3,"before_ms":4}))["total_hits"],1);
+        assert_eq!(search(json!({"query":"结束","before_ms":3}))["total_hits"],0);
         let hits = search(json!({"query":"c++ [a.b]"}));
         let hit = &hits["items"][0];
         assert_eq!(hit["offset"], 0);

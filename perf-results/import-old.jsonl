@@ -1,0 +1,3 @@
+{"n": 1000, "kind": "json", "initial_s": 0.4524, "replay_s": 0.7142, "rows_s": 2210, "db_bytes": 4747264}
+{"n": 10000, "kind": "codex", "initial_s": 0.2297, "replay_s": 0.207, "rows_s": 43535, "db_bytes": 17379328}
+{"n": 100000, "kind": "codex", "initial_s": 1.7546, "replay_s": 0.6895, "rows_s": 56993, "db_bytes": 135278592}

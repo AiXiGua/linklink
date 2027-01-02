@@ -2,6 +2,53 @@ use crate::model::{Memory, MemoryKind, MemoryStatus};
 use crate::search::{is_generic_term, is_stopword, tokenize, SearchIndex};
 use crate::semantic::{Concepts, Match, TOP_K};
 use serde::Serialize;
+use std::sync::{Arc, Mutex, OnceLock};
+#[derive(Default)]
+pub(crate) struct Cache(Mutex<VecDeque<Entry>>);
+struct Entry {
+    generation: u64,
+    vectors: Arc<crate::vectors::Snapshot>,
+    scope: (Option<String>, bool, bool),
+    graph: Arc<GraphData>,
+}
+impl Cache {
+    pub(crate) fn get(
+        &self,
+        store: &crate::store::Store,
+        project: Option<&str>,
+        superseded: bool,
+        semantic: bool,
+        vectors: Arc<crate::vectors::Snapshot>,
+    ) -> Result<Arc<GraphData>, String> {
+        let mut entries = self.0.lock().map_err(|_| "graph lock")?;
+        let generation = store.graph_generation()?;
+        let scope = (project.map(str::to_owned), superseded, semantic);
+        entries.retain(|e| e.generation == generation && Arc::ptr_eq(&vectors, &e.vectors));
+        if let Some(e) = entries.iter().find(|e| e.scope == scope) {
+            return Ok(e.graph.clone());
+        }
+        let graph = Arc::new(
+            build_indexed_graph(
+                &store.visible_memories()?,
+                project,
+                superseded,
+                false,
+                &vectors,
+            )
+            .filter_semantic(semantic),
+        );
+        if entries.len() == 4 {
+            entries.pop_front();
+        }
+        entries.push_back(Entry {
+            generation,
+            vectors,
+            scope,
+            graph: graph.clone(),
+        });
+        Ok(graph)
+    }
+}
 use std::collections::{HashMap, HashSet, VecDeque};
 
 const MAX_EDGES_PER_NODE: usize = 6;
@@ -56,6 +103,8 @@ pub struct GraphEdge {
 
 #[derive(Debug, Clone, Serialize)]
 pub struct GraphData {
+    #[serde(skip)]
+    adjacency: OnceLock<HashMap<String, Vec<usize>>>,
     pub nodes: Vec<GraphNode>,
     pub edges: Vec<GraphEdge>,
     pub projects: Vec<String>,
@@ -92,6 +141,7 @@ pub struct GraphQueryResult {
 impl GraphData {
     pub fn filter_semantic(mut self, only: bool) -> Self {
         if only {
+            self.adjacency.take();
             self.edges.retain(|e| e.semantic.is_some());
             let mut degree = HashMap::new();
             for e in &self.edges {
@@ -115,7 +165,13 @@ pub fn build_graph(
     include_superseded: bool,
     demo: bool,
 ) -> GraphData {
-    build_indexed_graph(memories, project_filter, include_superseded, demo, &Default::default())
+    build_indexed_graph(
+        memories,
+        project_filter,
+        include_superseded,
+        demo,
+        &Default::default(),
+    )
 }
 
 pub fn build_indexed_graph(
@@ -124,6 +180,23 @@ pub fn build_indexed_graph(
     include_superseded: bool,
     demo: bool,
     vectors: &crate::vectors::Snapshot,
+) -> GraphData {
+    build_candidates(
+        memories,
+        project_filter,
+        include_superseded,
+        demo,
+        vectors,
+        false,
+    )
+}
+fn build_candidates(
+    memories: &[Memory],
+    project_filter: Option<&str>,
+    include_superseded: bool,
+    demo: bool,
+    vectors: &crate::vectors::Snapshot,
+    exhaustive: bool,
 ) -> GraphData {
     let proj_filter = project_filter
         .map(|p| p.trim().to_lowercase())
@@ -224,11 +297,71 @@ pub fn build_indexed_graph(
     let dense: Vec<_> = filtered.iter().map(|m| vectors.vector(m)).collect();
     // Retain O(nK) semantic candidates even if all documents cover one topic.
     let mut nearest = vec![Vec::<(usize, f64)>::new(); n];
+    // Preserve full-scope DF and global degree competition. If two documents
+    // share only frequent terms, Cauchy-Schwarz bounds their cosine by the
+    // product of their normalized frequent-subvector lengths. Never prune
+    // structural links, common concepts, or pairs with dense coverage.
+    let mut posts = HashMap::<String, Vec<usize>>::new();
+    let mut keys = vec![Vec::new(); n];
+    let mut residual = vec![0.; n];
+    for (i, m) in filtered.iter().enumerate() {
+        let k = &mut keys[i];
+        if let Some(sid) = m.source_session_id.as_ref().filter(|s| !s.is_empty()) {
+            k.push(format!("s{sid}"));
+        }
+        k.extend(m.tags.iter().map(|t| format!("t{}", t.to_lowercase())));
+        k.extend(
+            [Some(&m.id), m.supersedes.as_ref(), m.superseded_by.as_ref()]
+                .into_iter()
+                .flatten()
+                .map(|id| format!("r{id}")),
+        );
+        k.extend(concepts[i].ids().map(|id| format!("c{id}")));
+        if dense[i].is_some() {
+            k.push("dense".into());
+        }
+        let mut tail = 0.;
+        for (term, w) in &tfidf_vecs[i] {
+            if df[term] * 8 > n {
+                tail += w * w;
+            } else {
+                k.push(format!("w{term}"));
+            }
+        }
+        residual[i] = tail.sqrt() / norms[i];
+        for key in k {
+            posts.entry(key.clone()).or_default().push(i);
+        }
+    }
+    let mut tails = (0..n).collect::<Vec<_>>();
+    tails.sort_by(|&a, &b| residual[b].total_cmp(&residual[a]));
+    let mut marks = vec![usize::MAX; n];
     for i in 0..n {
         let a = filtered[i];
         let a_tags: HashSet<String> = a.tags.iter().map(|t| t.to_lowercase()).collect();
 
-        for j in (i + 1)..n {
+        let mut targets = Vec::new();
+        let mut add = |j: usize| {
+            if j > i && marks[j] != i {
+                marks[j] = i;
+                targets.push(j);
+            }
+        };
+        if exhaustive {
+            (i + 1..n).for_each(&mut add);
+        } else {
+            for key in &keys[i] {
+                posts[key].iter().copied().for_each(&mut add);
+            }
+            for &j in &tails {
+                if residual[i] * residual[j] + 1e-9 < SIMILARITY_THRESHOLD {
+                    break;
+                }
+                add(j);
+            }
+            targets.sort_unstable();
+        }
+        for j in targets {
             let b = filtered[j];
 
             // 1. Supersede relationship (highest priority)
@@ -241,7 +374,9 @@ pub fn build_indexed_graph(
                 continue;
             }
 
-            let similarity = dense[i].zip(dense[j]).and_then(|(x,y)| vectors.score(x,y))
+            let similarity = dense[i]
+                .zip(dense[j])
+                .and_then(|(x, y)| vectors.score(x, y))
                 .or_else(|| concepts[i].similarity(&concepts[j]));
             if let Some(score) = similarity {
                 for (from, to) in [(i, j), (j, i)] {
@@ -272,7 +407,11 @@ pub fn build_indexed_graph(
                 .collect();
             shared_tags.sort_by_key(|t| {
                 let lower = t.to_lowercase();
-                let gen_rank = if is_tag_generic(&lower) { 1usize } else { 0usize };
+                let gen_rank = if is_tag_generic(&lower) {
+                    1usize
+                } else {
+                    0usize
+                };
                 let freq = *tag_df.get(&lower).unwrap_or(&usize::MAX);
                 (gen_rank, freq)
             });
@@ -309,7 +448,8 @@ pub fn build_indexed_graph(
                         continue;
                     }
                     let tag_preview = shared_tags.first().cloned().unwrap_or_default();
-                    let weight = (0.26 + 0.35 * cos_sim + if same_proj { 0.05 } else { 0.0 }).min(0.40);
+                    let weight =
+                        (0.26 + 0.35 * cos_sim + if same_proj { 0.05 } else { 0.0 }).min(0.40);
                     candidates.push((
                         i,
                         j,
@@ -350,10 +490,7 @@ pub fn build_indexed_graph(
     }
 
     // Sort candidates by weight desc and enforce MAX_EDGES_PER_NODE cap
-    candidates.sort_by(|a, b| {
-        b.3.partial_cmp(&a.3)
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
+    candidates.sort_by(|a, b| b.3.partial_cmp(&a.3).unwrap_or(std::cmp::Ordering::Equal));
 
     let mut deg = vec![0usize; n];
     let mut edges = Vec::new();
@@ -392,8 +529,12 @@ pub fn build_indexed_graph(
             if i >= j || !nearest[j].iter().any(|&(k, _)| k == i) {
                 continue;
             }
-            let Some(hit) = vectors.compare(filtered[i], filtered[j])
-                .or_else(|| concepts[i].compare(&concepts[j])) else { continue };
+            let Some(hit) = vectors
+                .compare(filtered[i], filtered[j])
+                .or_else(|| concepts[i].compare(&concepts[j]))
+            else {
+                continue;
+            };
             let label = format!("语义推断 · {}", hit.concept);
             let weight = 0.8 * hit.similarity;
             if let Some(&idx) = pairs.get(&(i, j)) {
@@ -431,7 +572,10 @@ pub fn build_indexed_graph(
             tags: m.tags.clone(),
             status: m.status,
             source_session_id: m.source_session_id.clone(),
-            supersedes: m.supersedes.clone().filter(|id| id_set.contains(id.as_str())),
+            supersedes: m
+                .supersedes
+                .clone()
+                .filter(|id| id_set.contains(id.as_str())),
             superseded_by: m
                 .superseded_by
                 .clone()
@@ -443,6 +587,7 @@ pub fn build_indexed_graph(
         .collect();
 
     GraphData {
+        adjacency: Default::default(),
         nodes,
         edges,
         projects,
@@ -464,7 +609,11 @@ fn cosine_with_top_term(
         if let Some(&wb) = large.get(term) {
             let prod = wa * wb;
             dot += prod;
-            let term_rank = if is_generic_term(term) { prod * 0.35 } else { prod };
+            let term_rank = if is_generic_term(term) {
+                prod * 0.35
+            } else {
+                prod
+            };
             if term_rank > best_contrib
                 || (term_rank == best_contrib && Some(term.as_str()) < best_term)
             {
@@ -502,17 +651,26 @@ pub fn expand_indexed_query(
     max_hops: u8,
     vector: Option<&crate::vectors::Query>,
 ) -> GraphQueryResult {
-    let node_ids: HashSet<&str> = graph.nodes.iter().map(|n| n.id.as_str()).collect();
+    let adj = graph.adjacency.get_or_init(|| {
+        let mut map: HashMap<String, Vec<usize>> =
+            graph.nodes.iter().map(|n| (n.id.clone(), vec![])).collect();
+        for (index, e) in graph.edges.iter().enumerate() {
+            map.get_mut(&e.source).unwrap().push(index);
+            map.get_mut(&e.target).unwrap().push(index);
+        }
+        map
+    });
 
     let mut seed_scores: Vec<(String, f64)> = Vec::new();
     if let Some(fid) = focus_id.map(str::trim).filter(|s| !s.is_empty()) {
-        if node_ids.contains(fid) {
+        if adj.contains_key(fid) {
             seed_scores.push((fid.to_string(), 10.0));
         }
     } else if !query.trim().is_empty() {
         let hits = search.rank_memories(query, None, project, true, usize::MAX, true, vector);
-        let hits: Vec<_> = hits.into_iter()
-            .filter(|h| node_ids.contains(h.memory.id.as_str()))
+        let hits: Vec<_> = hits
+            .into_iter()
+            .filter(|h| adj.contains_key(h.memory.id.as_str()))
             .take(8)
             .collect();
         let top_score = hits.first().map(|h| h.score).unwrap_or(1.0).max(0.01);
@@ -536,13 +694,6 @@ pub fn expand_indexed_query(
         };
     }
 
-    // Build adjacency list
-    let mut adj: HashMap<&str, Vec<&GraphEdge>> = HashMap::new();
-    for e in &graph.edges {
-        adj.entry(e.source.as_str()).or_default().push(e);
-        adj.entry(e.target.as_str()).or_default().push(e);
-    }
-
     let mut visited_hop: HashMap<String, (u8, f64)> = HashMap::new();
     let mut queue: VecDeque<(String, u8, f64)> = VecDeque::new();
     let seeds: Vec<String> = seed_scores.iter().map(|(id, _)| id.clone()).collect();
@@ -560,7 +711,8 @@ pub fn expand_indexed_query(
     if seeds.len() > 1 {
         for sid in &seeds {
             if let Some(edges) = adj.get(sid.as_str()) {
-                for edge in edges {
+                for &i in edges {
+                    let edge = &graph.edges[i];
                     let other = if edge.source == *sid {
                         &edge.target
                     } else {
@@ -601,6 +753,7 @@ pub fn expand_indexed_query(
             .cloned()
             .unwrap_or_default()
             .into_iter()
+            .map(|i| &graph.edges[i])
             .filter(|e| e.kind == EdgeKind::Supersedes || e.weight >= min_weight)
             .collect();
 
@@ -611,7 +764,11 @@ pub fn expand_indexed_query(
         });
 
         let fan_limit = if hop == 0 {
-            if seeds.len() == 1 { 4 } else { 3 }
+            if seeds.len() == 1 {
+                4
+            } else {
+                3
+            }
         } else {
             2
         };
@@ -664,13 +821,11 @@ pub fn expand_indexed_query(
         })
         .collect();
     nodes.sort_by(|a, b| {
-        a.hop
-            .cmp(&b.hop)
-            .then_with(|| {
-                b.score
-                    .partial_cmp(&a.score)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            })
+        a.hop.cmp(&b.hop).then_with(|| {
+            b.score
+                .partial_cmp(&a.score)
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })
     });
 
     GraphQueryResult {
@@ -802,5 +957,103 @@ mod tests {
             in_deg.values().all(|&d| d <= 1),
             "expected tree-like chain with at most 1 parent edge per non-seed node"
         );
+    }
+    #[test]
+    fn scoped_pruning_agrees_with_exhaustive_degree_and_mutual_ties() {
+        let note = |id: &str| mk(id, MemoryKind::Decision, id, "", "X", &[], None);
+        let mut notes = vec![note("alpha"), note("beta")];
+        for m in &mut notes {
+            m.tags.push("specificlink".into());
+        }
+        for i in 0..20 {
+            let mut n = note(&format!("unique{i}"));
+            if i < 6 {
+                n.supersedes = Some("beta".into());
+            }
+            if i > 10 {
+                n.tags.push("windows".into());
+            }
+            notes.push(n);
+        }
+        let plain = crate::vectors::Snapshot::default();
+        let tied = crate::vectors::Snapshot::tied(&notes);
+        let check = |notes: &[Memory], v: &crate::vectors::Snapshot| {
+            let edges = |exhaustive| {
+                let mut out = build_candidates(notes, Some("X"), true, false, v, exhaustive)
+                    .edges
+                    .into_iter()
+                    .map(|e| {
+                        (
+                            e.source,
+                            e.target,
+                            format!("{:?}", e.kind),
+                            (1000. * e.weight).round() as u64,
+                            e.semantic.is_some(),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                out.sort();
+                out
+            };
+            let all = edges(true);
+            assert_eq!(edges(false), all);
+            all
+        };
+        let edges = check(&notes, &plain);
+        assert!(!edges.iter().any(|e| e.0 == "alpha" && e.1 == "beta"));
+        assert_eq!(edges.iter().filter(|e| e.2 == "Supersedes").count(), 6);
+        assert!(check(&notes, &tied).iter().any(|e| e.4));
+        notes[2].project = "Y".into();
+        notes[0].updated_at += 1;
+        assert!(check(&notes, &plain)
+            .iter()
+            .any(|e| e.0 == "alpha" && e.1 == "beta"));
+        check(&notes, &tied);
+        notes.remove(4);
+        check(&notes, &tied);
+    }
+
+    #[test]
+    fn membership_precedes_seed_limit_and_generation_change_rebuilds() {
+        let mut notes = (0..12)
+            .map(|i| {
+                mk(
+                    &format!("hidden{i}"),
+                    MemoryKind::Decision,
+                    "queryterm",
+                    "",
+                    "X",
+                    &[],
+                    None,
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut m = mk(
+            "visible",
+            MemoryKind::Decision,
+            "other",
+            "queryterm",
+            "X",
+            &[],
+            None,
+        );
+        notes.push(m.clone());
+        let idx = SearchIndex::rebuild(notes, vec![]);
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::store::Store::open(&dir.path().join("test")).unwrap();
+        db.put_memory(&m).unwrap();
+        let v = Arc::new(crate::vectors::Snapshot::default());
+        let read = |snap| db.graphs.get(&db, Some("X"), true, false, snap).unwrap();
+        let g = read(v.clone());
+        assert_eq!(
+            expand_indexed_query(&g, &idx, "queryterm", None, None, 1, None).seeds,
+            ["visible"]
+        );
+        assert!(Arc::ptr_eq(&g, &read(v.clone())));
+        m.project = "Y".into();
+        db.put_memory(&m).unwrap();
+        let next = read(v.clone());
+        assert!(next.nodes.is_empty());
+        assert!(!Arc::ptr_eq(&next, &read(Arc::new(Default::default()))));
     }
 }

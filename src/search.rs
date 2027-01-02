@@ -261,10 +261,13 @@ pub struct ScoredSession {
 }
 
 pub struct SearchIndex {
+    pub(crate) hidden: HashSet<String>,
     memories: HashMap<String, (Memory, IndexedDoc)>,
     sessions: HashMap<String, (Session, IndexedDoc)>,
     mem_df: HashMap<String, usize>,
     sess_df: HashMap<String, usize>,
+    mem_total: f64,
+    sess_total: f64,
     mem_avg_len: f64,
     sess_avg_len: f64,
 }
@@ -272,67 +275,63 @@ pub struct SearchIndex {
 impl SearchIndex {
     pub fn rebuild(memories: Vec<Memory>, sessions: Vec<Session>) -> Self {
         let mut idx = Self {
+            hidden: HashSet::new(),
             memories: HashMap::new(),
             sessions: HashMap::new(),
             mem_df: HashMap::new(),
             sess_df: HashMap::new(),
+            mem_total: 0.,
+            sess_total: 0.,
             mem_avg_len: 1.0,
             sess_avg_len: 1.0,
         };
         for m in memories {
-            let doc = IndexedDoc::from_memory(&m);
-            idx.memories.insert(m.id.clone(), (m, doc));
+            idx.upsert_memory(m)
         }
         for s in sessions {
-            let doc = IndexedDoc::from_session(&s);
-            idx.sessions.insert(s.id.clone(), (s, doc));
+            idx.upsert_session(s)
         }
-        idx.recompute_stats();
         idx
     }
-
-    pub fn upsert_memory(&mut self, memory: Memory) {
-        let doc = IndexedDoc::from_memory(&memory);
-        self.memories.insert(memory.id.clone(), (memory, doc));
-        self.recompute_stats();
-    }
-
-    pub fn upsert_session(&mut self, session: Session) {
-        let doc = IndexedDoc::from_session(&session);
-        self.sessions.insert(session.id.clone(), (session, doc));
-        self.recompute_stats();
-    }
-
-    fn recompute_stats(&mut self) {
-        self.mem_df.clear();
-        let mut total_len = 0.0;
-        for (_, doc) in self.memories.values() {
-            total_len += doc.doc_len;
-            for term in doc.term_weights.keys() {
-                *self.mem_df.entry(term.clone()).or_insert(0) += 1;
+    fn update_stats(
+        df: &mut HashMap<String, usize>,
+        total: &mut f64,
+        doc: &IndexedDoc,
+        old: Option<IndexedDoc>,
+    ) {
+        if let Some(prev) = old {
+            *total -= prev.doc_len;
+            for term in prev.term_weights.keys() {
+                if let Some(n) = df.get_mut(term) {
+                    *n -= 1;
+                    if *n == 0 {
+                        df.remove(term);
+                    }
+                }
             }
         }
-        self.mem_avg_len = if self.memories.is_empty() {
-            1.0
-        } else {
-            (total_len / self.memories.len() as f64).max(1.0)
-        };
-
-        self.sess_df.clear();
-        let mut sess_total_len = 0.0;
-        for (_, doc) in self.sessions.values() {
-            sess_total_len += doc.doc_len;
-            for term in doc.term_weights.keys() {
-                *self.sess_df.entry(term.clone()).or_insert(0) += 1;
-            }
+        *total += doc.doc_len;
+        for term in doc.term_weights.keys() {
+            *df.entry(term.clone()).or_default() += 1;
         }
-        self.sess_avg_len = if self.sessions.is_empty() {
-            1.0
-        } else {
-            (sess_total_len / self.sessions.len() as f64).max(1.0)
-        };
     }
-
+    pub fn upsert_memory(&mut self, record: Memory) {
+        if self.hidden.contains(&record.id) && self.memories.get(&record.id).is_some_and(|(m,_)|serde_json::to_vec(m).ok()!=serde_json::to_vec(&record).ok()){
+            self.hidden.remove(&record.id);
+        }
+        let doc = IndexedDoc::from_memory(&record);
+        let old = self.memories.remove(&record.id).map(|(_, doc)| doc);
+        Self::update_stats(&mut self.mem_df, &mut self.mem_total, &doc, old);
+        self.memories.insert(record.id.clone(), (record, doc));
+        self.mem_avg_len = (self.mem_total / self.memories.len() as f64).max(1.);
+    }
+    pub fn upsert_session(&mut self, record: Session) {
+        let doc = IndexedDoc::from_session(&record);
+        let old = self.sessions.remove(&record.id).map(|(_, doc)| doc);
+        Self::update_stats(&mut self.sess_df, &mut self.sess_total, &doc, old);
+        self.sessions.insert(record.id.clone(), (record, doc));
+        self.sess_avg_len = (self.sess_total / self.sessions.len() as f64).max(1.);
+    }
     pub fn search_memories(
         &self,
         query: &str,
@@ -362,6 +361,7 @@ impl SearchIndex {
             let mut list: Vec<ScoredMemory> = self
                 .memories
                 .values()
+                .filter(|(m, _)| !self.hidden.contains(&m.id))
                 .filter(|(m, _)| include_superseded || m.status == MemoryStatus::Active)
                 .filter(|(m, _)| kind.map(|k| m.kind == k).unwrap_or(true))
                 .filter(|(m, _)| {
@@ -393,8 +393,30 @@ impl SearchIndex {
         let b = 0.75;
         let has_specific_term = q_terms.iter().any(|t| !is_generic_term(t));
 
+        let mut weights=q_terms.iter().map(|term|{
+                let df = *self.mem_df.get(term).unwrap_or(&0) as f64;
+                let idf = ((n - df + 0.5) / (df + 0.5) + 1.0).ln().max(0.15);
+
+                // Discount high-frequency / generic terms when specific query terms exist
+                let df_ratio = df / n;
+                let freq_discount = if n >= 8.0 && df_ratio > 0.14 {
+                    (0.14 / df_ratio).sqrt().clamp(0.28, 1.0)
+                } else {
+                    1.0
+                };
+                let generic_discount = if has_specific_term && is_generic_term(term) {
+                    0.55
+                } else {
+                    1.0
+                };
+                let term_mult = freq_discount * generic_discount;
+
+            (term,idf,term_mult,!is_generic_term(term))
+        }).collect::<Vec<_>>();
+        weights.sort_by_key(|v|v.0);
         let mut results = Vec::new();
         for (mem, doc) in self.memories.values() {
+            if self.hidden.contains(&mem.id) { continue; }
             if !include_superseded && mem.status != MemoryStatus::Active {
                 continue;
             }
@@ -414,24 +436,7 @@ impl SearchIndex {
             let mut title_tag_hits = 0usize;
             let mut specific_hits = 0usize;
 
-            for term in &q_terms {
-                let df = *self.mem_df.get(term).unwrap_or(&0) as f64;
-                let idf = ((n - df + 0.5) / (df + 0.5) + 1.0).ln().max(0.15);
-
-                // Discount high-frequency / generic terms when specific query terms exist
-                let df_ratio = df / n;
-                let freq_discount = if n >= 8.0 && df_ratio > 0.14 {
-                    (0.14 / df_ratio).sqrt().clamp(0.28, 1.0)
-                } else {
-                    1.0
-                };
-                let generic_discount = if has_specific_term && is_generic_term(term) {
-                    0.55
-                } else {
-                    1.0
-                };
-                let term_mult = freq_discount * generic_discount;
-
+            for &(term,idf,term_mult,specific) in &weights {
                 let in_title = doc.title_terms.contains(term)
                     || (term.chars().count() >= 2 && doc.title_lower.contains(term.as_str()));
                 let in_tags = doc.tag_terms.contains(term)
@@ -461,7 +466,7 @@ impl SearchIndex {
 
                 if matched {
                     matched_terms += 1;
-                    if !is_generic_term(term) {
+                    if specific {
                         specific_hits += 1;
                     }
                 }
@@ -496,34 +501,28 @@ impl SearchIndex {
                     score *= 0.45;
                 }
             }
-            let evidence = vector.filter(|_| semantic).and_then(|q| q.compare(mem))
-                .or_else(|| concepts.as_ref().and_then(|q| q.compare(&doc.concepts)));
-            if let Some(hit) = &evidence {
-                score += 5.0 * hit.similarity;
-            }
-            if score > 0.0 {
-                results.push(ScoredMemory {
-                    semantic: evidence,
-                    memory: mem.clone(),
-                    score,
-                });
+            let dense=vector.filter(|_|semantic).and_then(|q|q.compare(mem));
+            let dense_score=dense.as_ref().map_or(0.,|d|d.similarity);
+            let concept=concepts.as_ref().and_then(|q|q.compare(&doc.concepts));
+            let lexical=score+concept.as_ref().map_or(0.,|h|5.*h.similarity);
+            let evidence=dense.or(concept);
+            score+=evidence.as_ref().map_or(0.,|h|5.*h.similarity);
+            if score>0.{
+                let exact=ticket && doc.lower_blob.split(|c:char|!c.is_ascii_alphanumeric() && c!='-').any(|word|word==q_lower);
+                results.push((mem,score,evidence,exact,lexical,dense_score));
             }
         }
-
-        // Keep exact issue IDs ahead of approximate neighbors, including longer ID prefixes.
-        let exact = |hit: &ScoredMemory| {
-            ticket && self.memories[&hit.memory.id].1.lower_blob
-                .split(|c: char| !c.is_ascii_alphanumeric() && c != '-')
-                .any(|word| word == q_lower)
-        };
-        results.sort_by(|a, b| {
-            exact(b).cmp(&exact(a)).then_with(|| b.score
-                .partial_cmp(&a.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| b.memory.updated_at.cmp(&a.memory.updated_at)))
-        });
-        results.truncate(limit);
-        results
+        results.sort_unstable_by(|a,b|b.3.cmp(&a.3).then_with(||b.1.total_cmp(&a.1))
+            .then_with(||b.0.updated_at.cmp(&a.0.updated_at)).then_with(||a.0.id.cmp(&b.0.id)));
+        let order=if vector.is_some() && semantic{
+            crate::fusion::order(&results.iter().map(|(m,_,_,exact,lexical,dense)|crate::fusion::Rank{
+                pinned:*exact,lexical:*lexical,dense:*dense,source:m.source_session_id.as_deref().unwrap_or(""),text:&m.content
+            }).collect::<Vec<_>>())
+        }else{(0..results.len().min(limit)).collect()};
+        order.into_iter().take(limit).map(|i|{
+            let (mem,score,evidence,_,_,_)=&results[i];
+            ScoredMemory{memory:(*mem).clone(),score:*score,semantic:evidence.clone()}
+        }).collect()
     }
 
     pub fn search_sessions(
@@ -612,7 +611,7 @@ impl SearchIndex {
         let mut scored: Vec<(f64, Memory)> = Vec::new();
 
         for (m, doc) in self.memories.values() {
-            if m.id == target.id || m.status != MemoryStatus::Active {
+            if self.hidden.contains(&m.id) || m.id == target.id || m.status != MemoryStatus::Active {
                 continue;
             }
             let mut score = 0.0;
